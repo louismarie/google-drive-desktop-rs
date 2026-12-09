@@ -1,6 +1,19 @@
 #![forbid(unsafe_code)]
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use gdrive_desktop_core::{
+    md5_hex, plan_sync_v3, ChangeListPage, DriveFile, DriveTree, MaterializedTree, RootMode,
+    SharedDrive, ShortcutResolution, SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot,
+    TreeConfig, WorkspacePolicy, MIME_OCTET_STREAM,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const STATE_FILE: &str = ".gdrive-state.json";
+const REMOTE_META_FILE: &str = ".gdrive-remote-meta.json";
+const TRASH_DIR: &str = ".gdrive-trash";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -12,13 +25,761 @@ struct Cli {
     /// Print target upstream compatibility info
     #[arg(long)]
     info: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Compute a deterministic three-way Drive v3 sync plan from a state JSON file
+    Plan {
+        /// Path to sync state JSON (`baseline`, `local`, `remote`, optional `shared_drives`)
+        #[arg(long)]
+        state: PathBuf,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Materialize and display the disambiguated virtual filesystem tree from Drive v3 changes
+    Tree {
+        /// Path to changes JSON (single page, array of pages, or bundle with shared_drives)
+        #[arg(long)]
+        changes: PathBuf,
+        /// Export Google Workspace files as Office/PDF extensions instead of .gdoc/.gsheet stubs
+        #[arg(long)]
+        export_office: bool,
+        /// Treat ASCII case-equivalent sibling names as collisions (macOS/Windows mode)
+        #[arg(long)]
+        case_insensitive: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Synchronize a local directory against a mock Drive v3 remote directory
+    Sync {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Mock remote directory representing Drive storage
+        #[arg(long)]
+        mock_remote: PathBuf,
+        /// Plan actions without modifying files on disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangesBundle {
+    #[serde(default)]
+    shared_drives: Vec<SharedDrive>,
+    #[serde(default)]
+    pages: Vec<ChangeListPage>,
+    #[serde(default)]
+    remote_files: Vec<DriveFile>,
+    #[serde(default)]
+    files: Vec<DriveFile>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct LocalSyncState {
+    baseline: Vec<DriveFile>,
+    #[serde(default)]
+    path_to_id: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct RemoteMetaFile {
+    #[serde(default)]
+    shared_drives: Vec<SharedDrive>,
+    #[serde(default)]
+    files: Vec<DriveFile>,
+}
+
+#[derive(Debug, Serialize)]
+struct TreeOutput {
+    page_token: Option<String>,
+    total_entries: usize,
+    bijective: bool,
+    tree: MaterializedTree,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncCommandReport {
+    dry_run: bool,
+    action_count: usize,
+    actions: Vec<SyncAction>,
 }
 
 fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.info {
-        println!("google-drive-desktop-rs targeting compatibility with Google Drive for Desktop");
+        println!(
+            "google-drive-desktop-rs v{} targeting compatibility with Google Drive for Desktop (Drive API v3)",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+
+    match cli.command {
+        Some(Command::Plan { state, json }) => cmd_plan(&state, json),
+        Some(Command::Tree {
+            changes,
+            export_office,
+            case_insensitive,
+            json,
+        }) => cmd_tree(&changes, export_office, case_insensitive, json),
+        Some(Command::Sync {
+            local,
+            mock_remote,
+            dry_run,
+            json,
+        }) => cmd_sync(&local, &mock_remote, dry_run, json),
+        None => {
+            println!(
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, or `sync` (run `--help` for usage).",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok(())
+        }
+    }
+}
+
+fn cmd_plan(state_path: &Path, json_out: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(state_path)?;
+    let snapshot: SyncSnapshot = serde_json::from_str(&raw)?;
+    let plan = plan_sync_v3(&snapshot)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
     } else {
-        println!("google-drive-desktop-rs v0.1.0 — run `cargo run -p gdrive_desktop-parity -- verify` for the differential parity harness.");
+        print_human_plan(&plan);
+    }
+    Ok(())
+}
+
+fn cmd_tree(
+    changes_path: &Path,
+    export_office: bool,
+    case_insensitive: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(changes_path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    let mut tree = DriveTree::new();
+
+    if val.is_array() {
+        let pages: Vec<ChangeListPage> = serde_json::from_value(val)?;
+        tree.apply_change_pages(&pages)?;
+    } else if val.get("changes").is_some() {
+        let page: ChangeListPage = serde_json::from_value(val)?;
+        tree.apply_change_page(&page)?;
+    } else {
+        let bundle: ChangesBundle = serde_json::from_value(val)?;
+        for sd in bundle.shared_drives {
+            tree.register_shared_drive(sd);
+        }
+        for f in bundle.remote_files.into_iter().chain(bundle.files) {
+            tree.upsert_file(f)?;
+        }
+        if !bundle.pages.is_empty() {
+            tree.apply_change_pages(&bundle.pages)?;
+        }
+    }
+
+    let cfg = TreeConfig {
+        workspace_policy: if export_office {
+            WorkspacePolicy::office_export()
+        } else {
+            WorkspacePolicy::StubLink
+        },
+        root_mode: RootMode::Auto,
+        case_insensitive,
+    };
+    let materialized = tree.materialize(&cfg)?;
+
+    if json_out {
+        let report = TreeOutput {
+            page_token: tree.page_token.clone(),
+            total_entries: materialized.entries.len(),
+            bijective: materialized.is_bijective(),
+            tree: materialized,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Drive Tree (entries={}, bijective={}, page_token={})",
+            materialized.entries.len(),
+            materialized.is_bijective(),
+            tree.page_token.as_deref().unwrap_or("<none>")
+        );
+        for (path, file_id) in &materialized.path_to_id {
+            if let Some(entry) = materialized.entries.get(file_id) {
+                let kind = if entry.is_folder {
+                    "[dir]"
+                } else if let Some(ws) = &entry.workspace {
+                    if let Some(exp) = &ws.export_mime_type {
+                        &format!("[workspace:export->{exp}]")
+                    } else {
+                        &format!("[workspace:.{}]", ws.extension)
+                    }
+                } else if let Some(sc) = &entry.shortcut {
+                    match sc {
+                        ShortcutResolution::Resolved {
+                            target_id,
+                            target_path,
+                            hops,
+                            ..
+                        } => &format!("[shortcut->{target_id} ({target_path}, hops={hops})]"),
+                        ShortcutResolution::Broken { target_id, reason } => {
+                            &format!("[shortcut:broken->{target_id} ({reason:?})]")
+                        }
+                        ShortcutResolution::Cycle { chain } => {
+                            &format!("[shortcut:cycle={}]", chain.join(" -> "))
+                        }
+                    }
+                } else {
+                    "[file]"
+                };
+                println!(
+                    "  {path}  (id={file_id}, remote={:?}) {kind}",
+                    entry.remote_name
+                );
+            }
+        }
+        if !materialized.parent_cycles.is_empty() {
+            println!("Parent cycles broken: {:?}", materialized.parent_cycles);
+        }
+        if !materialized.orphaned_ids.is_empty() {
+            println!("Orphaned fileIds: {:?}", materialized.orphaned_ids);
+        }
+    }
+    Ok(())
+}
+
+struct RemoteScan {
+    files: Vec<DriveFile>,
+    shared_drives: Vec<SharedDrive>,
+    id_to_rel: BTreeMap<String, String>,
+}
+
+struct LocalScan {
+    files: Vec<DriveFile>,
+    id_to_rel: BTreeMap<String, String>,
+}
+
+fn cmd_sync(
+    local_dir: &Path,
+    remote_dir: &Path,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !dry_run {
+        fs::create_dir_all(local_dir)?;
+        fs::create_dir_all(remote_dir)?;
+    }
+
+    let state_path = local_dir.join(STATE_FILE);
+    let prev_state: LocalSyncState = if state_path.exists() {
+        serde_json::from_str(&fs::read_to_string(&state_path)?)?
+    } else {
+        LocalSyncState::default()
+    };
+
+    let remote_scan = scan_remote_dir(remote_dir, &prev_state.path_to_id)?;
+    let local_scan = scan_local_dir(local_dir, &prev_state.path_to_id, &remote_scan.id_to_rel)?;
+
+    let snapshot = SyncSnapshot {
+        baseline: prev_state.baseline.clone(),
+        local: local_scan.files,
+        remote: remote_scan.files.clone(),
+        shared_drives: remote_scan.shared_drives,
+        config: SyncPlanConfig::default(),
+    };
+    let plan = plan_sync_v3(&snapshot)?;
+
+    if !dry_run {
+        apply_sync_plan_to_dirs(
+            local_dir,
+            remote_dir,
+            &plan,
+            &local_scan.id_to_rel,
+            &remote_scan.id_to_rel,
+        )?;
+
+        // Re-scan remote after applying mutations and persist fresh baseline.
+        let final_remote = scan_remote_dir(remote_dir, &prev_state.path_to_id)?;
+        let mut path_to_id = BTreeMap::new();
+        for (id, rel) in final_remote.id_to_rel {
+            path_to_id.insert(rel, id);
+        }
+        let next_state = LocalSyncState {
+            baseline: final_remote.files,
+            path_to_id,
+        };
+        let tmp = local_dir.join(".gdrive-state.json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(&next_state)?)?;
+        fs::rename(&tmp, &state_path)?;
+    }
+
+    if json_out {
+        let report = SyncCommandReport {
+            dry_run,
+            action_count: plan.actions.len(),
+            actions: plan.actions,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Sync {} ({} action(s)):",
+            if dry_run { "dry-run" } else { "completed" },
+            plan.actions.len()
+        );
+        print_human_plan(&plan);
+    }
+    Ok(())
+}
+
+fn scan_remote_dir(
+    remote_dir: &Path,
+    known_path_to_id: &BTreeMap<String, String>,
+) -> Result<RemoteScan, Box<dyn std::error::Error>> {
+    let meta_path = remote_dir.join(REMOTE_META_FILE);
+    let mut files = Vec::new();
+    let mut shared_drives = Vec::new();
+    let mut id_to_rel = BTreeMap::new();
+
+    if meta_path.exists() {
+        let meta: RemoteMetaFile = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        shared_drives = meta.shared_drives;
+        for f in meta.files {
+            id_to_rel.insert(f.id.clone(), f.name.clone());
+            files.push(f);
+        }
+        return Ok(RemoteScan {
+            files,
+            shared_drives,
+            id_to_rel,
+        });
+    }
+
+    if !remote_dir.exists() {
+        return Ok(RemoteScan {
+            files,
+            shared_drives,
+            id_to_rel,
+        });
+    }
+
+    let disk_entries = walk_files_sorted(remote_dir)?;
+    for rel in disk_entries {
+        let full = remote_dir.join(&rel);
+        let bytes = fs::read(&full)?;
+        let id = known_path_to_id
+            .get(&rel)
+            .cloned()
+            .unwrap_or_else(|| deterministic_file_id(&rel));
+        let md5 = md5_hex(&bytes);
+        let name = rel.clone();
+        id_to_rel.insert(id.clone(), rel);
+        files.push(DriveFile {
+            id,
+            name,
+            mime_type: MIME_OCTET_STREAM.to_string(),
+            parents: Vec::new(),
+            md5_checksum: Some(md5),
+            size: bytes.len() as u64,
+            modified_time: String::new(),
+            trashed: false,
+            drive_id: None,
+            shortcut_details: None,
+        });
+    }
+    Ok(RemoteScan {
+        files,
+        shared_drives,
+        id_to_rel,
+    })
+}
+
+fn scan_local_dir(
+    local_dir: &Path,
+    known_path_to_id: &BTreeMap<String, String>,
+    remote_id_to_rel: &BTreeMap<String, String>,
+) -> Result<LocalScan, Box<dyn std::error::Error>> {
+    let mut files = Vec::new();
+    let mut id_to_rel = BTreeMap::new();
+    if !local_dir.exists() {
+        return Ok(LocalScan { files, id_to_rel });
+    }
+
+    let mut rel_to_remote_id: BTreeMap<String, String> = BTreeMap::new();
+    for (id, rel) in remote_id_to_rel {
+        rel_to_remote_id.insert(rel.clone(), id.clone());
+    }
+
+    let disk_entries = walk_files_sorted(local_dir)?;
+    for rel in disk_entries {
+        let full = local_dir.join(&rel);
+        let bytes = fs::read(&full)?;
+        let id = known_path_to_id
+            .get(&rel)
+            .or_else(|| rel_to_remote_id.get(&rel))
+            .cloned()
+            .unwrap_or_else(|| deterministic_file_id(&rel));
+        let md5 = md5_hex(&bytes);
+        id_to_rel.insert(id.clone(), rel.clone());
+        files.push(DriveFile {
+            id,
+            name: rel,
+            mime_type: MIME_OCTET_STREAM.to_string(),
+            parents: Vec::new(),
+            md5_checksum: Some(md5),
+            size: bytes.len() as u64,
+            modified_time: String::new(),
+            trashed: false,
+            drive_id: None,
+            shortcut_details: None,
+        });
+    }
+    Ok(LocalScan { files, id_to_rel })
+}
+
+fn walk_files_sorted(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    walk_recursive(root, root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn walk_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == STATE_FILE
+            || name_str == REMOTE_META_FILE
+            || name_str == TRASH_DIR
+            || name_str.ends_with(".tmp")
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            walk_recursive(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root)?;
+            let posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push(posix);
+        }
+    }
+    Ok(())
+}
+
+fn deterministic_file_id(rel_path: &str) -> String {
+    let hash = md5_hex(rel_path.as_bytes());
+    let short = hash.get(..12).unwrap_or(hash.as_str());
+    format!("fid_{short}")
+}
+
+fn apply_sync_plan_to_dirs(
+    local_dir: &Path,
+    remote_dir: &Path,
+    plan: &SyncPlan,
+    local_id_to_rel: &BTreeMap<String, String>,
+    remote_id_to_rel: &BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for action in &plan.actions {
+        match action {
+            SyncAction::Download {
+                file_id,
+                local_path,
+                remote_name,
+                workspace,
+                ..
+            }
+            | SyncAction::UpdateLocal {
+                file_id,
+                local_path,
+                remote_name,
+                workspace,
+                ..
+            } => {
+                let dst = local_dir.join(local_path);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if let Some(stub) = workspace.as_ref().and_then(|w| w.stub_json.as_ref()) {
+                    fs::write(&dst, stub.as_bytes())?;
+                } else {
+                    let src_rel = remote_id_to_rel
+                        .get(file_id)
+                        .map(String::as_str)
+                        .unwrap_or(remote_name.as_str());
+                    let src = remote_dir.join(src_rel);
+                    if src.exists() {
+                        fs::copy(&src, &dst)?;
+                    }
+                }
+            }
+            SyncAction::Upload {
+                file_id,
+                local_path,
+                name,
+                ..
+            } => {
+                let src_rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(local_path.as_str());
+                let src = local_dir.join(src_rel);
+                let dst = remote_dir.join(name);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if src.exists() {
+                    fs::copy(&src, &dst)?;
+                }
+            }
+            SyncAction::UpdateRemote {
+                file_id,
+                local_path,
+                ..
+            } => {
+                let src_rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(local_path.as_str());
+                let dst_rel = remote_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(src_rel);
+                let src = local_dir.join(src_rel);
+                let dst = remote_dir.join(dst_rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if src.exists() {
+                    fs::copy(&src, &dst)?;
+                }
+            }
+            SyncAction::PreserveConflictCopy {
+                file_id,
+                original_name,
+                conflict_copy_name,
+                ..
+            } => {
+                let src_rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(original_name.as_str());
+                let src = local_dir.join(src_rel);
+                let dst_local = local_dir.join(conflict_copy_name);
+                let dst_remote = remote_dir.join(conflict_copy_name);
+                if src.exists() {
+                    if let Some(p) = dst_local.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::copy(&src, &dst_local)?;
+                    if let Some(p) = dst_remote.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::copy(&src, &dst_remote)?;
+                }
+            }
+            SyncAction::TrashLocal {
+                file_id,
+                local_path,
+                ..
+            } => {
+                let rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(local_path.as_str());
+                let src = local_dir.join(rel);
+                if src.exists() {
+                    let trash_dst = local_dir.join(TRASH_DIR).join(rel);
+                    if let Some(p) = trash_dst.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::rename(&src, &trash_dst)?;
+                }
+            }
+            SyncAction::TrashRemote { file_id, name } => {
+                let rel = remote_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(name.as_str());
+                let src = remote_dir.join(rel);
+                if src.exists() {
+                    let trash_dst = remote_dir.join(TRASH_DIR).join(rel);
+                    if let Some(p) = trash_dst.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::rename(&src, &trash_dst)?;
+                }
+            }
+            SyncAction::RenameLocal {
+                file_id,
+                from_name,
+                local_path,
+                ..
+            } => {
+                let src_rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(from_name.as_str());
+                let src = local_dir.join(src_rel);
+                let dst = local_dir.join(local_path);
+                if src.exists() {
+                    if let Some(p) = dst.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::rename(&src, &dst)?;
+                }
+            }
+            SyncAction::RenameRemote {
+                file_id,
+                from_name,
+                to_name,
+            } => {
+                let src_rel = remote_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(from_name.as_str());
+                let src = remote_dir.join(src_rel);
+                let dst = remote_dir.join(to_name);
+                if src.exists() {
+                    if let Some(p) = dst.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::rename(&src, &dst)?;
+                }
+            }
+            SyncAction::MoveLocal {
+                file_id,
+                local_path,
+                ..
+            } => {
+                if let Some(src_rel) = local_id_to_rel.get(file_id) {
+                    let src = local_dir.join(src_rel);
+                    let dst = local_dir.join(local_path);
+                    if src.exists() {
+                        if let Some(p) = dst.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        fs::rename(&src, &dst)?;
+                    }
+                }
+            }
+            SyncAction::MoveRemote { .. } | SyncAction::ResolveShortcut { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn print_human_plan(plan: &SyncPlan) {
+    if plan.actions.is_empty() {
+        println!("  (up to date — 0 actions)");
+        return;
+    }
+    for action in &plan.actions {
+        match action {
+            SyncAction::Upload {
+                file_id,
+                local_path,
+                size,
+                chunks,
+                ..
+            } => println!(
+                "  UPLOAD       {file_id}  {local_path}  ({size} bytes, {} chunk(s))",
+                chunks.len()
+            ),
+            SyncAction::Download {
+                file_id,
+                local_path,
+                mime_type,
+                ..
+            } => println!("  DOWNLOAD     {file_id}  {local_path}  [{mime_type}]"),
+            SyncAction::UpdateRemote {
+                file_id,
+                local_path,
+                size,
+                chunks,
+            } => println!(
+                "  UPDATE_REM   {file_id}  {local_path}  ({size} bytes, {} chunk(s))",
+                chunks.len()
+            ),
+            SyncAction::UpdateLocal {
+                file_id,
+                local_path,
+                ..
+            } => println!("  UPDATE_LOC   {file_id}  {local_path}"),
+            SyncAction::RenameLocal {
+                file_id,
+                from_name,
+                to_name,
+                local_path,
+            } => println!("  RENAME_LOC   {file_id}  {from_name:?} -> {to_name:?} ({local_path})"),
+            SyncAction::RenameRemote {
+                file_id,
+                from_name,
+                to_name,
+            } => println!("  RENAME_REM   {file_id}  {from_name:?} -> {to_name:?}"),
+            SyncAction::MoveLocal {
+                file_id,
+                from_parent,
+                to_parent,
+                local_path,
+                ..
+            } => println!(
+                "  MOVE_LOC     {file_id}  {from_parent:?} -> {to_parent:?} ({local_path})"
+            ),
+            SyncAction::MoveRemote {
+                file_id,
+                from_parent,
+                to_parent,
+                ..
+            } => println!("  MOVE_REM     {file_id}  {from_parent:?} -> {to_parent:?}"),
+            SyncAction::TrashLocal {
+                file_id,
+                local_path,
+                ..
+            } => println!("  TRASH_LOC    {file_id}  {local_path}"),
+            SyncAction::TrashRemote { file_id, name } => {
+                println!("  TRASH_REM    {file_id}  {name}")
+            }
+            SyncAction::PreserveConflictCopy {
+                file_id,
+                conflict_copy_name,
+                reason,
+                ..
+            } => println!(
+                "  CONFLICT     {file_id}  preserve -> {conflict_copy_name:?} ({reason:?})"
+            ),
+            SyncAction::ResolveShortcut {
+                file_id,
+                local_path,
+                resolution,
+            } => println!("  SHORTCUT     {file_id}  {local_path} -> {resolution:?}"),
+        }
     }
 }

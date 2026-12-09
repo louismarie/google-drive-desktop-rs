@@ -12,6 +12,81 @@
       "id": "02_trash_and_conflict",
       "description": "Remote trash vs local edit preserves local file instead of deleting silently",
       "fixture": "fixtures/02_trash_and_conflict.json"
+    },
+    {
+      "id": "03_triple_duplicates_and_extensionless",
+      "description": "Three duplicate sibling PDFs, extensionless Makefiles, and adversarial pre-existing disambiguated collision",
+      "fixture": "fixtures/03_triple_duplicates_and_extensionless.json"
+    },
+    {
+      "id": "04_shared_drives_isolation",
+      "description": "My Drive and Shared Drives (Engineering, Finance) isolated cleanly with cross-drive orphan safety",
+      "fixture": "fixtures/04_shared_drives_isolation.json"
+    },
+    {
+      "id": "05_workspace_placeholders_stubs",
+      "description": "Google Workspace Docs/Sheets/Slides/Drawings/Forms mapped to .gdoc/.gsheet/.gslides/.gdraw/.gform JSON stubs",
+      "fixture": "fixtures/05_workspace_placeholders_stubs.json"
+    },
+    {
+      "id": "06_workspace_export_policy",
+      "description": "Configurable Google Workspace export MIME mapping (.docx, .xlsx, .pdf) with stub fallback",
+      "fixture": "fixtures/06_workspace_export_policy.json"
+    },
+    {
+      "id": "07_shortcut_resolution",
+      "description": "Single-hop and multi-hop Drive shortcut resolution plus missing and trashed target detection",
+      "fixture": "fixtures/07_shortcut_resolution.json"
+    },
+    {
+      "id": "08_shortcut_cycle_breaking",
+      "description": "Self-loop, 3-node circular, and lasso shortcut graphs terminate deterministically with full cycle chain",
+      "fixture": "fixtures/08_shortcut_cycle_breaking.json"
+    },
+    {
+      "id": "09_remote_trash_vs_local_edit_v3",
+      "description": "Drive v3 three-way sync protects locally edited file on remote trash while trashing unmodified local file",
+      "fixture": "fixtures/09_remote_trash_vs_local_edit_v3.json"
+    },
+    {
+      "id": "10_edit_edit_conflict_preservation",
+      "description": "Concurrent edit-edit conflict preserves local edits as conflict copy alongside remote update",
+      "fixture": "fixtures/10_edit_edit_conflict_preservation.json"
+    },
+    {
+      "id": "11_rename_and_move_by_file_id",
+      "description": "Remote/local renames, folder moves, and cross-Shared-Drive moves tracked cleanly by fileId",
+      "fixture": "fixtures/11_rename_and_move_by_file_id.json"
+    },
+    {
+      "id": "12_changes_list_multipage_tokens",
+      "description": "Multi-page Drive v3 changes.list pagination advancing startPageToken -> nextPageToken -> newStartPageToken",
+      "fixture": "fixtures/12_changes_list_multipage_tokens.json"
+    },
+    {
+      "id": "13_os_illegal_filename_escaping",
+      "description": "OS-illegal characters and Windows reserved device names sanitized while preserving remote name by fileId",
+      "fixture": "fixtures/13_os_illegal_filename_escaping.json"
+    },
+    {
+      "id": "14_resumable_upload_chunk_planner",
+      "description": "Drive v3 resumable upload chunk planner enforcing 256 KiB alignment and exact Content-Range headers",
+      "fixture": "fixtures/14_resumable_upload_chunk_planner.json"
+    },
+    {
+      "id": "15_parent_folder_cycle_recovery",
+      "description": "Circular parent folder graph broken deterministically and trashed ancestor hides descendants",
+      "fixture": "fixtures/15_parent_folder_cycle_recovery.json"
+    },
+    {
+      "id": "16_multiclient_crash_recovery",
+      "description": "Multi-client crash-safe sync simulation with mid-sync crash injection proving convergence and zero data loss",
+      "fixture": "fixtures/16_multiclient_crash_recovery.json"
+    },
+    {
+      "id": "17_scale_5000_item_tree",
+      "description": "5,000-item Drive tree materialization (Shared Drives, duplicates, Workspace docs, shortcuts) verified bijective and deterministic",
+      "fixture": "fixtures/17_scale_5000_item_tree.json"
     }
   ]
 }

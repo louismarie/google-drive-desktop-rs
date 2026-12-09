@@ -1,0 +1,60 @@
+{
+  "kind": "change_stream",
+  "pages": [
+    {
+      "startPageToken": "10",
+      "nextPageToken": "11",
+      "changes": [
+        {
+          "fileId": "d1",
+          "file": {"id": "d1", "name": "Projects", "mimeType": "application/vnd.google-apps.folder"}
+        },
+        {
+          "fileId": "f1",
+          "file": {"id": "f1", "name": "Alpha.md", "parents": ["d1"], "md5Checksum": "m1"}
+        },
+        {
+          "fileId": "f2",
+          "file": {"id": "f2", "name": "Temp.md", "parents": ["d1"], "md5Checksum": "m2"}
+        }
+      ]
+    },
+    {
+      "nextPageToken": "12",
+      "changes": [
+        {
+          "fileId": "f1",
+          "file": {"id": "f1", "name": "Alpha_v2.md", "parents": ["d1"], "md5Checksum": "m1_v2"}
+        },
+        {
+          "fileId": "f2",
+          "removed": true
+        },
+        {
+          "fileId": "f3",
+          "file": {"id": "f3", "name": "Trashed.md", "parents": ["d1"], "md5Checksum": "m3", "trashed": false}
+        }
+      ]
+    },
+    {
+      "newStartPageToken": "15",
+      "changes": [
+        {
+          "fileId": "f3",
+          "file": {"id": "f3", "name": "Trashed.md", "parents": ["d1"], "md5Checksum": "m3", "trashed": true}
+        },
+        {
+          "fileId": "f4",
+          "file": {"id": "f4", "name": "Specs", "parents": ["d1"], "mimeType": "application/vnd.google-apps.document"}
+        }
+      ]
+    }
+  ],
+  "expected_final_token": "15",
+  "expected_paths": {
+    "d1": "Projects",
+    "f1": "Projects/Alpha_v2.md",
+    "f4": "Projects/Specs.gdoc"
+  },
+  "expected_absent_ids": ["f2", "f3"]
+}

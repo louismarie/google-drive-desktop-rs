@@ -1,0 +1,27 @@
+{
+  "kind": "tree_materialize",
+  "files": [
+    {"id": "f1", "name": "Q1/Q2:Report*.pdf", "md5Checksum": "m1"},
+    {"id": "f2", "name": "bad\u0000name\\test?.txt", "md5Checksum": "m2"},
+    {"id": "f3", "name": "CON", "md5Checksum": "m3"},
+    {"id": "f4", "name": "NUL.txt", "md5Checksum": "m4"},
+    {"id": "f5", "name": "COM1.pdf", "md5Checksum": "m5"},
+    {"id": "f6", "name": "a<b>c|d\"e.md", "md5Checksum": "m6"},
+    {"id": "f7", "name": "trailing. ", "md5Checksum": "m7"}
+  ],
+  "expected_paths": {
+    "f1": "Q1_Q2_Report_.pdf",
+    "f2": "bad_name_test_.txt",
+    "f3": "_CON",
+    "f4": "_NUL.txt",
+    "f5": "_COM1.pdf",
+    "f6": "a_b_c_d_e.md",
+    "f7": "trailing"
+  },
+  "expected_remote_names": {
+    "f1": "Q1/Q2:Report*.pdf",
+    "f2": "bad\u0000name\\test?.txt",
+    "f3": "CON",
+    "f4": "NUL.txt"
+  }
+}

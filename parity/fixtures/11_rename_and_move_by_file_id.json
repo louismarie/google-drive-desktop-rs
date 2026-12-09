@@ -1,0 +1,62 @@
+{
+  "kind": "sync_v3",
+  "snapshot": {
+    "shared_drives": [
+      {"id": "sd1", "name": "Alpha"},
+      {"id": "sd2", "name": "Beta"}
+    ],
+    "baseline": [
+      {"id": "d1", "name": "Inbox", "mimeType": "application/vnd.google-apps.folder"},
+      {"id": "d2", "name": "Done", "mimeType": "application/vnd.google-apps.folder"},
+      {"id": "f_rem_ren", "name": "Old.txt", "parents": ["d1"], "md5Checksum": "h1"},
+      {"id": "f_loc_ren", "name": "Draft.txt", "parents": ["d1"], "md5Checksum": "h2"},
+      {"id": "f_rem_mov", "name": "Task.txt", "parents": ["d1"], "md5Checksum": "h3"},
+      {"id": "f_sd_mov", "name": "Asset.bin", "driveId": "sd1", "md5Checksum": "h4"}
+    ],
+    "local": [
+      {"id": "d1", "name": "Inbox", "mimeType": "application/vnd.google-apps.folder"},
+      {"id": "d2", "name": "Done", "mimeType": "application/vnd.google-apps.folder"},
+      {"id": "f_rem_ren", "name": "Old.txt", "parents": ["d1"], "md5Checksum": "h1"},
+      {"id": "f_loc_ren", "name": "Final.txt", "parents": ["d1"], "md5Checksum": "h2"},
+      {"id": "f_rem_mov", "name": "Task.txt", "parents": ["d1"], "md5Checksum": "h3"},
+      {"id": "f_sd_mov", "name": "Asset.bin", "driveId": "sd1", "md5Checksum": "h4"}
+    ],
+    "remote": [
+      {"id": "d1", "name": "Inbox", "mimeType": "application/vnd.google-apps.folder"},
+      {"id": "d2", "name": "Done", "mimeType": "application/vnd.google-apps.folder"},
+      {"id": "f_rem_ren", "name": "Renamed.txt", "parents": ["d1"], "md5Checksum": "h1"},
+      {"id": "f_loc_ren", "name": "Draft.txt", "parents": ["d1"], "md5Checksum": "h2"},
+      {"id": "f_rem_mov", "name": "Task.txt", "parents": ["d2"], "md5Checksum": "h3"},
+      {"id": "f_sd_mov", "name": "Asset.bin", "driveId": "sd2", "md5Checksum": "h4"}
+    ]
+  },
+  "expected_actions": [
+    {
+      "action": "rename_remote",
+      "file_id": "f_loc_ren",
+      "from_name": "Draft.txt",
+      "to_name": "Final.txt"
+    },
+    {
+      "action": "move_local",
+      "file_id": "f_rem_mov",
+      "from_parent": "d1",
+      "to_parent": "d2",
+      "local_path": "My Drive/Done/Task.txt"
+    },
+    {
+      "action": "rename_local",
+      "file_id": "f_rem_ren",
+      "from_name": "Old.txt",
+      "to_name": "Renamed.txt",
+      "local_path": "My Drive/Inbox/Renamed.txt"
+    },
+    {
+      "action": "move_local",
+      "file_id": "f_sd_mov",
+      "from_drive": "sd1",
+      "to_drive": "sd2",
+      "local_path": "Shared Drives/Beta/Asset.bin"
+    }
+  ]
+}

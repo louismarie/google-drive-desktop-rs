@@ -1,0 +1,32 @@
+{
+  "kind": "sync_v3",
+  "snapshot": {
+    "baseline": [
+      {"id": "f1", "name": "Contract.pdf", "md5Checksum": "v1"},
+      {"id": "f2", "name": "OldDraft.txt", "md5Checksum": "c1"}
+    ],
+    "local": [
+      {"id": "f1", "name": "Contract.pdf", "md5Checksum": "v2_local"},
+      {"id": "f2", "name": "OldDraft.txt", "md5Checksum": "c1"}
+    ],
+    "remote": [
+      {"id": "f1", "name": "Contract.pdf", "md5Checksum": "v1", "trashed": true},
+      {"id": "f2", "name": "OldDraft.txt", "md5Checksum": "c1", "trashed": true}
+    ]
+  },
+  "expected_actions": [
+    {
+      "action": "preserve_conflict_copy",
+      "file_id": "f1",
+      "original_name": "Contract.pdf",
+      "conflict_copy_name": "Contract (conflict copy f1).pdf",
+      "reason": "remote_trashed_vs_local_edit"
+    },
+    {
+      "action": "trash_local",
+      "file_id": "f2",
+      "local_path": "OldDraft.txt",
+      "name": "OldDraft.txt"
+    }
+  ]
+}

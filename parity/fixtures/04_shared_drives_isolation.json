@@ -1,0 +1,24 @@
+{
+  "kind": "tree_materialize",
+  "shared_drives": [
+    {"id": "sd_eng", "name": "Engineering"},
+    {"id": "sd_fin", "name": "Finance"}
+  ],
+  "files": [
+    {"id": "my_dir", "name": "Quarterly", "mimeType": "application/vnd.google-apps.folder"},
+    {"id": "my_file", "name": "Plan.pdf", "parents": ["my_dir"], "md5Checksum": "m1"},
+    {"id": "eng_dir", "name": "Quarterly", "mimeType": "application/vnd.google-apps.folder", "driveId": "sd_eng", "parents": ["sd_eng"]},
+    {"id": "eng_file", "name": "Plan.pdf", "driveId": "sd_eng", "parents": ["eng_dir"], "md5Checksum": "m2"},
+    {"id": "fin_file", "name": "Plan.pdf", "driveId": "sd_fin", "parents": ["sd_fin"], "md5Checksum": "m3"},
+    {"id": "cross_orphan", "name": "CrossDrive.pdf", "driveId": "sd_fin", "parents": ["eng_dir"], "md5Checksum": "m4"}
+  ],
+  "expected_paths": {
+    "cross_orphan": "Shared Drives/Finance/CrossDrive.pdf",
+    "eng_dir": "Shared Drives/Engineering/Quarterly",
+    "eng_file": "Shared Drives/Engineering/Quarterly/Plan.pdf",
+    "fin_file": "Shared Drives/Finance/Plan.pdf",
+    "my_dir": "My Drive/Quarterly",
+    "my_file": "My Drive/Quarterly/Plan.pdf"
+  },
+  "expected_orphans": ["cross_orphan"]
+}

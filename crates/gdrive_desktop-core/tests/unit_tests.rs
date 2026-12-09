@@ -1,0 +1,1130 @@
+use gdrive_desktop_core::{
+    apply_workspace_extension, build_workspace_placeholder, conflict_copy_name,
+    disambiguate_local_names, md5_hex, plan_drive_sync, plan_resumable_upload, plan_sync_v3,
+    render_workspace_stub, sanitize_filename, BrokenShortcutReason, ChangeListPage, ConflictReason,
+    DriveChange, DriveFile, DriveItem, DriveTree, ExportFormat, GDriveError, RootMode, SharedDrive,
+    ShortcutResolution, SimOp, SyncAction, SyncPlanConfig, SyncSimulator, SyncSnapshot, TreeConfig,
+    WorkspaceKind, WorkspacePolicy, WorkspaceStub, DEFAULT_CHUNK_SIZE, MIME_GOOGLE_DOC,
+    MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn test_md5_rfc1321_vectors() {
+    assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
+    assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(
+        md5_hex(b"message digest"),
+        "f96b697d7cb7938d525a2f31aaf161d0"
+    );
+    assert_eq!(
+        md5_hex(b"abcdefghijklmnopqrstuvwxyz"),
+        "c3fcd3d76192e4007dfb496cca67e13b"
+    );
+    assert_eq!(
+        md5_hex(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+        "d174ab98d277d9f5a5611c2c9f419d9f"
+    );
+}
+
+#[test]
+fn test_sanitize_illegal_chars() {
+    assert_eq!(sanitize_filename("Q1/Q2:Report*.pdf"), "Q1_Q2_Report_.pdf");
+    assert_eq!(
+        sanitize_filename("bad\0name\\test?.txt"),
+        "bad_name_test_.txt"
+    );
+    assert_eq!(sanitize_filename("a<b>c|d\"e.md"), "a_b_c_d_e.md");
+    assert_eq!(sanitize_filename("ctrl\x01\x1fname.bin"), "ctrl__name.bin");
+}
+
+#[test]
+fn test_sanitize_windows_reserved_names_and_dots() {
+    assert_eq!(sanitize_filename("CON"), "_CON");
+    assert_eq!(sanitize_filename("con.txt"), "_con.txt");
+    assert_eq!(sanitize_filename("NUL.pdf"), "_NUL.pdf");
+    assert_eq!(sanitize_filename("COM1.log"), "_COM1.log");
+    assert_eq!(sanitize_filename("LPT9"), "_LPT9");
+    assert_eq!(sanitize_filename("."), "_");
+    assert_eq!(sanitize_filename(".."), "__");
+    assert_eq!(sanitize_filename(""), "_");
+    assert_eq!(sanitize_filename("trailing. "), "trailing");
+}
+
+#[test]
+fn test_duplicate_sibling_disambiguation_two_and_three() {
+    let files = vec![
+        DriveFile::regular("f3", "Report.pdf", "m3"),
+        DriveFile::regular("f1", "Report.pdf", "m1"),
+        DriveFile::regular("f2", "Report.pdf", "m2"),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.entries["f1"].local_path, "Report.pdf");
+    assert_eq!(mat.entries["f2"].local_path, "Report (f2).pdf");
+    assert_eq!(mat.entries["f3"].local_path, "Report (f3).pdf");
+}
+
+#[test]
+fn test_duplicate_extensionless_and_dotfiles() {
+    let files = vec![
+        DriveFile::regular("id1", "Makefile", "a"),
+        DriveFile::regular("id2", "Makefile", "b"),
+        DriveFile::regular("id3", ".env", "c"),
+        DriveFile::regular("id4", ".env", "d"),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.entries["id1"].local_path, "Makefile");
+    assert_eq!(mat.entries["id2"].local_path, "Makefile (id2)");
+    assert_eq!(mat.entries["id3"].local_path, ".env");
+    assert_eq!(mat.entries["id4"].local_path, ".env (id4)");
+}
+
+#[test]
+fn test_adversarial_collision_with_preexisting_disambiguated_name() {
+    let files = vec![
+        DriveFile::regular("f1", "Report.pdf", "a"),
+        DriveFile::regular("f2", "Report.pdf", "b"),
+        DriveFile::regular("f3", "Report (f2).pdf", "c"),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.entries.len(), 3);
+    assert_eq!(mat.path_to_id.len(), 3);
+    assert_eq!(mat.entries["f3"].local_path, "Report (f2).pdf");
+    assert_eq!(mat.entries["f1"].local_path, "Report.pdf");
+    assert_eq!(mat.entries["f2"].local_path, "Report (f2)_2.pdf");
+}
+
+#[test]
+fn test_case_insensitive_disambiguation_mode() {
+    let files = vec![
+        DriveFile::regular("f1", "README.md", "a"),
+        DriveFile::regular("f2", "readme.md", "b"),
+    ];
+    let cfg = TreeConfig {
+        case_insensitive: true,
+        ..TreeConfig::default()
+    };
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&cfg)
+        .unwrap();
+    assert!(mat.is_bijective());
+    let lower: BTreeSet<String> = mat
+        .sorted_paths()
+        .into_iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    assert_eq!(lower.len(), 2);
+}
+
+#[test]
+fn test_disambiguation_stability_across_input_permutations() {
+    let f1 = DriveFile::regular("f1", "Notes.txt", "1");
+    let f2 = DriveFile::regular("f2", "Notes.txt", "2");
+    let f3 = DriveFile::regular("f3", "Notes.txt", "3");
+
+    let m1 = DriveTree::from_files(&[f1.clone(), f2.clone(), f3.clone()], &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    let m2 = DriveTree::from_files(&[f3, f1, f2], &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert_eq!(m1, m2);
+}
+
+#[test]
+fn test_workspace_stub_link_all_five_kinds() {
+    let kinds = [
+        ("d1", "Design", MIME_GOOGLE_DOC, "Design.gdoc", "document"),
+        (
+            "s1",
+            "Budget",
+            MIME_GOOGLE_SHEET,
+            "Budget.gsheet",
+            "spreadsheets",
+        ),
+        (
+            "p1",
+            "Roadmap",
+            MIME_GOOGLE_SLIDES,
+            "Roadmap.gslides",
+            "presentation",
+        ),
+        (
+            "r1",
+            "Diagram",
+            MIME_GOOGLE_DRAWING,
+            "Diagram.gdraw",
+            "drawings",
+        ),
+        ("f1", "Survey", MIME_GOOGLE_FORM, "Survey.gform", "forms"),
+    ];
+    for (id, name, mime, expected_name, url_part) in kinds {
+        let ext_name = apply_workspace_extension(name, mime, &WorkspacePolicy::StubLink);
+        assert_eq!(ext_name, expected_name);
+        let ph = build_workspace_placeholder(id, mime, &WorkspacePolicy::StubLink)
+            .unwrap()
+            .unwrap();
+        assert!(ph.export_mime_type.is_none());
+        let stub_json = ph.stub_json.unwrap();
+        let parsed: WorkspaceStub = serde_json::from_str(&stub_json).unwrap();
+        assert_eq!(parsed.doc_id, id);
+        assert!(parsed.url.contains(url_part));
+        assert!(parsed.url.contains(id));
+    }
+}
+
+#[test]
+fn test_workspace_office_export_policy() {
+    let policy = WorkspacePolicy::office_export();
+    assert_eq!(
+        apply_workspace_extension("Spec", MIME_GOOGLE_DOC, &policy),
+        "Spec.docx"
+    );
+    assert_eq!(
+        apply_workspace_extension("Spec.docx", MIME_GOOGLE_DOC, &policy),
+        "Spec.docx"
+    );
+    assert_eq!(
+        apply_workspace_extension("Model", MIME_GOOGLE_SHEET, &policy),
+        "Model.xlsx"
+    );
+    assert_eq!(
+        apply_workspace_extension("Deck", MIME_GOOGLE_SLIDES, &policy),
+        "Deck.pptx"
+    );
+    let ph = build_workspace_placeholder("doc42", MIME_GOOGLE_DOC, &policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ph.extension, "docx");
+    assert_eq!(
+        ph.export_mime_type.as_deref(),
+        Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    );
+    assert!(ph.stub_json.is_none());
+}
+
+#[test]
+fn test_workspace_custom_partial_export_falls_back_to_stub() {
+    let mut formats = BTreeMap::new();
+    formats.insert(
+        WorkspaceKind::Document,
+        ExportFormat {
+            extension: "pdf".into(),
+            mime_type: "application/pdf".into(),
+        },
+    );
+    let policy = WorkspacePolicy::Export { formats };
+    let doc_ph = build_workspace_placeholder("d1", MIME_GOOGLE_DOC, &policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc_ph.extension, "pdf");
+    assert!(doc_ph.stub_json.is_none());
+
+    let sheet_ph = build_workspace_placeholder("s1", MIME_GOOGLE_SHEET, &policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sheet_ph.extension, "gsheet");
+    assert!(sheet_ph.stub_json.is_some());
+}
+
+#[test]
+fn test_render_workspace_stub_is_valid_json() {
+    let raw = render_workspace_stub("abc123", WorkspaceKind::Spreadsheet).unwrap();
+    let parsed: WorkspaceStub = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.doc_id, "abc123");
+    assert_eq!(
+        parsed.url,
+        "https://docs.google.com/spreadsheets/d/abc123/edit"
+    );
+    assert_eq!(parsed.mime_type, MIME_GOOGLE_SHEET);
+}
+
+#[test]
+fn test_shared_drives_isolation_and_same_names() {
+    let sds = vec![
+        SharedDrive {
+            id: "sd_eng".into(),
+            name: "Engineering".into(),
+        },
+        SharedDrive {
+            id: "sd_fin".into(),
+            name: "Finance".into(),
+        },
+    ];
+    let files = vec![
+        DriveFile::regular("my1", "Budget.pdf", "m1"),
+        DriveFile::regular("eng1", "Budget.pdf", "m2")
+            .with_drive("sd_eng")
+            .with_parent("sd_eng"),
+        DriveFile::regular("fin1", "Budget.pdf", "m3")
+            .with_drive("sd_fin")
+            .with_parent("sd_fin"),
+    ];
+    let mat = DriveTree::from_files(&files, &sds)
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.entries["my1"].local_path, "My Drive/Budget.pdf");
+    assert_eq!(
+        mat.entries["eng1"].local_path,
+        "Shared Drives/Engineering/Budget.pdf"
+    );
+    assert_eq!(
+        mat.entries["fin1"].local_path,
+        "Shared Drives/Finance/Budget.pdf"
+    );
+}
+
+#[test]
+fn test_duplicate_shared_drive_names_disambiguated() {
+    let sds = vec![
+        SharedDrive {
+            id: "sd_1".into(),
+            name: "Team".into(),
+        },
+        SharedDrive {
+            id: "sd_2".into(),
+            name: "Team".into(),
+        },
+    ];
+    let files = vec![
+        DriveFile::regular("f1", "Doc.txt", "a").with_drive("sd_1"),
+        DriveFile::regular("f2", "Doc.txt", "b").with_drive("sd_2"),
+    ];
+    let mat = DriveTree::from_files(&files, &sds)
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.entries["f1"].local_path, "Shared Drives/Team/Doc.txt");
+    assert_eq!(
+        mat.entries["f2"].local_path,
+        "Shared Drives/Team (sd_2)/Doc.txt"
+    );
+}
+
+#[test]
+fn test_cross_drive_parent_link_isolated_as_orphan() {
+    let sds = vec![SharedDrive {
+        id: "sd1".into(),
+        name: "Alpha".into(),
+    }];
+    let files = vec![
+        DriveFile::folder("dir_my", "Personal"),
+        DriveFile::regular("f_sd", "Report.pdf", "x")
+            .with_drive("sd1")
+            .with_parent("dir_my"),
+    ];
+    let mat = DriveTree::from_files(&files, &sds)
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert!(mat.orphaned_ids.contains("f_sd"));
+    assert_eq!(
+        mat.entries["f_sd"].local_path,
+        "Shared Drives/Alpha/Report.pdf"
+    );
+}
+
+#[test]
+fn test_shortcut_single_and_multihop_resolution() {
+    let files = vec![
+        DriveFile::folder("dir1", "Docs"),
+        DriveFile::regular("target1", "Manual.pdf", "abc").with_parent("dir1"),
+        DriveFile::shortcut(
+            "sc1",
+            "Manual Link",
+            "target1",
+            Some(MIME_OCTET_STREAM.into()),
+        ),
+        DriveFile::shortcut("sc2", "Chained Link", "sc1", Some(MIME_SHORTCUT.into())),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert_eq!(
+        mat.shortcuts.get("sc1"),
+        Some(&ShortcutResolution::Resolved {
+            target_id: "target1".into(),
+            target_path: "Docs/Manual.pdf".into(),
+            target_mime_type: MIME_OCTET_STREAM.into(),
+            hops: 1,
+        })
+    );
+    assert_eq!(
+        mat.shortcuts.get("sc2"),
+        Some(&ShortcutResolution::Resolved {
+            target_id: "target1".into(),
+            target_path: "Docs/Manual.pdf".into(),
+            target_mime_type: MIME_OCTET_STREAM.into(),
+            hops: 2,
+        })
+    );
+}
+
+#[test]
+fn test_shortcut_self_loop_and_3_cycle_termination() {
+    let files = vec![
+        DriveFile::shortcut("self1", "SelfLoop", "self1", Some(MIME_SHORTCUT.into())),
+        DriveFile::shortcut("a", "LinkA", "b", Some(MIME_SHORTCUT.into())),
+        DriveFile::shortcut("b", "LinkB", "c", Some(MIME_SHORTCUT.into())),
+        DriveFile::shortcut("c", "LinkC", "a", Some(MIME_SHORTCUT.into())),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert_eq!(
+        mat.shortcuts.get("self1"),
+        Some(&ShortcutResolution::Cycle {
+            chain: vec!["self1".into(), "self1".into()],
+        })
+    );
+    assert_eq!(
+        mat.shortcuts.get("a"),
+        Some(&ShortcutResolution::Cycle {
+            chain: vec!["a".into(), "b".into(), "c".into(), "a".into()],
+        })
+    );
+}
+
+#[test]
+fn test_shortcut_broken_missing_and_trashed_targets() {
+    let files = vec![
+        DriveFile::regular("dead", "Old.pdf", "x").with_trashed(true),
+        DriveFile::shortcut("sc_trashed", "ToTrashed", "dead", None),
+        DriveFile::shortcut("sc_missing", "ToMissing", "nonexistent", None),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert_eq!(
+        mat.shortcuts.get("sc_trashed"),
+        Some(&ShortcutResolution::Broken {
+            target_id: "dead".into(),
+            reason: BrokenShortcutReason::TargetTrashed,
+        })
+    );
+    assert_eq!(
+        mat.shortcuts.get("sc_missing"),
+        Some(&ShortcutResolution::Broken {
+            target_id: "nonexistent".into(),
+            reason: BrokenShortcutReason::MissingTarget,
+        })
+    );
+}
+
+#[test]
+fn test_parent_folder_cycle_and_trashed_ancestor() {
+    let files = vec![
+        DriveFile::folder("d_a", "FolderA").with_parent("d_b"),
+        DriveFile::folder("d_b", "FolderB").with_parent("d_a"),
+        DriveFile::regular("child_in_cycle", "Inside.txt", "m1").with_parent("d_b"),
+        DriveFile::folder("d_trash", "DeletedDir").with_trashed(true),
+        DriveFile::regular("child_trashed", "Hidden.txt", "m2").with_parent("d_trash"),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.parent_cycles, vec![vec!["d_a", "d_b", "d_a"]]);
+    assert_eq!(mat.entries["d_a"].local_path, "FolderA");
+    assert_eq!(mat.entries["d_b"].local_path, "FolderA/FolderB");
+    assert_eq!(
+        mat.entries["child_in_cycle"].local_path,
+        "FolderA/FolderB/Inside.txt"
+    );
+    assert!(!mat.entries.contains_key("child_trashed"));
+}
+
+#[test]
+fn test_changes_list_multipage_token_advancement_and_removal() {
+    let mut tree = DriveTree::new();
+    let page1 = ChangeListPage {
+        start_page_token: Some("100".into()),
+        next_page_token: Some("101".into()),
+        new_start_page_token: None,
+        changes: vec![
+            DriveChange {
+                file_id: "f1".into(),
+                removed: false,
+                drive_id: None,
+                time: None,
+                file: Some(DriveFile::regular("f1", "Alpha.txt", "m1")),
+            },
+            DriveChange {
+                file_id: "f2".into(),
+                removed: false,
+                drive_id: None,
+                time: None,
+                file: Some(DriveFile::regular("f2", "Beta.txt", "m2")),
+            },
+        ],
+    };
+    let page2 = ChangeListPage {
+        start_page_token: None,
+        next_page_token: None,
+        new_start_page_token: Some("105".into()),
+        changes: vec![
+            DriveChange {
+                file_id: "f1".into(),
+                removed: false,
+                drive_id: None,
+                time: None,
+                file: Some(DriveFile::regular("f1", "Alpha_Renamed.txt", "m1_v2")),
+            },
+            DriveChange {
+                file_id: "f2".into(),
+                removed: true,
+                drive_id: None,
+                time: None,
+                file: None,
+            },
+        ],
+    };
+
+    let summaries = tree.apply_change_pages(&[page1, page2]).unwrap();
+    assert!(summaries[0].has_more_pages);
+    assert_eq!(summaries[0].page_token.as_deref(), Some("101"));
+    assert!(!summaries[1].has_more_pages);
+    assert_eq!(summaries[1].page_token.as_deref(), Some("105"));
+    assert_eq!(tree.page_token.as_deref(), Some("105"));
+    assert!(!tree.files.contains_key("f2"));
+    assert_eq!(tree.files["f1"].name, "Alpha_Renamed.txt");
+    assert_eq!(tree.files["f1"].md5_checksum.as_deref(), Some("m1_v2"));
+}
+
+#[test]
+fn test_changes_list_rejects_empty_file_id_and_empty_token() {
+    let mut tree = DriveTree::new();
+    let bad_tok = ChangeListPage {
+        start_page_token: Some("".into()),
+        ..ChangeListPage::default()
+    };
+    assert!(matches!(
+        tree.apply_change_page(&bad_tok),
+        Err(GDriveError::InvalidChangeToken)
+    ));
+
+    let bad_id = ChangeListPage {
+        changes: vec![DriveChange {
+            file_id: "   ".into(),
+            removed: true,
+            drive_id: None,
+            time: None,
+            file: None,
+        }],
+        ..ChangeListPage::default()
+    };
+    assert!(matches!(
+        tree.apply_change_page(&bad_id),
+        Err(GDriveError::InvalidFileId(_))
+    ));
+}
+
+#[test]
+fn test_resumable_upload_chunk_planner_exact_and_remainder() {
+    let empty = plan_resumable_upload(0, DEFAULT_CHUNK_SIZE).unwrap();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].content_range, "bytes */0");
+    assert!(empty[0].is_final);
+
+    let total = 20 * 1024 * 1024; // 20 MiB
+    let chunks = plan_resumable_upload(total, DEFAULT_CHUNK_SIZE).unwrap();
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0].length, 8 * 1024 * 1024);
+    assert_eq!(chunks[1].length, 8 * 1024 * 1024);
+    assert_eq!(chunks[2].length, 4 * 1024 * 1024);
+    assert!(!chunks[0].is_final);
+    assert!(!chunks[1].is_final);
+    assert!(chunks[2].is_final);
+    assert_eq!(
+        chunks[2].content_range,
+        format!("bytes {}-{}/{}", 16 * 1024 * 1024, total - 1, total)
+    );
+}
+
+#[test]
+fn test_resumable_upload_rejects_non_256k_chunk_size() {
+    assert!(matches!(
+        plan_resumable_upload(1024, 0),
+        Err(GDriveError::InvalidChunkSize(0))
+    ));
+    assert!(matches!(
+        plan_resumable_upload(1024, 100_000),
+        Err(GDriveError::InvalidChunkSize(100_000))
+    ));
+    assert!(plan_resumable_upload(1024, MIN_CHUNK_GRANULARITY).is_ok());
+}
+
+#[test]
+fn test_three_way_remote_trash_vs_local_edit_never_deletes() {
+    let base = vec![
+        DriveFile::regular("f1", "Spec.md", "v1"),
+        DriveFile::regular("f2", "Clean.md", "c1"),
+    ];
+    let local = vec![
+        DriveFile::regular("f1", "Spec.md", "v2_local"),
+        DriveFile::regular("f2", "Clean.md", "c1"),
+    ];
+    let remote = vec![
+        DriveFile::regular("f1", "Spec.md", "v1").with_trashed(true),
+        DriveFile::regular("f2", "Clean.md", "c1").with_trashed(true),
+    ];
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: base,
+        local,
+        remote,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        plan.actions,
+        vec![
+            SyncAction::PreserveConflictCopy {
+                file_id: "f1".into(),
+                original_name: "Spec.md".into(),
+                conflict_copy_name: "Spec (conflict copy f1).md".into(),
+                reason: ConflictReason::RemoteTrashedVsLocalEdit,
+            },
+            SyncAction::TrashLocal {
+                file_id: "f2".into(),
+                local_path: "Clean.md".into(),
+                name: "Clean.md".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn test_three_way_local_trash_vs_remote_edit_preserves_remote() {
+    let base = vec![DriveFile::regular("f1", "Plan.txt", "v1")];
+    let local = vec![DriveFile::regular("f1", "Plan.txt", "v1").with_trashed(true)];
+    let remote = vec![DriveFile::regular("f1", "Plan.txt", "v2_remote")];
+
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: base,
+        local,
+        remote,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert!(matches!(
+        &plan.actions[0],
+        SyncAction::PreserveConflictCopy {
+            reason: ConflictReason::LocalTrashedVsRemoteEdit,
+            ..
+        }
+    ));
+    assert!(matches!(&plan.actions[1], SyncAction::Download { file_id, .. } if file_id == "f1"));
+}
+
+#[test]
+fn test_three_way_edit_edit_conflict_preserves_both() {
+    let base = vec![DriveFile::regular("f1", "Notes.md", "v1")];
+    let local = vec![DriveFile::regular("f1", "Notes.md", "v2_local")];
+    let remote = vec![DriveFile::regular("f1", "Notes.md", "v2_remote")];
+
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: base,
+        local,
+        remote,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert_eq!(plan.actions.len(), 2);
+    assert_eq!(
+        plan.actions[0],
+        SyncAction::PreserveConflictCopy {
+            file_id: "f1".into(),
+            original_name: "Notes.md".into(),
+            conflict_copy_name: "Notes (conflict copy f1).md".into(),
+            reason: ConflictReason::EditEdit,
+        }
+    );
+    assert_eq!(
+        plan.actions[1],
+        SyncAction::UpdateLocal {
+            file_id: "f1".into(),
+            local_path: "Notes.md".into(),
+            remote_name: "Notes.md".into(),
+            workspace: None,
+        }
+    );
+}
+
+#[test]
+fn test_three_way_rename_and_move_tracked_by_file_id() {
+    let dir_a = DriveFile::folder("dirA", "Archive");
+    let dir_b = DriveFile::folder("dirB", "Active");
+    let base = vec![
+        dir_a.clone(),
+        dir_b.clone(),
+        DriveFile::regular("f_rem_ren", "Old.txt", "h1").with_parent("dirA"),
+        DriveFile::regular("f_loc_ren", "Draft.txt", "h2").with_parent("dirA"),
+        DriveFile::regular("f_rem_mov", "MoveMe.txt", "h3").with_parent("dirA"),
+        DriveFile::regular("f_loc_mov", "PushMe.txt", "h4").with_parent("dirA"),
+    ];
+    let local = vec![
+        dir_a.clone(),
+        dir_b.clone(),
+        DriveFile::regular("f_rem_ren", "Old.txt", "h1").with_parent("dirA"),
+        DriveFile::regular("f_loc_ren", "Final.txt", "h2").with_parent("dirA"),
+        DriveFile::regular("f_rem_mov", "MoveMe.txt", "h3").with_parent("dirA"),
+        DriveFile::regular("f_loc_mov", "PushMe.txt", "h4").with_parent("dirB"),
+    ];
+    let remote = vec![
+        dir_a,
+        dir_b,
+        DriveFile::regular("f_rem_ren", "RenamedRemote.txt", "h1").with_parent("dirA"),
+        DriveFile::regular("f_loc_ren", "Draft.txt", "h2").with_parent("dirA"),
+        DriveFile::regular("f_rem_mov", "MoveMe.txt", "h3").with_parent("dirB"),
+        DriveFile::regular("f_loc_mov", "PushMe.txt", "h4").with_parent("dirA"),
+    ];
+
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: base,
+        local,
+        remote,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert!(plan.actions.contains(&SyncAction::MoveRemote {
+        file_id: "f_loc_mov".into(),
+        from_parent: Some("dirA".into()),
+        to_parent: Some("dirB".into()),
+        from_drive: None,
+        to_drive: None,
+    }));
+    assert!(plan.actions.contains(&SyncAction::RenameRemote {
+        file_id: "f_loc_ren".into(),
+        from_name: "Draft.txt".into(),
+        to_name: "Final.txt".into(),
+    }));
+    assert!(plan.actions.contains(&SyncAction::MoveLocal {
+        file_id: "f_rem_mov".into(),
+        from_parent: Some("dirA".into()),
+        to_parent: Some("dirB".into()),
+        from_drive: None,
+        to_drive: None,
+        local_path: "Active/MoveMe.txt".into(),
+    }));
+    assert!(plan.actions.contains(&SyncAction::RenameLocal {
+        file_id: "f_rem_ren".into(),
+        from_name: "Old.txt".into(),
+        to_name: "RenamedRemote.txt".into(),
+        local_path: "Archive/RenamedRemote.txt".into(),
+    }));
+}
+
+#[test]
+fn test_three_way_cross_shared_drive_move() {
+    let sds = vec![
+        SharedDrive {
+            id: "sd1".into(),
+            name: "Alpha".into(),
+        },
+        SharedDrive {
+            id: "sd2".into(),
+            name: "Beta".into(),
+        },
+    ];
+    let base = vec![DriveFile::regular("f1", "Asset.bin", "h1").with_drive("sd1")];
+    let local = base.clone();
+    let remote = vec![DriveFile::regular("f1", "Asset.bin", "h1").with_drive("sd2")];
+
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: base,
+        local,
+        remote,
+        shared_drives: sds,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        plan.actions,
+        vec![SyncAction::MoveLocal {
+            file_id: "f1".into(),
+            from_parent: None,
+            to_parent: None,
+            from_drive: Some("sd1".into()),
+            to_drive: Some("sd2".into()),
+            local_path: "Shared Drives/Beta/Asset.bin".into(),
+        }]
+    );
+}
+
+#[test]
+fn test_three_way_upload_and_download_new_items_with_workspace_and_shortcut() {
+    let local = vec![DriveFile::regular("loc1", "Upload.bin", "u1").with_size(1_048_576)];
+    let remote = vec![
+        DriveFile::regular("doc1", "Specs", "w1").with_mime_type(MIME_GOOGLE_DOC),
+        DriveFile::shortcut("sc1", "SpecsLink", "doc1", Some(MIME_GOOGLE_DOC.into())),
+    ];
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: vec![],
+        local,
+        remote,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::Download {
+            file_id,
+            local_path,
+            workspace: Some(_),
+            ..
+        } if file_id == "doc1" && local_path == "Specs.gdoc"
+    )));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::Upload { file_id, chunks, .. } if file_id == "loc1" && chunks.len() == 1
+    )));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::ResolveShortcut {
+            file_id,
+            resolution: ShortcutResolution::Resolved { target_id, .. },
+            ..
+        } if file_id == "sc1" && target_id == "doc1"
+    )));
+}
+
+#[test]
+fn test_three_way_remote_permanent_removal_protects_local_edit() {
+    let base = vec![
+        DriveFile::regular("f1", "Edited.txt", "v1"),
+        DriveFile::regular("f2", "Untouched.txt", "v1"),
+    ];
+    let local = vec![
+        DriveFile::regular("f1", "Edited.txt", "v2_local"),
+        DriveFile::regular("f2", "Untouched.txt", "v1"),
+    ];
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: base,
+        local,
+        remote: vec![],
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+
+    assert_eq!(plan.actions.len(), 2);
+    assert!(matches!(
+        &plan.actions[0],
+        SyncAction::PreserveConflictCopy {
+            file_id,
+            reason: ConflictReason::RemoteTrashedVsLocalEdit,
+            ..
+        } if file_id == "f1"
+    ));
+    assert!(matches!(
+        &plan.actions[1],
+        SyncAction::TrashLocal { file_id, .. } if file_id == "f2"
+    ));
+}
+
+#[test]
+fn test_legacy_v01_api_compatibility() {
+    let items = vec![
+        DriveItem {
+            id: "f1".into(),
+            name: "Report.pdf".into(),
+            md5: "aaa".into(),
+            trashed: false,
+        },
+        DriveItem {
+            id: "f2".into(),
+            name: "Report.pdf".into(),
+            md5: "bbb".into(),
+            trashed: false,
+        },
+    ];
+    assert_eq!(
+        disambiguate_local_names(&items),
+        vec!["Report.pdf", "Report (f2).pdf"]
+    );
+
+    let b = vec![DriveItem {
+        id: "f1".into(),
+        name: "Spec.md".into(),
+        md5: "v1".into(),
+        trashed: false,
+    }];
+    let l = vec![DriveItem {
+        id: "f1".into(),
+        name: "Spec.md".into(),
+        md5: "v2_local".into(),
+        trashed: false,
+    }];
+    let r = vec![DriveItem {
+        id: "f1".into(),
+        name: "Spec.md".into(),
+        md5: "v1".into(),
+        trashed: true,
+    }];
+    assert_eq!(
+        plan_drive_sync(&b, &l, &r),
+        vec!["restore_or_conflict:Spec.md"]
+    );
+}
+
+#[test]
+fn test_conflict_copy_name_formatting() {
+    assert_eq!(
+        conflict_copy_name("Report.pdf", "f1"),
+        "Report (conflict copy f1).pdf"
+    );
+    assert_eq!(
+        conflict_copy_name("Makefile", "f2"),
+        "Makefile (conflict copy f2)"
+    );
+    assert_eq!(
+        conflict_copy_name("bad/name:1.txt", "id/9"),
+        "bad_name_1 (conflict copy id_9).txt"
+    );
+}
+
+#[test]
+fn test_multiclient_crash_recovery_edit_edit_and_trash_race() {
+    let mut sim =
+        SyncSimulator::new(&["alice", "bob"], SyncPlanConfig::default()).with_page_size(2);
+
+    // Seed initial file on server and sync both clients cleanly.
+    sim.apply_op(&SimOp::RemoteUpsert {
+        file: DriveFile::regular("f1", "Design.md", "v1").with_size(128),
+    })
+    .unwrap();
+    sim.apply_op(&SimOp::RemoteUpsert {
+        file: DriveFile::regular("f2", "Notes.md", "n1").with_size(64),
+    })
+    .unwrap();
+    sim.sync_client("alice", None).unwrap();
+    sim.sync_client("bob", None).unwrap();
+
+    // Concurrent edits on f1 + trash-vs-edit race on f2.
+    sim.apply_op(&SimOp::LocalEdit {
+        client_id: "alice".into(),
+        file_id: "f1".into(),
+        new_md5: "v2_alice".into(),
+        new_size: 200,
+    })
+    .unwrap();
+    sim.apply_op(&SimOp::LocalTrash {
+        client_id: "alice".into(),
+        file_id: "f2".into(),
+    })
+    .unwrap();
+    sim.apply_op(&SimOp::LocalEdit {
+        client_id: "bob".into(),
+        file_id: "f1".into(),
+        new_md5: "v2_bob".into(),
+        new_size: 210,
+    })
+    .unwrap();
+    sim.apply_op(&SimOp::LocalEdit {
+        client_id: "bob".into(),
+        file_id: "f2".into(),
+        new_md5: "n2_bob".into(),
+        new_size: 90,
+    })
+    .unwrap();
+
+    // Alice crashes after 1 action, then finishes; Bob crashes mid-conflict after 1 action!
+    let r1 = sim.sync_client("alice", Some(1)).unwrap();
+    assert!(r1.crashed);
+    sim.sync_client("alice", None).unwrap();
+
+    let r2 = sim.sync_client("bob", Some(1)).unwrap();
+    assert!(r2.crashed);
+
+    // Run clean recovery to convergence.
+    let report = sim.run_to_convergence(12).unwrap();
+    assert!(report.converged);
+    assert!(report.all_paths_unique);
+    assert!(report.zero_silent_data_loss);
+    assert_eq!(report.total_crashes_recovered, 2);
+    assert_eq!(
+        report.client_materialized_paths["alice"],
+        report.client_materialized_paths["bob"]
+    );
+
+    // Verify all 3 competing edits survived (v2_alice, v2_bob, n2_bob).
+    let final_hashes: BTreeSet<String> = sim
+        .server
+        .files
+        .values()
+        .filter(|f| !f.trashed)
+        .filter_map(|f| f.md5_checksum.clone())
+        .collect();
+    assert!(final_hashes.contains("v2_alice"));
+    assert!(final_hashes.contains("v2_bob"));
+    assert!(final_hashes.contains("n2_bob"));
+}
+
+#[test]
+fn test_scale_5000_item_tree_materialization_bijective_and_deterministic() {
+    let mut files = Vec::with_capacity(5000);
+    let sds = vec![
+        SharedDrive {
+            id: "sd_eng".into(),
+            name: "Engineering".into(),
+        },
+        SharedDrive {
+            id: "sd_ops".into(),
+            name: "Operations".into(),
+        },
+    ];
+    for d in 0..50usize {
+        let drive = match d % 3 {
+            1 => Some("sd_eng"),
+            2 => Some("sd_ops"),
+            _ => None,
+        };
+        let mut folder = DriveFile::folder(format!("dir_{d:03}"), format!("Folder_{}", d % 10));
+        if let Some(sd) = drive {
+            folder.drive_id = Some(sd.into());
+            folder.parents = vec![sd.into()];
+        }
+        files.push(folder);
+    }
+    for i in 0..4950usize {
+        let dir_idx = i % 50;
+        let drive = match dir_idx % 3 {
+            1 => Some("sd_eng"),
+            2 => Some("sd_ops"),
+            _ => None,
+        };
+        let mut f = if i % 15 == 0 {
+            DriveFile::regular(
+                format!("f_{i:05}"),
+                format!("Spec_{}", i % 20),
+                format!("md5_{i}"),
+            )
+            .with_mime_type(MIME_GOOGLE_DOC)
+        } else if i % 25 == 0 {
+            DriveFile::shortcut(
+                format!("f_{i:05}"),
+                format!("Link_{}", i % 10),
+                format!("f_{:05}", i.saturating_sub(1)),
+                None,
+            )
+        } else {
+            DriveFile::regular(
+                format!("f_{i:05}"),
+                format!("Report_{}.pdf", i % 15),
+                format!("md5_{i}"),
+            )
+        };
+        f.parents = vec![format!("dir_{dir_idx:03}")];
+        if let Some(sd) = drive {
+            f.drive_id = Some(sd.into());
+        }
+        files.push(f);
+    }
+
+    let cfg = TreeConfig {
+        root_mode: RootMode::Auto,
+        ..TreeConfig::default()
+    };
+    let tree = DriveTree::from_files(&files, &sds);
+    let mat1 = tree.materialize(&cfg).unwrap();
+    let mat2 = tree.materialize(&cfg).unwrap();
+    assert_eq!(mat1.entries.len(), 5000);
+    assert!(mat1.is_bijective());
+    assert_eq!(mat1.path_to_id.len(), 5000);
+    assert_eq!(mat1, mat2);
+}
+
+#[test]
+fn test_drive_file_serde_accepts_v3_camel_case_and_snake_case() {
+    let json = r#"{
+        "fileId": "abc_1",
+        "name": "Q4 Plan",
+        "mimeType": "application/vnd.google-apps.document",
+        "parents": ["dir_9"],
+        "md5Checksum": "deadbeef",
+        "size": 4096,
+        "modifiedTime": "2026-01-10T12:00:00Z",
+        "trashed": false,
+        "driveId": "0AP_sd1"
+    }"#;
+    let parsed: DriveFile = serde_json::from_str(json).unwrap();
+    assert_eq!(parsed.id, "abc_1");
+    assert_eq!(parsed.mime_type, MIME_GOOGLE_DOC);
+    assert_eq!(parsed.parents, vec!["dir_9"]);
+    assert_eq!(parsed.md5_checksum.as_deref(), Some("deadbeef"));
+    assert_eq!(parsed.drive_id.as_deref(), Some("0AP_sd1"));
+}
+
+#[test]
+fn test_sync_plan_zero_actions_when_converged() {
+    let files = vec![
+        DriveFile::folder("d1", "Work"),
+        DriveFile::regular("f1", "Spec.pdf", "h1").with_parent("d1"),
+    ];
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: files.clone(),
+        local: files.clone(),
+        remote: files,
+        ..SyncSnapshot::default()
+    })
+    .unwrap();
+    assert!(plan.actions.is_empty());
+}
+
+#[test]
+fn test_root_mode_always_prefixed_without_shared_drives() {
+    let files = vec![DriveFile::regular("f1", "Solo.txt", "m1")];
+    let cfg = TreeConfig {
+        root_mode: RootMode::AlwaysPrefixed,
+        ..TreeConfig::default()
+    };
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&cfg)
+        .unwrap();
+    assert_eq!(mat.entries["f1"].local_path, "My Drive/Solo.txt");
+}
+
+#[test]
+fn test_folder_rename_propagates_to_descendant_materialized_paths() {
+    let mut tree = DriveTree::from_files(
+        &[
+            DriveFile::folder("d1", "OldDir"),
+            DriveFile::regular("f1", "Doc.pdf", "m1").with_parent("d1"),
+        ],
+        &[],
+    );
+    let m1 = tree.materialize(&TreeConfig::default()).unwrap();
+    assert_eq!(m1.entries["f1"].local_path, "OldDir/Doc.pdf");
+
+    tree.apply_change_page(&ChangeListPage {
+        new_start_page_token: Some("2".into()),
+        changes: vec![DriveChange {
+            file_id: "d1".into(),
+            removed: false,
+            drive_id: None,
+            time: None,
+            file: Some(DriveFile::folder("d1", "NewDir")),
+        }],
+        ..ChangeListPage::default()
+    })
+    .unwrap();
+    let m2 = tree.materialize(&TreeConfig::default()).unwrap();
+    assert_eq!(m2.entries["f1"].local_path, "NewDir/Doc.pdf");
+}

@@ -1,8 +1,8 @@
 {
   "repo": "google-drive-desktop-rs",
   "upstream": "Google Drive for Desktop",
-  "passed": 2,
-  "total": 2,
+  "passed": 17,
+  "total": 17,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
@@ -10,15 +10,120 @@
       "id": "01_duplicate_names_disambiguation",
       "description": "Two Drive files with identical name in same folder mapped cleanly by fileId",
       "passed": true,
-      "elapsed_us": 45,
+      "elapsed_us": 174,
       "detail": "names=[\"Report.pdf\", \"Report (f2).pdf\"]"
     },
     {
       "id": "02_trash_and_conflict",
       "description": "Remote trash vs local edit preserves local file instead of deleting silently",
       "passed": true,
-      "elapsed_us": 36,
+      "elapsed_us": 67,
       "detail": "actions=[\"restore_or_conflict:Spec.md\"]"
+    },
+    {
+      "id": "03_triple_duplicates_and_extensionless",
+      "description": "Three duplicate sibling PDFs, extensionless Makefiles, and adversarial pre-existing disambiguated collision",
+      "passed": true,
+      "elapsed_us": 648,
+      "detail": "entries=7, bijective=true, shortcuts=0, cycles=0"
+    },
+    {
+      "id": "04_shared_drives_isolation",
+      "description": "My Drive and Shared Drives (Engineering, Finance) isolated cleanly with cross-drive orphan safety",
+      "passed": true,
+      "elapsed_us": 596,
+      "detail": "entries=6, bijective=true, shortcuts=0, cycles=0"
+    },
+    {
+      "id": "05_workspace_placeholders_stubs",
+      "description": "Google Workspace Docs/Sheets/Slides/Drawings/Forms mapped to .gdoc/.gsheet/.gslides/.gdraw/.gform JSON stubs",
+      "passed": true,
+      "elapsed_us": 722,
+      "detail": "entries=5, bijective=true, shortcuts=0, cycles=0"
+    },
+    {
+      "id": "06_workspace_export_policy",
+      "description": "Configurable Google Workspace export MIME mapping (.docx, .xlsx, .pdf) with stub fallback",
+      "passed": true,
+      "elapsed_us": 475,
+      "detail": "entries=4, bijective=true, shortcuts=0, cycles=0"
+    },
+    {
+      "id": "07_shortcut_resolution",
+      "description": "Single-hop and multi-hop Drive shortcut resolution plus missing and trashed target detection",
+      "passed": true,
+      "elapsed_us": 614,
+      "detail": "entries=6, bijective=true, shortcuts=4, cycles=0"
+    },
+    {
+      "id": "08_shortcut_cycle_breaking",
+      "description": "Self-loop, 3-node circular, and lasso shortcut graphs terminate deterministically with full cycle chain",
+      "passed": true,
+      "elapsed_us": 543,
+      "detail": "entries=5, bijective=true, shortcuts=5, cycles=0"
+    },
+    {
+      "id": "09_remote_trash_vs_local_edit_v3",
+      "description": "Drive v3 three-way sync protects locally edited file on remote trash while trashing unmodified local file",
+      "passed": true,
+      "elapsed_us": 224,
+      "detail": "actions=[\"conflict:f1:RemoteTrashedVsLocalEdit\", \"trash_local:f2\"]"
+    },
+    {
+      "id": "10_edit_edit_conflict_preservation",
+      "description": "Concurrent edit-edit conflict preserves local edits as conflict copy alongside remote update",
+      "passed": true,
+      "elapsed_us": 171,
+      "detail": "actions=[\"conflict:f1:EditEdit\", \"update_local:f1\"]"
+    },
+    {
+      "id": "11_rename_and_move_by_file_id",
+      "description": "Remote/local renames, folder moves, and cross-Shared-Drive moves tracked cleanly by fileId",
+      "passed": true,
+      "elapsed_us": 770,
+      "detail": "actions=[\"rename_remote:f_loc_ren\", \"move_local:f_rem_mov\", \"rename_local:f_rem_ren\", \"move_local:f_sd_mov\"]"
+    },
+    {
+      "id": "12_changes_list_multipage_tokens",
+      "description": "Multi-page Drive v3 changes.list pagination advancing startPageToken -> nextPageToken -> newStartPageToken",
+      "passed": true,
+      "elapsed_us": 307,
+      "detail": "pages=3, final_token=Some(\"15\"), active=3"
+    },
+    {
+      "id": "13_os_illegal_filename_escaping",
+      "description": "OS-illegal characters and Windows reserved device names sanitized while preserving remote name by fileId",
+      "passed": true,
+      "elapsed_us": 544,
+      "detail": "entries=7, bijective=true, shortcuts=0, cycles=0"
+    },
+    {
+      "id": "14_resumable_upload_chunk_planner",
+      "description": "Drive v3 resumable upload chunk planner enforcing 256 KiB alignment and exact Content-Range headers",
+      "passed": true,
+      "elapsed_us": 66,
+      "detail": "cases=3, total_chunks=6"
+    },
+    {
+      "id": "15_parent_folder_cycle_recovery",
+      "description": "Circular parent folder graph broken deterministically and trashed ancestor hides descendants",
+      "passed": true,
+      "elapsed_us": 358,
+      "detail": "entries=3, bijective=true, shortcuts=0, cycles=1"
+    },
+    {
+      "id": "16_multiclient_crash_recovery",
+      "description": "Multi-client crash-safe sync simulation with mid-sync crash injection proving convergence and zero data loss",
+      "passed": true,
+      "elapsed_us": 2508,
+      "detail": "converged=true, crashes_recovered=2, active=3, conflicts=2"
+    },
+    {
+      "id": "17_scale_5000_item_tree",
+      "description": "5,000-item Drive tree materialization (Shared Drives, duplicates, Workspace docs, shortcuts) verified bijective and deterministic",
+      "passed": true,
+      "elapsed_us": 856567,
+      "detail": "items=5000, bijective=true, materialize=282.77 ms"
     }
   ]
 }

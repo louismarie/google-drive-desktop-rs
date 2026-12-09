@@ -1,0 +1,21 @@
+{
+  "kind": "tree_materialize",
+  "files": [
+    {"id": "f1", "name": "Report.pdf", "md5Checksum": "m1"},
+    {"id": "f2", "name": "Report.pdf", "md5Checksum": "m2"},
+    {"id": "f3", "name": "Report.pdf", "md5Checksum": "m3"},
+    {"id": "f4", "name": "Report (f2).pdf", "md5Checksum": "m4"},
+    {"id": "e1", "name": "Makefile", "md5Checksum": "e1"},
+    {"id": "e2", "name": "Makefile", "md5Checksum": "e2"},
+    {"id": "e3", "name": "Makefile", "md5Checksum": "e3"}
+  ],
+  "expected_paths": {
+    "e1": "Makefile",
+    "e2": "Makefile (e2)",
+    "e3": "Makefile (e3)",
+    "f1": "Report.pdf",
+    "f2": "Report (f2)_2.pdf",
+    "f3": "Report (f3).pdf",
+    "f4": "Report (f2).pdf"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "kind": "tree_materialize",
+  "files": [
+    {"id": "d_a", "name": "LoopA", "mimeType": "application/vnd.google-apps.folder", "parents": ["d_b"]},
+    {"id": "d_b", "name": "LoopB", "mimeType": "application/vnd.google-apps.folder", "parents": ["d_a"]},
+    {"id": "f_in", "name": "Saved.txt", "parents": ["d_b"], "md5Checksum": "m1"},
+    {"id": "d_trash", "name": "OldDir", "mimeType": "application/vnd.google-apps.folder", "trashed": true},
+    {"id": "f_hidden", "name": "Hidden.txt", "parents": ["d_trash"], "md5Checksum": "m2"}
+  ],
+  "expected_paths": {
+    "d_a": "LoopA",
+    "d_b": "LoopA/LoopB",
+    "f_in": "LoopA/LoopB/Saved.txt"
+  },
+  "expected_parent_cycles": [
+    ["d_a", "d_b", "d_a"]
+  ]
+}

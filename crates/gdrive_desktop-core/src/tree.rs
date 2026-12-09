@@ -1,0 +1,813 @@
+use crate::error::GDriveError;
+use crate::model::{ChangeListPage, DriveFile, SharedDrive, MIME_SHORTCUT};
+use crate::workspace::{
+    apply_workspace_extension, build_workspace_placeholder, WorkspacePlaceholder, WorkspacePolicy,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Controls how Drive root folders (`My Drive`, `Shared Drives/<name>`) appear in materialized paths.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RootMode {
+    /// Omit root prefixes for pure My Drive trees; automatically prefix `My Drive/` and
+    /// `Shared Drives/<name>/` whenever Shared Drives are present.
+    #[default]
+    Auto,
+    /// Always prefix paths with `My Drive/` or `Shared Drives/<name>/`.
+    AlwaysPrefixed,
+    /// Never add drive root prefixes (single flat root namespace).
+    Flat,
+}
+
+/// Configuration for materializing a Drive v3 ID-addressed tree onto a local virtual filesystem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TreeConfig {
+    #[serde(default)]
+    pub workspace_policy: WorkspacePolicy,
+    #[serde(default)]
+    pub root_mode: RootMode,
+    /// When `true`, duplicate detection treats ASCII-case-equivalent filenames as collisions
+    /// (matches macOS APFS/HFS+ and Windows NTFS behavior).
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
+/// Why a Drive shortcut could not be resolved to an active target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenShortcutReason {
+    MissingDetails,
+    MissingTarget,
+    TargetTrashed,
+}
+
+/// Result of resolving a Google Drive shortcut (`application/vnd.google-apps.shortcut`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ShortcutResolution {
+    Resolved {
+        target_id: String,
+        target_path: String,
+        target_mime_type: String,
+        hops: usize,
+    },
+    Broken {
+        target_id: String,
+        reason: BrokenShortcutReason,
+    },
+    Cycle {
+        chain: Vec<String>,
+    },
+}
+
+/// A single materialized item in the local virtual filesystem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterializedEntry {
+    pub file_id: String,
+    pub remote_name: String,
+    pub local_name: String,
+    pub local_path: String,
+    pub mime_type: String,
+    pub is_folder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5_checksum: Option<String>,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspacePlaceholder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<ShortcutResolution>,
+}
+
+/// Fully materialized deterministic local tree snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MaterializedTree {
+    /// Materialized entries keyed by Drive `fileId`.
+    pub entries: BTreeMap<String, MaterializedEntry>,
+    /// Bijective reverse index from unique `local_path` to Drive `fileId`.
+    pub path_to_id: BTreeMap<String, String>,
+    /// Resolved status of every active shortcut keyed by shortcut `fileId`.
+    pub shortcuts: BTreeMap<String, ShortcutResolution>,
+    /// Any parent-folder cycles detected and deterministically broken.
+    pub parent_cycles: Vec<Vec<String>>,
+    /// Active files whose declared parent was missing or belonged to a different Shared Drive.
+    pub orphaned_ids: BTreeSet<String>,
+}
+
+impl MaterializedTree {
+    /// Returns all materialized local paths in deterministic sorted order.
+    pub fn sorted_paths(&self) -> Vec<String> {
+        self.path_to_id.keys().cloned().collect()
+    }
+
+    /// Returns `true` iff every materialized entry maps to a strictly unique local path.
+    pub fn is_bijective(&self) -> bool {
+        self.entries.len() == self.path_to_id.len()
+    }
+}
+
+/// Summary returned after applying one `changes.list` page to a [`DriveTree`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ChangeApplySummary {
+    pub upserted: usize,
+    pub removed: usize,
+    pub trashed: usize,
+    pub page_token: Option<String>,
+    pub has_more_pages: bool,
+}
+
+/// ID-addressed Google Drive API v3 tree state maintained across `changes.list` pages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DriveTree {
+    pub files: BTreeMap<String, DriveFile>,
+    pub shared_drives: BTreeMap<String, SharedDrive>,
+    pub page_token: Option<String>,
+}
+
+impl DriveTree {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a tree initialized from a slice of files and optional Shared Drives.
+    pub fn from_files(files: &[DriveFile], shared_drives: &[SharedDrive]) -> Self {
+        let mut tree = Self::new();
+        for sd in shared_drives {
+            tree.shared_drives.insert(sd.id.clone(), sd.clone());
+        }
+        for file in files {
+            tree.files.insert(file.id.clone(), file.clone());
+        }
+        tree
+    }
+
+    /// Registers a Shared Drive metadata record.
+    pub fn register_shared_drive(&mut self, drive: SharedDrive) {
+        self.shared_drives.insert(drive.id.clone(), drive);
+    }
+
+    /// Inserts or updates a Drive file by `fileId`.
+    pub fn upsert_file(&mut self, file: DriveFile) -> Result<(), GDriveError> {
+        if file.id.trim().is_empty() {
+            return Err(GDriveError::InvalidFileId(file.id));
+        }
+        self.files.insert(file.id.clone(), file);
+        Ok(())
+    }
+
+    /// Applies a Drive API v3 `changes.list` page, advancing `page_token` deterministically.
+    pub fn apply_change_page(
+        &mut self,
+        page: &ChangeListPage,
+    ) -> Result<ChangeApplySummary, GDriveError> {
+        if let Some(tok) = &page.start_page_token {
+            if tok.trim().is_empty() {
+                return Err(GDriveError::InvalidChangeToken);
+            }
+            if self.page_token.is_none() {
+                self.page_token = Some(tok.clone());
+            }
+        }
+
+        let mut summary = ChangeApplySummary::default();
+        for change in &page.changes {
+            if change.file_id.trim().is_empty() {
+                return Err(GDriveError::InvalidFileId(change.file_id.clone()));
+            }
+            if change.removed {
+                self.files.remove(&change.file_id);
+                summary.removed += 1;
+            } else if let Some(mut file) = change.file.clone() {
+                if file.id.trim().is_empty() {
+                    file.id = change.file_id.clone();
+                }
+                if file.drive_id.is_none() {
+                    file.drive_id = change.drive_id.clone();
+                }
+                if file.trashed {
+                    summary.trashed += 1;
+                } else {
+                    summary.upserted += 1;
+                }
+                self.files.insert(file.id.clone(), file);
+            } else if let Some(existing) = self.files.get_mut(&change.file_id) {
+                existing.trashed = true;
+                summary.trashed += 1;
+            }
+        }
+
+        if let Some(next_tok) = &page.next_page_token {
+            if next_tok.trim().is_empty() {
+                return Err(GDriveError::InvalidChangeToken);
+            }
+            self.page_token = Some(next_tok.clone());
+            summary.has_more_pages = true;
+        } else if let Some(new_start) = &page.new_start_page_token {
+            if new_start.trim().is_empty() {
+                return Err(GDriveError::InvalidChangeToken);
+            }
+            self.page_token = Some(new_start.clone());
+            summary.has_more_pages = false;
+        }
+
+        summary.page_token = self.page_token.clone();
+        Ok(summary)
+    }
+
+    /// Applies an ordered slice of `changes.list` pages.
+    pub fn apply_change_pages(
+        &mut self,
+        pages: &[ChangeListPage],
+    ) -> Result<Vec<ChangeApplySummary>, GDriveError> {
+        let mut summaries = Vec::with_capacity(pages.len());
+        for page in pages {
+            summaries.push(self.apply_change_page(page)?);
+        }
+        Ok(summaries)
+    }
+
+    /// Materializes all active (non-trashed) items into a bijective, deterministic local path tree.
+    pub fn materialize(&self, config: &TreeConfig) -> Result<MaterializedTree, GDriveError> {
+        // 1. Identify directly active (non-trashed) files.
+        let mut candidate_active: BTreeMap<&str, &DriveFile> = BTreeMap::new();
+        for (id, file) in &self.files {
+            if !file.trashed {
+                candidate_active.insert(id.as_str(), file);
+            }
+        }
+
+        // 2. Exclude items whose ancestor folder is explicitly trashed, detect parent cycles,
+        //    and determine each node's effective resolved parent within its drive scope.
+        let mut resolved_parent: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        let mut orphaned_ids: BTreeSet<String> = BTreeSet::new();
+        let mut raw_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+
+        // First pass: resolve direct parent pointers (handling "root", Shared Drive root ID,
+        // cross-drive isolation, missing parents, and trashed parents).
+        let mut trashed_by_ancestor: BTreeSet<&str> = BTreeSet::new();
+        let mut memo_trashed: BTreeMap<&str, bool> = BTreeMap::new();
+
+        for &id in candidate_active.keys() {
+            if is_ancestor_trashed(id, &self.files, &mut memo_trashed) {
+                trashed_by_ancestor.insert(id);
+            }
+        }
+
+        let active_files: BTreeMap<&str, &DriveFile> = candidate_active
+            .into_iter()
+            .filter(|(id, _)| !trashed_by_ancestor.contains(id))
+            .collect();
+
+        for (&id, &file) in &active_files {
+            let Some(parent_id) = file.primary_parent() else {
+                resolved_parent.insert(id, None);
+                continue;
+            };
+            if parent_id == "root" || file.drive_id.as_deref() == Some(parent_id) {
+                resolved_parent.insert(id, None);
+                continue;
+            }
+            if parent_id == id {
+                raw_cycles.insert(vec![id.to_string(), id.to_string()]);
+                resolved_parent.insert(id, None);
+                continue;
+            }
+            match active_files.get(parent_id) {
+                Some(parent_file)
+                    if parent_file.is_folder() && parent_file.drive_id == file.drive_id =>
+                {
+                    resolved_parent.insert(id, Some(parent_id));
+                }
+                _ => {
+                    // Missing parent, non-folder parent, or cross-drive parent -> isolate at drive root.
+                    orphaned_ids.insert(id.to_string());
+                    resolved_parent.insert(id, None);
+                }
+            }
+        }
+
+        // Second pass: detect and deterministically break any multi-node parent cycles.
+        // Memoize confirmed acyclic nodes so total time stays O(N).
+        let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 0 = unvisited, 1 = visiting, 2 = clean
+
+        for &start_id in active_files.keys() {
+            if state.get(start_id).copied().unwrap_or(0) == 2 {
+                continue;
+            }
+            let mut path: Vec<&str> = Vec::new();
+            let mut path_pos: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut cur = Some(start_id);
+
+            while let Some(node) = cur {
+                if state.get(node).copied().unwrap_or(0) == 2 {
+                    break;
+                }
+                if let Some(&cycle_start) = path_pos.get(node) {
+                    let mut cycle_nodes: Vec<String> = path
+                        .get(cycle_start..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    if let Some(min_id) = cycle_nodes.iter().min().cloned() {
+                        // Detach the lexicographically smallest node in the cycle to break it deterministically.
+                        resolved_parent.insert(min_id_str(&active_files, &min_id), None);
+                        // Rotate cycle representation to start at `min_id`.
+                        if let Some(pos) = cycle_nodes.iter().position(|x| x == &min_id) {
+                            cycle_nodes.rotate_left(pos);
+                        }
+                        cycle_nodes.push(min_id);
+                        raw_cycles.insert(cycle_nodes);
+                    }
+                    break;
+                }
+                path_pos.insert(node, path.len());
+                path.push(node);
+                state.insert(node, 1);
+                cur = resolved_parent.get(node).copied().flatten();
+            }
+
+            for node in path {
+                state.insert(node, 2);
+            }
+        }
+
+        // 3. Determine drive root prefixes.
+        let use_drive_roots = match config.root_mode {
+            RootMode::AlwaysPrefixed => true,
+            RootMode::Flat => false,
+            RootMode::Auto => {
+                !self.shared_drives.is_empty()
+                    || active_files.values().any(|f| f.drive_id.is_some())
+            }
+        };
+
+        let drive_root_paths =
+            build_drive_root_paths(&active_files, &self.shared_drives, use_drive_roots, config);
+
+        // 4. Bucket children by `(drive_id, resolved_parent_id)` for BFS level-order materialization.
+        type BucketKey<'a> = (Option<&'a str>, Option<&'a str>);
+        let mut children_by_parent: BTreeMap<BucketKey<'_>, Vec<&DriveFile>> = BTreeMap::new();
+        for (&id, &file) in &active_files {
+            let parent = resolved_parent.get(id).copied().flatten();
+            children_by_parent
+                .entry((file.drive_id.as_deref(), parent))
+                .or_default()
+                .push(file);
+        }
+
+        let mut entries: BTreeMap<String, MaterializedEntry> = BTreeMap::new();
+        let mut path_to_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut global_used_lower: BTreeSet<String> = BTreeSet::new();
+
+        // Enqueue every drive root bucket first.
+        let mut drive_scopes: BTreeSet<Option<&str>> = BTreeSet::new();
+        for file in active_files.values() {
+            drive_scopes.insert(file.drive_id.as_deref());
+        }
+
+        let mut queue: VecDeque<(Option<&str>, Option<&str>, String)> = VecDeque::new();
+        for scope in drive_scopes {
+            let root_prefix = drive_root_paths
+                .get(&scope.map(str::to_string))
+                .cloned()
+                .unwrap_or_default();
+            queue.push_back((scope, None, root_prefix));
+        }
+
+        while let Some((drive_scope, parent_id, parent_path)) = queue.pop_front() {
+            let Some(mut siblings) = children_by_parent.remove(&(drive_scope, parent_id)) else {
+                continue;
+            };
+
+            // Precompute effective sanitized + Workspace-extended names for deterministic sorting.
+            let mut keyed: Vec<(String, &DriveFile)> = siblings
+                .drain(..)
+                .map(|file| {
+                    let sanitized = sanitize_filename(&file.name);
+                    let effective = apply_workspace_extension(
+                        &sanitized,
+                        &file.mime_type,
+                        &config.workspace_policy,
+                    );
+                    (effective, file)
+                })
+                .collect();
+
+            keyed.sort_by(|(name_a, a), (name_b, b)| {
+                name_a.cmp(name_b).then_with(|| a.id.cmp(&b.id))
+            });
+
+            let mut used_in_dir: BTreeSet<String> = BTreeSet::new();
+
+            for (effective_name, file) in keyed {
+                let mut local_name = pick_unique_sibling_name(
+                    &effective_name,
+                    &file.id,
+                    &mut used_in_dir,
+                    config.case_insensitive,
+                );
+
+                // Combine with parent path and enforce global uniqueness (relevant in Flat mode
+                // when multiple drives share a root).
+                let mut local_path = join_posix_path(&parent_path, &local_name);
+                let mut extra_attempt: usize = 2;
+                let mut is_collision = if config.case_insensitive {
+                    !global_used_lower.insert(local_path.to_ascii_lowercase())
+                } else {
+                    path_to_id.contains_key(&local_path)
+                };
+                while is_collision {
+                    local_name =
+                        disambiguate_with_id(&effective_name, &file.id, Some(extra_attempt));
+                    local_path = join_posix_path(&parent_path, &local_name);
+                    extra_attempt += 1;
+                    is_collision = if config.case_insensitive {
+                        !global_used_lower.insert(local_path.to_ascii_lowercase())
+                    } else {
+                        path_to_id.contains_key(&local_path)
+                    };
+                }
+
+                let workspace = build_workspace_placeholder(
+                    &file.id,
+                    &file.mime_type,
+                    &config.workspace_policy,
+                )?;
+
+                let entry = MaterializedEntry {
+                    file_id: file.id.clone(),
+                    remote_name: file.name.clone(),
+                    local_name,
+                    local_path: local_path.clone(),
+                    mime_type: file.mime_type.clone(),
+                    is_folder: file.is_folder(),
+                    drive_id: file.drive_id.clone(),
+                    parent_id: resolved_parent
+                        .get(file.id.as_str())
+                        .copied()
+                        .flatten()
+                        .map(str::to_string),
+                    md5_checksum: file.md5_checksum.clone(),
+                    size: file.size,
+                    workspace,
+                    shortcut: None,
+                };
+
+                path_to_id.insert(local_path.clone(), file.id.clone());
+                entries.insert(file.id.clone(), entry);
+
+                if file.is_folder() {
+                    queue.push_back((drive_scope, Some(file.id.as_str()), local_path));
+                }
+            }
+        }
+
+        // 5. Resolve all active shortcuts with cycle detection.
+        let mut shortcuts: BTreeMap<String, ShortcutResolution> = BTreeMap::new();
+        for (&id, &file) in &active_files {
+            if file.mime_type == MIME_SHORTCUT {
+                let res = resolve_shortcut(id, &self.files, &entries);
+                if let Some(entry) = entries.get_mut(id) {
+                    entry.shortcut = Some(res.clone());
+                }
+                shortcuts.insert(id.to_string(), res);
+            }
+        }
+
+        Ok(MaterializedTree {
+            entries,
+            path_to_id,
+            shortcuts,
+            parent_cycles: raw_cycles.into_iter().collect(),
+            orphaned_ids,
+        })
+    }
+}
+
+/// Sanitizes a Google Drive filename for cross-platform OS safety (POSIX + Windows + macOS)
+/// while keeping the mapping deterministic and non-empty.
+pub fn sanitize_filename(raw: &str) -> String {
+    if raw == "." {
+        return "_".to_string();
+    }
+    if raw == ".." {
+        return "__".to_string();
+    }
+
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let illegal = matches!(
+            ch,
+            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        ) || (ch as u32) < 0x20
+            || ch == '\u{7f}';
+        if illegal {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    // Trim trailing spaces and dots (illegal on Windows NTFS/FAT).
+    let trimmed = cleaned.trim_end_matches([' ', '.']);
+    let base = if trimmed.is_empty() {
+        if raw.is_empty() {
+            "_"
+        } else {
+            cleaned.as_str()
+        }
+    } else {
+        trimmed
+    };
+
+    let mut out = if base.is_empty() || base == "." {
+        "_".to_string()
+    } else if base == ".." {
+        "__".to_string()
+    } else {
+        base.to_string()
+    };
+
+    // Guard Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9),
+    // whether bare or followed by an extension (e.g., `CON.txt`).
+    let stem = out.split('.').next().unwrap_or("");
+    if is_windows_reserved_device_name(stem) {
+        out.insert(0, '_');
+    }
+
+    out
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Formats a disambiguated filename inserting `(<file_id>)` before the extension (if any).
+pub fn disambiguate_with_id(name: &str, file_id: &str, collision_seq: Option<usize>) -> String {
+    let safe_id = sanitize_filename(file_id);
+    let tag = match collision_seq {
+        Some(n) => format!("({safe_id})_{n}"),
+        None => format!("({safe_id})"),
+    };
+    match split_stem_ext(name) {
+        Some((stem, ext)) => format!("{stem} {tag}.{ext}"),
+        None => format!("{name} {tag}"),
+    }
+}
+
+/// Splits `filename` into `(stem, ext)` only when both stem and extension are non-empty.
+/// Dotfiles like `.gitignore` have no extension (`None`).
+pub fn split_stem_ext(name: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        None
+    } else {
+        Some((stem, ext))
+    }
+}
+
+fn pick_unique_sibling_name(
+    effective_name: &str,
+    file_id: &str,
+    used: &mut BTreeSet<String>,
+    case_insensitive: bool,
+) -> String {
+    if insert_unique_key(used, effective_name, case_insensitive) {
+        return effective_name.to_string();
+    }
+    let first = disambiguate_with_id(effective_name, file_id, None);
+    if insert_unique_key(used, &first, case_insensitive) {
+        return first;
+    }
+    let mut seq = 2usize;
+    loop {
+        let candidate = disambiguate_with_id(effective_name, file_id, Some(seq));
+        if insert_unique_key(used, &candidate, case_insensitive) {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
+fn insert_unique_key(used: &mut BTreeSet<String>, value: &str, case_insensitive: bool) -> bool {
+    let key = if case_insensitive {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_string()
+    };
+    used.insert(key)
+}
+
+fn join_posix_path(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
+fn min_id_str<'a>(active_files: &BTreeMap<&'a str, &'a DriveFile>, id: &str) -> &'a str {
+    active_files
+        .get_key_value(id)
+        .map(|(&k, _)| k)
+        .unwrap_or("")
+}
+
+fn is_ancestor_trashed<'a>(
+    id: &'a str,
+    all_files: &'a BTreeMap<String, DriveFile>,
+    memo: &mut BTreeMap<&'a str, bool>,
+) -> bool {
+    if let Some(&cached) = memo.get(id) {
+        return cached;
+    }
+
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut chain: Vec<&'a str> = Vec::new();
+    let mut cur = id;
+    let mut result = false;
+
+    while let Some((key, file)) = all_files.get_key_value(cur) {
+        let cur_key = key.as_str();
+        if let Some(&cached) = memo.get(cur_key) {
+            result = cached;
+            break;
+        }
+        if file.trashed {
+            result = true;
+            break;
+        }
+        if !visited.insert(cur_key) {
+            // Cycle of non-trashed nodes -> not trashed.
+            result = false;
+            break;
+        }
+        chain.push(cur_key);
+        let Some(parent) = file.primary_parent() else {
+            break;
+        };
+        if parent == "root" || file.drive_id.as_deref() == Some(parent) {
+            break;
+        }
+        match all_files.get_key_value(parent) {
+            Some((pk, pf)) if pf.drive_id == file.drive_id => {
+                cur = pk.as_str();
+            }
+            _ => break,
+        }
+    }
+
+    for node in chain {
+        memo.insert(node, result);
+    }
+    result
+}
+
+fn build_drive_root_paths(
+    active_files: &BTreeMap<&str, &DriveFile>,
+    shared_drives: &BTreeMap<String, SharedDrive>,
+    use_drive_roots: bool,
+    config: &TreeConfig,
+) -> BTreeMap<Option<String>, String> {
+    let mut out = BTreeMap::new();
+    if !use_drive_roots {
+        out.insert(None, String::new());
+        return out;
+    }
+
+    out.insert(None, "My Drive".to_string());
+
+    // Collect all Shared Drive IDs present in either registry or files.
+    let mut sd_ids: BTreeSet<String> = shared_drives.keys().cloned().collect();
+    for file in active_files.values() {
+        if let Some(sd) = &file.drive_id {
+            sd_ids.insert(sd.clone());
+        }
+    }
+
+    // Disambiguate Shared Drive folder names deterministically in case two Shared Drives share a name.
+    let mut keyed: Vec<(String, String)> = sd_ids
+        .into_iter()
+        .map(|id| {
+            let raw_name = shared_drives
+                .get(&id)
+                .map(|sd| sd.name.as_str())
+                .unwrap_or(id.as_str());
+            (sanitize_filename(raw_name), id)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut used_sd_names: BTreeSet<String> = BTreeSet::new();
+    for (sd_name, sd_id) in keyed {
+        let unique_name = pick_unique_sibling_name(
+            &sd_name,
+            &sd_id,
+            &mut used_sd_names,
+            config.case_insensitive,
+        );
+        out.insert(Some(sd_id), format!("Shared Drives/{unique_name}"));
+    }
+
+    out
+}
+
+fn resolve_shortcut(
+    shortcut_id: &str,
+    all_files: &BTreeMap<String, DriveFile>,
+    materialized: &BTreeMap<String, MaterializedEntry>,
+) -> ShortcutResolution {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut chain: Vec<String> = Vec::new();
+    let mut current_id = shortcut_id.to_string();
+    let mut hops: usize = 0;
+
+    loop {
+        visited.insert(current_id.clone());
+        chain.push(current_id.clone());
+
+        let Some(current_file) = all_files.get(&current_id) else {
+            return ShortcutResolution::Broken {
+                target_id: current_id,
+                reason: BrokenShortcutReason::MissingTarget,
+            };
+        };
+
+        let Some(details) = &current_file.shortcut_details else {
+            return ShortcutResolution::Broken {
+                target_id: String::new(),
+                reason: BrokenShortcutReason::MissingDetails,
+            };
+        };
+
+        let target_id = details.target_id.clone();
+        if visited.contains(&target_id) {
+            chain.push(target_id);
+            return ShortcutResolution::Cycle { chain };
+        }
+
+        hops += 1;
+        let Some(target_file) = all_files.get(&target_id) else {
+            return ShortcutResolution::Broken {
+                target_id,
+                reason: BrokenShortcutReason::MissingTarget,
+            };
+        };
+
+        if target_file.trashed {
+            return ShortcutResolution::Broken {
+                target_id,
+                reason: BrokenShortcutReason::TargetTrashed,
+            };
+        }
+
+        if target_file.mime_type == MIME_SHORTCUT {
+            current_id = target_id;
+            continue;
+        }
+
+        if let Some(entry) = materialized.get(&target_id) {
+            return ShortcutResolution::Resolved {
+                target_id,
+                target_path: entry.local_path.clone(),
+                target_mime_type: entry.mime_type.clone(),
+                hops,
+            };
+        }
+
+        return ShortcutResolution::Broken {
+            target_id,
+            reason: BrokenShortcutReason::TargetTrashed,
+        };
+    }
+}

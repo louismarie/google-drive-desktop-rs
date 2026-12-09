@@ -1,0 +1,26 @@
+{
+  "kind": "sim_crash",
+  "clients": ["alice", "bob"],
+  "page_size": 2,
+  "ops": [
+    {
+      "op": "remote_upsert",
+      "file": {"id": "f1", "name": "Spec.md", "md5Checksum": "v1", "size": 128}
+    },
+    {
+      "op": "remote_upsert",
+      "file": {"id": "f2", "name": "Notes.md", "md5Checksum": "n1", "size": 64}
+    },
+    {"op": "sync_client", "client_id": "alice"},
+    {"op": "sync_client", "client_id": "bob"},
+    {"op": "local_edit", "client_id": "alice", "file_id": "f1", "new_md5": "v2_alice", "new_size": 256},
+    {"op": "local_trash", "client_id": "alice", "file_id": "f2"},
+    {"op": "local_edit", "client_id": "bob", "file_id": "f1", "new_md5": "v2_bob", "new_size": 300},
+    {"op": "local_edit", "client_id": "bob", "file_id": "f2", "new_md5": "n2_bob", "new_size": 120},
+    {"op": "sync_client", "client_id": "alice", "crash_after_actions": 1},
+    {"op": "sync_client", "client_id": "alice"},
+    {"op": "sync_client", "client_id": "bob", "crash_after_actions": 1}
+  ],
+  "expected_min_crashes_recovered": 2,
+  "expected_surviving_hashes": ["v2_alice", "v2_bob", "n2_bob"]
+}

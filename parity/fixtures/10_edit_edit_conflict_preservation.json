@@ -1,0 +1,29 @@
+{
+  "kind": "sync_v3",
+  "snapshot": {
+    "baseline": [
+      {"id": "f1", "name": "Design.md", "md5Checksum": "v1"}
+    ],
+    "local": [
+      {"id": "f1", "name": "Design.md", "md5Checksum": "v2_local"}
+    ],
+    "remote": [
+      {"id": "f1", "name": "Design.md", "md5Checksum": "v2_remote"}
+    ]
+  },
+  "expected_actions": [
+    {
+      "action": "preserve_conflict_copy",
+      "file_id": "f1",
+      "original_name": "Design.md",
+      "conflict_copy_name": "Design (conflict copy f1).md",
+      "reason": "edit_edit"
+    },
+    {
+      "action": "update_local",
+      "file_id": "f1",
+      "local_path": "Design.md",
+      "remote_name": "Design.md"
+    }
+  ]
+}

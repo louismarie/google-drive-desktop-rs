@@ -1,0 +1,39 @@
+{
+  "kind": "tree_materialize",
+  "config": {
+    "workspace_policy": {
+      "mode": "export",
+      "formats": {
+        "document": {
+          "extension": "docx",
+          "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        },
+        "spreadsheet": {
+          "extension": "xlsx",
+          "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        },
+        "presentation": {
+          "extension": "pdf",
+          "mimeType": "application/pdf"
+        }
+      }
+    }
+  },
+  "files": [
+    {"id": "doc1", "name": "Spec", "mimeType": "application/vnd.google-apps.document"},
+    {"id": "sht1", "name": "Forecast", "mimeType": "application/vnd.google-apps.spreadsheet"},
+    {"id": "sld1", "name": "Board Deck", "mimeType": "application/vnd.google-apps.presentation"},
+    {"id": "drw1", "name": "Flow", "mimeType": "application/vnd.google-apps.drawing"}
+  ],
+  "expected_paths": {
+    "doc1": "Spec.docx",
+    "drw1": "Flow.gdraw",
+    "sht1": "Forecast.xlsx",
+    "sld1": "Board Deck.pdf"
+  },
+  "expected_export_mimes": {
+    "doc1": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "sht1": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "sld1": "application/pdf"
+  }
+}

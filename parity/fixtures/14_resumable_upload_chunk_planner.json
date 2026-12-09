@@ -1,0 +1,65 @@
+{
+  "kind": "resumable_chunks",
+  "cases": [
+    {
+      "total_bytes": 0,
+      "chunk_size": 8388608,
+      "expected_chunks": [
+        {
+          "index": 0,
+          "offset": 0,
+          "length": 0,
+          "content_range": "bytes */0",
+          "is_final": true
+        }
+      ]
+    },
+    {
+      "total_bytes": 524288,
+      "chunk_size": 262144,
+      "expected_chunks": [
+        {
+          "index": 0,
+          "offset": 0,
+          "length": 262144,
+          "content_range": "bytes 0-262143/524288",
+          "is_final": false
+        },
+        {
+          "index": 1,
+          "offset": 262144,
+          "length": 262144,
+          "content_range": "bytes 262144-524287/524288",
+          "is_final": true
+        }
+      ]
+    },
+    {
+      "total_bytes": 20971520,
+      "chunk_size": 8388608,
+      "expected_chunks": [
+        {
+          "index": 0,
+          "offset": 0,
+          "length": 8388608,
+          "content_range": "bytes 0-8388607/20971520",
+          "is_final": false
+        },
+        {
+          "index": 1,
+          "offset": 8388608,
+          "length": 8388608,
+          "content_range": "bytes 8388608-16777215/20971520",
+          "is_final": false
+        },
+        {
+          "index": 2,
+          "offset": 16777216,
+          "length": 4194304,
+          "content_range": "bytes 16777216-20971519/20971520",
+          "is_final": true
+        }
+      ]
+    }
+  ]
+}

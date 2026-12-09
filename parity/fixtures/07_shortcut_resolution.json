@@ -1,0 +1,46 @@
+{
+  "kind": "tree_materialize",
+  "files": [
+    {"id": "dir1", "name": "Docs", "mimeType": "application/vnd.google-apps.folder"},
+    {"id": "t1", "name": "Handbook.pdf", "parents": ["dir1"], "md5Checksum": "aaa"},
+    {"id": "t_dead", "name": "Deleted.pdf", "md5Checksum": "bbb", "trashed": true},
+    {"id": "sc_direct", "name": "Handbook Link", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "t1", "targetMimeType": "application/octet-stream"}},
+    {"id": "sc_chain", "name": "Chained Link", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "sc_direct", "targetMimeType": "application/vnd.google-apps.shortcut"}},
+    {"id": "sc_trashed", "name": "Dead Link", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "t_dead"}},
+    {"id": "sc_missing", "name": "Missing Link", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "ghost_99"}}
+  ],
+  "expected_paths": {
+    "dir1": "Docs",
+    "sc_chain": "Chained Link",
+    "sc_direct": "Handbook Link",
+    "sc_missing": "Missing Link",
+    "sc_trashed": "Dead Link",
+    "t1": "Docs/Handbook.pdf"
+  },
+  "expected_shortcuts": {
+    "sc_direct": {
+      "status": "resolved",
+      "target_id": "t1",
+      "target_path": "Docs/Handbook.pdf",
+      "target_mime_type": "application/octet-stream",
+      "hops": 1
+    },
+    "sc_chain": {
+      "status": "resolved",
+      "target_id": "t1",
+      "target_path": "Docs/Handbook.pdf",
+      "target_mime_type": "application/octet-stream",
+      "hops": 2
+    },
+    "sc_trashed": {
+      "status": "broken",
+      "target_id": "t_dead",
+      "reason": "target_trashed"
+    },
+    "sc_missing": {
+      "status": "broken",
+      "target_id": "ghost_99",
+      "reason": "missing_target"
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "kind": "tree_materialize",
+  "files": [
+    {"id": "doc1", "name": "Architecture", "mimeType": "application/vnd.google-apps.document"},
+    {"id": "sht1", "name": "Q4 Budget", "mimeType": "application/vnd.google-apps.spreadsheet"},
+    {"id": "sld1", "name": "Launch Deck", "mimeType": "application/vnd.google-apps.presentation"},
+    {"id": "drw1", "name": "System Map", "mimeType": "application/vnd.google-apps.drawing"},
+    {"id": "frm1", "name": "Feedback", "mimeType": "application/vnd.google-apps.form"}
+  ],
+  "expected_paths": {
+    "doc1": "Architecture.gdoc",
+    "drw1": "System Map.gdraw",
+    "frm1": "Feedback.gform",
+    "sht1": "Q4 Budget.gsheet",
+    "sld1": "Launch Deck.gslides"
+  },
+  "expected_stubs": {
+    "doc1": {
+      "doc_id": "doc1",
+      "url": "https://docs.google.com/document/d/doc1/edit",
+      "mime_type": "application/vnd.google-apps.document"
+    },
+    "sht1": {
+      "doc_id": "sht1",
+      "url": "https://docs.google.com/spreadsheets/d/sht1/edit",
+      "mime_type": "application/vnd.google-apps.spreadsheet"
+    },
+    "sld1": {
+      "doc_id": "sld1",
+      "url": "https://docs.google.com/presentation/d/sld1/edit",
+      "mime_type": "application/vnd.google-apps.presentation"
+    },
+    "drw1": {
+      "doc_id": "drw1",
+      "url": "https://docs.google.com/drawings/d/drw1/edit",
+      "mime_type": "application/vnd.google-apps.drawing"
+    },
+    "frm1": {
+      "doc_id": "frm1",
+      "url": "https://docs.google.com/forms/d/frm1/edit",
+      "mime_type": "application/vnd.google-apps.form"
+    }
+  }
+}

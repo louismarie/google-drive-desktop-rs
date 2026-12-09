@@ -1,0 +1,24 @@
+{
+  "kind": "tree_materialize",
+  "files": [
+    {"id": "s_self", "name": "SelfLink", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "s_self"}},
+    {"id": "s_a", "name": "CycleA", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "s_b"}},
+    {"id": "s_b", "name": "CycleB", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "s_c"}},
+    {"id": "s_c", "name": "CycleC", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "s_a"}},
+    {"id": "s_entry", "name": "LassoEntry", "mimeType": "application/vnd.google-apps.shortcut", "shortcutDetails": {"targetId": "s_a"}}
+  ],
+  "expected_paths": {
+    "s_a": "CycleA",
+    "s_b": "CycleB",
+    "s_c": "CycleC",
+    "s_entry": "LassoEntry",
+    "s_self": "SelfLink"
+  },
+  "expected_shortcuts": {
+    "s_self": {"status": "cycle", "chain": ["s_self", "s_self"]},
+    "s_a": {"status": "cycle", "chain": ["s_a", "s_b", "s_c", "s_a"]},
+    "s_b": {"status": "cycle", "chain": ["s_b", "s_c", "s_a", "s_b"]},
+    "s_c": {"status": "cycle", "chain": ["s_c", "s_a", "s_b", "s_c"]},
+    "s_entry": {"status": "cycle", "chain": ["s_entry", "s_a", "s_b", "s_c", "s_a"]}
+  }
+}
