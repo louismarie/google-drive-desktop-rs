@@ -2,6 +2,7 @@ use crate::auth::redact_auth_patterns;
 use crate::error::GDriveError;
 use crate::model::{
     DriveFile, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole, ShortcutDetails,
+    StorageQuota,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,40 @@ pub struct AuditLogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
     pub detail: String,
+}
+
+/// Persistent sync conflict record tracked in SQLite WAL until resolved via `resolve`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictRecord {
+    pub conflict_id: String,
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_copy_file_id: Option<String>,
+    pub original_name: String,
+    pub local_rel_path: String,
+    pub conflict_copy_rel_path: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_md5: Option<String>,
+    pub detected_at_ns: i64,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ns: Option<i64>,
+}
+
+/// Persistent per-drive upload pause triggered by `403 storageQuotaExceeded` or
+/// `403 teamDriveFileLimitExceeded`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaPauseRecord {
+    pub drive_key: String,
+    pub reason: String,
+    pub message: String,
+    pub paused_at_ns: i64,
 }
 
 impl DbItemRecord {
@@ -322,6 +357,34 @@ impl SyncDb {
                 file_id TEXT,
                 local_path TEXT,
                 detail TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS conflicts (
+                conflict_id TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL,
+                conflict_copy_file_id TEXT,
+                original_name TEXT NOT NULL,
+                local_rel_path TEXT NOT NULL,
+                conflict_copy_rel_path TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                local_md5 TEXT,
+                remote_md5 TEXT,
+                detected_at_ns INTEGER NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolution_strategy TEXT,
+                resolved_at_ns INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_conflicts_file_id
+                ON conflicts (file_id);
+            CREATE INDEX IF NOT EXISTS idx_conflicts_resolved
+                ON conflicts (resolved);
+
+            CREATE TABLE IF NOT EXISTS quota_pauses (
+                drive_key TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                message TEXT NOT NULL,
+                paused_at_ns INTEGER NOT NULL
             );
             ",
         )?;
@@ -975,6 +1038,245 @@ impl SyncDb {
         }
         Ok(out)
     }
+
+    /// Runs `PRAGMA integrity_check;` on the SQLite WAL database and returns `"ok"` when healthy.
+    pub fn integrity_check(&self) -> Result<String, GDriveError> {
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check;")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        if results.is_empty() {
+            Ok("unknown".to_string())
+        } else {
+            Ok(results.join("; "))
+        }
+    }
+
+    /// Inserts or updates a sync conflict record in SQLite WAL.
+    pub fn upsert_conflict(&mut self, record: &ConflictRecord) -> Result<(), GDriveError> {
+        let resolved_i64 = i64::from(record.resolved);
+        self.conn.execute(
+            "INSERT INTO conflicts (
+                conflict_id, file_id, conflict_copy_file_id, original_name,
+                local_rel_path, conflict_copy_rel_path, reason, local_md5, remote_md5,
+                detected_at_ns, resolved, resolution_strategy, resolved_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(conflict_id) DO UPDATE SET
+                file_id = excluded.file_id,
+                conflict_copy_file_id = excluded.conflict_copy_file_id,
+                original_name = excluded.original_name,
+                local_rel_path = excluded.local_rel_path,
+                conflict_copy_rel_path = excluded.conflict_copy_rel_path,
+                reason = excluded.reason,
+                local_md5 = excluded.local_md5,
+                remote_md5 = excluded.remote_md5,
+                detected_at_ns = excluded.detected_at_ns,
+                resolved = excluded.resolved,
+                resolution_strategy = excluded.resolution_strategy,
+                resolved_at_ns = excluded.resolved_at_ns",
+            params![
+                record.conflict_id,
+                record.file_id,
+                record.conflict_copy_file_id,
+                record.original_name,
+                record.local_rel_path,
+                record.conflict_copy_rel_path,
+                record.reason,
+                record.local_md5,
+                record.remote_md5,
+                record.detected_at_ns,
+                resolved_i64,
+                record.resolution_strategy,
+                record.resolved_at_ns
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a conflict record by exact `conflict_id`.
+    pub fn get_conflict(&self, conflict_id: &str) -> Result<Option<ConflictRecord>, GDriveError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT conflict_id, file_id, conflict_copy_file_id, original_name,
+                        local_rel_path, conflict_copy_rel_path, reason, local_md5, remote_md5,
+                        detected_at_ns, resolved, resolution_strategy, resolved_at_ns
+                 FROM conflicts WHERE conflict_id = ?1",
+                params![conflict_id],
+                row_to_conflict,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Resolves a conflict record by `conflict_id`, canonical `file_id`, `conflict_copy_file_id`,
+    /// `local_rel_path`, or `conflict_copy_rel_path`, prioritizing unresolved conflicts first.
+    pub fn resolve_conflict_by_id_or_path(
+        &self,
+        id_or_path: &str,
+    ) -> Result<Option<ConflictRecord>, GDriveError> {
+        let normalized = id_or_path.trim().trim_start_matches("./");
+        let row = self
+            .conn
+            .query_row(
+                "SELECT conflict_id, file_id, conflict_copy_file_id, original_name,
+                        local_rel_path, conflict_copy_rel_path, reason, local_md5, remote_md5,
+                        detected_at_ns, resolved, resolution_strategy, resolved_at_ns
+                 FROM conflicts
+                 WHERE conflict_id = ?1
+                    OR file_id = ?1
+                    OR conflict_copy_file_id = ?1
+                    OR local_rel_path = ?2
+                    OR conflict_copy_rel_path = ?2
+                 ORDER BY resolved ASC, detected_at_ns DESC, conflict_id ASC
+                 LIMIT 1",
+                params![id_or_path.trim(), normalized],
+                row_to_conflict,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Marks `conflict_id` resolved with the chosen strategy (`keep-local`, `keep-remote`, `keep-both`).
+    pub fn mark_conflict_resolved(
+        &mut self,
+        conflict_id: &str,
+        strategy: &str,
+    ) -> Result<bool, GDriveError> {
+        let now = now_ns();
+        let n = self.conn.execute(
+            "UPDATE conflicts
+             SET resolved = 1, resolution_strategy = ?1, resolved_at_ns = ?2
+             WHERE conflict_id = ?3",
+            params![strategy, now, conflict_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Lists conflicts in deterministic `conflict_id ASC` order.
+    pub fn list_conflicts(
+        &self,
+        include_resolved: bool,
+    ) -> Result<Vec<ConflictRecord>, GDriveError> {
+        let sql = if include_resolved {
+            "SELECT conflict_id, file_id, conflict_copy_file_id, original_name,
+                    local_rel_path, conflict_copy_rel_path, reason, local_md5, remote_md5,
+                    detected_at_ns, resolved, resolution_strategy, resolved_at_ns
+             FROM conflicts ORDER BY resolved ASC, conflict_id ASC"
+        } else {
+            "SELECT conflict_id, file_id, conflict_copy_file_id, original_name,
+                    local_rel_path, conflict_copy_rel_path, reason, local_md5, remote_md5,
+                    detected_at_ns, resolved, resolution_strategy, resolved_at_ns
+             FROM conflicts WHERE resolved = 0 ORDER BY conflict_id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_conflict)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Pauses uploads for My Drive (`None`) or a specific Shared Drive (`Some(drive_id)`) after
+    /// `403 storageQuotaExceeded` / `403 teamDriveFileLimitExceeded`.
+    pub fn set_drive_quota_paused(
+        &mut self,
+        drive_id: Option<&str>,
+        reason: &str,
+        message: &str,
+    ) -> Result<(), GDriveError> {
+        let key = drive_token_key(drive_id);
+        let now = now_ns();
+        let safe_msg = redact_auth_patterns(message);
+        self.conn.execute(
+            "INSERT INTO quota_pauses (drive_key, reason, message, paused_at_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(drive_key) DO UPDATE SET
+                reason = excluded.reason,
+                message = excluded.message,
+                paused_at_ns = excluded.paused_at_ns",
+            params![key, reason, safe_msg, now],
+        )?;
+        Ok(())
+    }
+
+    /// Clears a quota upload pause for My Drive (`None`) or a Shared Drive (`Some(drive_id)`).
+    pub fn clear_drive_quota_paused(
+        &mut self,
+        drive_id: Option<&str>,
+    ) -> Result<bool, GDriveError> {
+        let key = drive_token_key(drive_id);
+        let n = self.conn.execute(
+            "DELETE FROM quota_pauses WHERE drive_key = ?1",
+            params![key],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Returns `true` if uploads for `drive_id` (or My Drive if `None`) are paused due to quota.
+    pub fn is_drive_quota_paused(&self, drive_id: Option<&str>) -> Result<bool, GDriveError> {
+        let key = drive_token_key(drive_id);
+        let exists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM quota_pauses WHERE drive_key = ?1",
+                params![key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Lists all drives currently paused due to storage quota or Shared Drive file limits.
+    pub fn list_quota_pauses(&self) -> Result<Vec<QuotaPauseRecord>, GDriveError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_key, reason, message, paused_at_ns
+             FROM quota_pauses ORDER BY drive_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(QuotaPauseRecord {
+                drive_key: row.get(0)?,
+                reason: row.get(1)?,
+                message: row.get(2)?,
+                paused_at_ns: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Caches the most recently observed Drive API v3 `storageQuota` in SQLite WAL.
+    pub fn set_cached_storage_quota(&mut self, quota: &StorageQuota) -> Result<(), GDriveError> {
+        let json = serde_json::to_string(quota)?;
+        self.conn.execute(
+            "INSERT INTO account_meta (key, value) VALUES ('storage_quota_json', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the cached Drive API v3 `storageQuota` from SQLite WAL, if present.
+    pub fn get_cached_storage_quota(&self) -> Result<Option<StorageQuota>, GDriveError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM account_meta WHERE key = 'storage_quota_json'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Converts an optional Shared Drive ID into the `page_tokens.drive_key` string.
@@ -1155,6 +1457,25 @@ fn row_to_upload_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResumableU
         total_size: u64::try_from(total_i64).unwrap_or(0),
         uploaded_bytes: u64::try_from(uploaded_i64).unwrap_or(0),
         md5_checksum: row.get(9)?,
+    })
+}
+
+fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRecord> {
+    let resolved_i64: i64 = row.get(10)?;
+    Ok(ConflictRecord {
+        conflict_id: row.get(0)?,
+        file_id: row.get(1)?,
+        conflict_copy_file_id: row.get(2)?,
+        original_name: row.get(3)?,
+        local_rel_path: row.get(4)?,
+        conflict_copy_rel_path: row.get(5)?,
+        reason: row.get(6)?,
+        local_md5: row.get(7)?,
+        remote_md5: row.get(8)?,
+        detected_at_ns: row.get(9)?,
+        resolved: resolved_i64 != 0,
+        resolution_strategy: row.get(11)?,
+        resolved_at_ns: row.get(12)?,
     })
 }
 

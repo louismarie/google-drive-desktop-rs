@@ -4,7 +4,7 @@ use crate::auth::{
 use crate::checksum::{Md5Hasher, Sha256Hasher};
 use crate::db::{ResumableDownloadSession, ResumableUploadSession, SyncDb};
 use crate::error::GDriveError;
-use crate::model::{ChangeListPage, DriveChange, DriveFile, SharedDrive};
+use crate::model::{AboutInfo, ChangeListPage, DriveChange, DriveFile, DriveRevision, SharedDrive};
 use crate::sync::{DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY};
 use crate::transfer::{
     compute_backoff_duration_with_jitter, BoundedTransferPool, PoolExecutionReport, TokenBucket,
@@ -226,6 +226,14 @@ struct DrivesListResponse {
 struct FilesListResponse {
     #[serde(default)]
     files: Vec<DriveFile>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevisionsListResponse {
+    #[serde(default)]
+    revisions: Vec<DriveRevision>,
     #[serde(rename = "nextPageToken", default)]
     next_page_token: Option<String>,
 }
@@ -1232,6 +1240,157 @@ impl DriveHttpClient {
         read_json_response(resp)
     }
 
+    /// `DELETE /drive/v3/files/{fileId}?supportsAllDrives=true` — permanently deletes a file to free quota.
+    pub fn delete_file_permanent(&self, file_id: &str) -> Result<(), GDriveError> {
+        validate_file_id(file_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}?supportsAllDrives=true",
+            self.config.drive_base_url,
+            percent_encode(file_id)
+        );
+        let _resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.delete(&url))
+                .call()
+                .map_err(Box::new)
+        })?;
+        Ok(())
+    }
+
+    /// `GET /drive/v3/about?fields=storageQuota,user` — fetches Drive storage quota and user metadata.
+    pub fn get_about(&self) -> Result<AboutInfo, GDriveError> {
+        let url = format!(
+            "{}/drive/v3/about?fields=storageQuota,user",
+            self.config.drive_base_url
+        );
+        let resp = self.send_with_retry(|| {
+            let req = self.with_auth(self.agent.get(&url));
+            req.call().map_err(Box::new)
+        })?;
+        read_json_response(resp)
+    }
+
+    /// `GET /drive/v3/files/{fileId}/revisions` — lists all historical revisions (full pagination).
+    pub fn list_revisions(
+        &self,
+        file_id: &str,
+        page_size: Option<usize>,
+    ) -> Result<Vec<DriveRevision>, GDriveError> {
+        validate_file_id(file_id)?;
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+
+        loop {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/revisions?fields=revisions(id,mimeType,modifiedTime,keepForever,md5Checksum,size,originalFilename),nextPageToken",
+                self.config.drive_base_url,
+                percent_encode(file_id)
+            );
+            if let Some(ps) = page_size {
+                url.push_str(&format!("&pageSize={}", ps.max(1)));
+            }
+            if let Some(ref tok) = page_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(GDriveError::Protocol(format!(
+                        "revisions.list repeated nextPageToken: {tok}"
+                    )));
+                }
+                url.push_str("&pageToken=");
+                url.push_str(&percent_encode(tok));
+            }
+
+            let resp = self.send_with_retry(|| {
+                let req = self.with_auth(self.agent.get(&url));
+                req.call().map_err(Box::new)
+            })?;
+            let page: RevisionsListResponse = read_json_response(resp)?;
+            out.extend(page.revisions);
+
+            match page.next_page_token {
+                Some(tok) if !tok.trim().is_empty() => page_token = Some(tok),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// `GET /drive/v3/files/{fileId}/revisions/{revId}` — fetches metadata for a single revision.
+    pub fn get_revision_metadata(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+    ) -> Result<DriveRevision, GDriveError> {
+        validate_file_id(file_id)?;
+        validate_file_id(revision_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}/revisions/{}?fields=id,mimeType,modifiedTime,keepForever,md5Checksum,size,originalFilename",
+            self.config.drive_base_url,
+            percent_encode(file_id),
+            percent_encode(revision_id)
+        );
+        let resp = self.send_with_retry(|| {
+            let req = self.with_auth(self.agent.get(&url));
+            req.call().map_err(Box::new)
+        })?;
+        read_json_response(resp)
+    }
+
+    /// `GET /drive/v3/files/{fileId}/revisions/{revId}?alt=media` — streams a historical revision
+    /// payload to `dest_path` atomically with O(1)-RAM MD5 + SHA-256 verification.
+    pub fn download_revision_to_path(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+        dest_path: &Path,
+        expected_md5: Option<&str>,
+    ) -> Result<DownloadedFile, GDriveError> {
+        validate_file_id(file_id)?;
+        validate_file_id(revision_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}/revisions/{}?alt=media",
+            self.config.drive_base_url,
+            percent_encode(file_id),
+            percent_encode(revision_id)
+        );
+        let resp = self.send_with_retry(|| {
+            let req = self.with_auth(self.agent.get(&url));
+            req.call().map_err(Box::new)
+        })?;
+        stream_response_to_atomic_file(
+            file_id,
+            resp,
+            dest_path,
+            expected_md5,
+            None,
+            &self.download_bucket,
+        )
+    }
+
+    /// `PATCH /drive/v3/files/{fileId}/revisions/{revId}` — updates the `keepForever` pin flag.
+    pub fn update_revision_keep_forever(
+        &self,
+        file_id: &str,
+        revision_id: &str,
+        keep_forever: bool,
+    ) -> Result<DriveRevision, GDriveError> {
+        validate_file_id(file_id)?;
+        validate_file_id(revision_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}/revisions/{}",
+            self.config.drive_base_url,
+            percent_encode(file_id),
+            percent_encode(revision_id)
+        );
+        let body = serde_json::to_string(&serde_json::json!({ "keepForever": keep_forever }))?;
+        let resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.request("PATCH", &url))
+                .set("Content-Type", "application/json; charset=UTF-8")
+                .send_string(&body)
+                .map_err(Box::new)
+        })?;
+        read_json_response(resp)
+    }
+
     fn with_auth(&self, req: ureq::Request) -> ureq::Request {
         let token = self.active_access_token.read().ok().and_then(|g| g.clone());
         if let Some(token) = token {
@@ -1384,6 +1543,14 @@ impl DriveHttpClient {
                             continue;
                         }
 
+                        if let Some(quota_reason) = classify_quota_exceeded_error(code, &raw_body) {
+                            return Err(GDriveError::QuotaExceeded {
+                                drive_id: None,
+                                reason: quota_reason.to_string(),
+                                message: safe_body,
+                            });
+                        }
+
                         return Err(GDriveError::Http {
                             status: Some(code),
                             message: safe_body,
@@ -1453,14 +1620,46 @@ pub fn is_expired_page_token_error(status: u16, body: &str) -> bool {
     false
 }
 
-/// Returns `true` when an HTTP error represents a non-retryable Drive v3 permission denial (`403`).
-pub fn is_permission_denied_error(err: &GDriveError) -> bool {
+/// Classifies Drive API v3 `403 storageQuotaExceeded` and `403 teamDriveFileLimitExceeded`
+/// responses so uploads can pause cleanly without retry loops or misclassifying as read-only.
+pub fn classify_quota_exceeded_error(status: u16, body: &str) -> Option<&'static str> {
+    if status != 403 {
+        return None;
+    }
+    if body.contains("teamDriveFileLimitExceeded") {
+        Some("teamDriveFileLimitExceeded")
+    } else if body.contains("storageQuotaExceeded") {
+        Some("storageQuotaExceeded")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when an error represents a Drive v3 quota/file-limit exhaustion (`403`).
+pub fn is_quota_exceeded_error(err: &GDriveError) -> bool {
     match err {
-        GDriveError::PermissionDenied { .. } => true,
+        GDriveError::QuotaExceeded { .. } => true,
         GDriveError::Http {
             status: Some(403),
             message,
-        } => !is_retryable_status(403, message),
+        } => classify_quota_exceeded_error(403, message).is_some(),
+        _ => false,
+    }
+}
+
+/// Returns `true` when an HTTP error represents a non-retryable Drive v3 permission denial (`403`),
+/// explicitly excluding rate limits and storage quota errors.
+pub fn is_permission_denied_error(err: &GDriveError) -> bool {
+    match err {
+        GDriveError::PermissionDenied { .. } => true,
+        GDriveError::QuotaExceeded { .. } => false,
+        GDriveError::Http {
+            status: Some(403),
+            message,
+        } => {
+            !is_retryable_status(403, message)
+                && classify_quota_exceeded_error(403, message).is_none()
+        }
         _ => false,
     }
 }

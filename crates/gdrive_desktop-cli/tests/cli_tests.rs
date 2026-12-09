@@ -269,3 +269,130 @@ fn cli_exposes_stream_files_hydrate_evict_cache_and_bandwidth_flags() {
     let evict_str = String::from_utf8_lossy(&evict_help.stdout);
     assert!(evict_str.contains("--limit-bytes"));
 }
+
+#[test]
+fn cli_exposes_conflicts_resolve_revisions_about_status_doctor_and_metrics() {
+    for (args, expected) in [
+        (&["conflicts", "--help"][..], "--include-resolved"),
+        (&["resolve", "--help"][..], "--strategy"),
+        (&["revisions", "list", "--help"][..], "--drive-url"),
+        (&["revisions", "restore", "--help"][..], "--revision"),
+        (&["revisions", "keep-forever", "--help"][..], "--unset"),
+        (&["about", "--help"][..], "--drive-url"),
+        (&["status", "--help"][..], "--json"),
+        (&["doctor", "--help"][..], "--repair"),
+        (&["metrics", "--help"][..], "--listen"),
+    ] {
+        let out = bin_cmd().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected),
+            "expected {expected:?} in help for {args:?}, got: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn cli_status_doctor_repair_conflicts_and_metrics_on_real_sqlite_wal() {
+    use gdrive_desktop_core::{ConflictRecord, DbItemRecord, DriveFile, StorageQuota, SyncDb};
+
+    let dir = fresh_temp_dir("obs");
+    let db_path = dir.join(".gdrive-sync.db");
+    let orphan_part = dir.join(".Abandoned.bin.gdrive.part");
+    fs::write(&orphan_part, b"orphan-part").unwrap();
+
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        db.set_account_id("cli-test@example.com").unwrap();
+        db.set_cached_storage_quota(&StorageQuota {
+            limit: Some(5000),
+            usage: 1200,
+            usage_in_drive: 1000,
+            usage_in_drive_trash: 200,
+        })
+        .unwrap();
+        db.upsert_item(&DbItemRecord::from_drive_file(
+            &DriveFile::regular("f1", "Doc.pdf", "aaa").with_size(1000),
+            Some("Doc.pdf".into()),
+            100,
+            None,
+        ))
+        .unwrap();
+        db.upsert_conflict(&ConflictRecord {
+            conflict_id: "conflict:f1".into(),
+            file_id: "f1".into(),
+            conflict_copy_file_id: None,
+            original_name: "Doc.pdf".into(),
+            local_rel_path: "Doc.pdf".into(),
+            conflict_copy_rel_path: "Doc (conflict copy f1).pdf".into(),
+            reason: "EditEdit".into(),
+            local_md5: Some("loc".into()),
+            remote_md5: Some("aaa".into()),
+            detected_at_ns: 100,
+            resolved: false,
+            resolution_strategy: None,
+            resolved_at_ns: None,
+        })
+        .unwrap();
+    }
+
+    // 1. `status --json`
+    let status_out = bin_cmd()
+        .args(["status", "--local", dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["account_id"], "cli-test@example.com");
+    assert_eq!(status_json["active_files"], 1);
+    assert_eq!(status_json["unresolved_conflicts"], 1);
+    assert_eq!(status_json["storage_quota"]["limit"], 5000);
+
+    // 2. `conflicts --json`
+    let conf_out = bin_cmd()
+        .args(["conflicts", "--local", dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(conf_out.status.success());
+    let conf_json: serde_json::Value = serde_json::from_slice(&conf_out.stdout).unwrap();
+    assert_eq!(conf_json.as_array().unwrap().len(), 1);
+    assert_eq!(conf_json[0]["conflict_id"], "conflict:f1");
+
+    // 3. `doctor --repair --json` removes orphan .part file
+    let doc_out = bin_cmd()
+        .args([
+            "doctor",
+            "--local",
+            dir.to_str().unwrap(),
+            "--repair",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["sqlite_integrity"], "ok");
+    assert_eq!(
+        doc_json["orphan_parts_repaired"][0],
+        ".Abandoned.bin.gdrive.part"
+    );
+    assert!(!orphan_part.exists());
+
+    // 4. `metrics` stdout Prometheus 0.0.4 exposition
+    let metrics_out = bin_cmd()
+        .args(["metrics", "--local", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(metrics_out.status.success());
+    let metrics_str = String::from_utf8_lossy(&metrics_out.stdout);
+    assert!(metrics_str.contains("gdrive_desktop_items_total{state=\"active_files\"} 1"));
+    assert!(metrics_str.contains("gdrive_desktop_conflicts_unresolved 1"));
+    assert!(metrics_str.contains("gdrive_desktop_quota_bytes{kind=\"limit\"} 5000"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

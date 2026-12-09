@@ -1229,3 +1229,433 @@ fn live_workspace_stale_export_resync_and_convert_upload() {
     assert_eq!(uploaded.name, "Notes");
     assert_eq!(server.convert_uploads_served(), 1);
 }
+
+#[test]
+fn live_three_client_chaos_convergence_zero_data_loss() {
+    use gdrive_desktop_core::{
+        hash_file_streaming, FileMetadataPatch, SharedDrive, SharedDriveRole,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.register_shared_drive(
+        SharedDrive::new("sd_eng", "Engineering").with_role(SharedDriveRole::Organizer),
+    );
+    server.seed_file(
+        DriveFile::folder("dir_alpha", "Alpha")
+            .with_drive("sd_eng")
+            .with_parent("sd_eng"),
+        vec![],
+    );
+    server.seed_file(
+        DriveFile::folder("dir_beta", "Beta")
+            .with_drive("sd_eng")
+            .with_parent("sd_eng"),
+        vec![],
+    );
+    server.seed_file(
+        DriveFile::regular("f_shared", "Design.md", "")
+            .with_drive("sd_eng")
+            .with_parent("dir_alpha"),
+        b"design v1".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_trash_restore", "Archive.txt", ""),
+        b"archive original payload".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("client_a");
+    let dir_b = tmp.path().join("client_b");
+    let dir_c = tmp.path().join("client_c");
+    let db_a = tmp.path().join("a.db");
+    let db_b = tmp.path().join("b.db");
+    let db_c = tmp.path().join("c.db");
+
+    let mut client_a = DiskSyncClient::open(
+        &dir_a,
+        &db_a,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    let mut client_b = DiskSyncClient::open(
+        &dir_b,
+        &db_b,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    let mut client_c = DiskSyncClient::open(
+        &dir_c,
+        &db_c,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+
+    // Round 1: Initial bootstrap across all 3 clients.
+    client_a.sync_once().unwrap();
+    client_b.sync_once().unwrap();
+    client_c.sync_once().unwrap();
+
+    // Chaos Step 1: Interleaved duplicate-name creations by A and B in My Drive!
+    let report_a_bytes = b"CLIENT_A_REPORT_DATA_UNIQUE".to_vec();
+    let report_b_bytes = b"CLIENT_B_REPORT_DATA_UNIQUE".to_vec();
+    fs::write(dir_a.join("My Drive/Report.pdf"), &report_a_bytes).unwrap();
+    fs::write(dir_b.join("My Drive/Report.pdf"), &report_b_bytes).unwrap();
+
+    // Chaos Step 2: Concurrent Shared Drive edit by A + B (edit-edit conflict -> zero data loss)
+    // plus Client C creating a large 600 KiB file that crashes mid-upload!
+    let design_a_bytes = b"DESIGN_EDIT_FROM_CLIENT_A".to_vec();
+    let design_b_bytes = b"DESIGN_EDIT_FROM_CLIENT_B".to_vec();
+    fs::write(
+        dir_a.join("Shared Drives/Engineering/Alpha/Design.md"),
+        &design_a_bytes,
+    )
+    .unwrap();
+    fs::write(
+        dir_b.join("Shared Drives/Engineering/Alpha/Design.md"),
+        &design_b_bytes,
+    )
+    .unwrap();
+
+    let big_c_bytes: Vec<u8> = (0..(600 * 1024))
+        .map(|i| ((i * 29 + 13) % 251) as u8)
+        .collect();
+    fs::write(dir_c.join("My Drive/BigCapture.bin"), &big_c_bytes).unwrap();
+
+    // Client A syncs first (uploads Report.pdf #1 + Design.md A edit).
+    client_a.sync_once().unwrap();
+
+    // Client C crashes mid-upload after 1 chunk (256 KiB)!
+    let crash_res = client_c.sync_once_with_crash(Some(1));
+    assert!(matches!(
+        crash_res,
+        Err(GDriveError::SimulatedCrash { chunks_uploaded: 1 })
+    ));
+
+    // Client B syncs: uploads Report.pdf #2 (duplicate name disambiguated!) + preserves Design.md conflict copy!
+    let b_sync = client_b.sync_once().unwrap();
+    assert!(b_sync.conflicts_preserved >= 1);
+
+    // Chaos Step 3: Remote folder move (Design.md Alpha -> Beta) + remote trash & restore of Archive.txt!
+    let _ = client_a
+        .http()
+        .patch_file_metadata(
+            "f_shared",
+            &FileMetadataPatch {
+                add_parents: vec!["dir_beta".into()],
+                remove_parents: vec!["dir_alpha".into()],
+                ..FileMetadataPatch::default()
+            },
+        )
+        .unwrap();
+    server.trash_file("f_trash_restore").unwrap();
+    client_b.sync_once().unwrap();
+    // Now restore Archive.txt remotely AND expire pageTokens with 410 Gone for Client A!
+    server.untrash_file("f_trash_restore").unwrap();
+    let head = server.current_head_token();
+    server.expire_tokens_before(None, head, 410);
+
+    // Client C recovers from mid-upload crash via 308 probe and finishes BigCapture.bin!
+    client_c.sync_once().unwrap();
+    assert!(server.status_probe_count() >= 1);
+
+    // Client A hits 410 Gone, performs full resync recovery, and picks up everything!
+    let a_resync = client_a.sync_once().unwrap();
+    assert!(a_resync.full_resync_triggered);
+
+    // Convergence rounds across all 3 clients until quiescent.
+    for _ in 0..3 {
+        client_a.sync_once().unwrap();
+        client_b.sync_once().unwrap();
+        client_c.sync_once().unwrap();
+    }
+
+    // Final idempotent verification round: ZERO actions on all 3 clients!
+    let fa = client_a.sync_once().unwrap();
+    let fb = client_b.sync_once().unwrap();
+    let fc = client_c.sync_once().unwrap();
+    assert_eq!(
+        fa.actions_planned, 0,
+        "A should be converged: {:?}",
+        fa.actions
+    );
+    assert_eq!(
+        fb.actions_planned, 0,
+        "B should be converged: {:?}",
+        fb.actions
+    );
+    assert_eq!(
+        fc.actions_planned, 0,
+        "C should be converged: {:?}",
+        fc.actions
+    );
+
+    // Verify ALL 3 clients converged to identical materialized paths and identical on-disk MD5 hashes!
+    assert_eq!(fa.materialized_paths, fb.materialized_paths);
+    assert_eq!(fb.materialized_paths, fc.materialized_paths);
+
+    let collect_hashes = |root: &std::path::Path, paths: &BTreeMap<String, String>| {
+        let mut out = BTreeMap::new();
+        for (fid, rel) in paths {
+            let full = root.join(rel);
+            if full.is_file() {
+                let (_, md5) = hash_file_streaming(&full).unwrap();
+                out.insert(fid.clone(), (rel.clone(), md5));
+            }
+        }
+        out
+    };
+    let hashes_a = collect_hashes(&dir_a, &fa.materialized_paths);
+    let hashes_b = collect_hashes(&dir_b, &fb.materialized_paths);
+    let hashes_c = collect_hashes(&dir_c, &fc.materialized_paths);
+    assert_eq!(hashes_a, hashes_b);
+    assert_eq!(hashes_b, hashes_c);
+
+    // ZERO SILENT DATA LOSS: every single created/edited/restored payload hash survives on all 3 disks!
+    let surviving_md5s: BTreeSet<String> = hashes_a.values().map(|(_, m)| m.clone()).collect();
+    for expected_bytes in [
+        &report_a_bytes,
+        &report_b_bytes,
+        &design_a_bytes,
+        &design_b_bytes,
+        &big_c_bytes,
+        &b"archive original payload".to_vec(),
+    ] {
+        let expected_md5 = md5_hex(expected_bytes);
+        assert!(
+            surviving_md5s.contains(&expected_md5),
+            "expected payload hash {expected_md5} missing after 3-client chaos convergence!"
+        );
+    }
+
+    // Verify moved Shared Drive file is in Beta on all 3 clients!
+    assert_eq!(
+        fa.materialized_paths.get("f_shared").map(String::as_str),
+        Some("Shared Drives/Engineering/Beta/Design.md")
+    );
+    assert!(dir_a.join("My Drive/Archive.txt").is_file());
+    assert!(dir_b.join("My Drive/Archive.txt").is_file());
+    assert!(dir_c.join("My Drive/Archive.txt").is_file());
+}
+
+#[test]
+fn live_conflict_resolver_strategies_keep_local_remote_and_both() {
+    use gdrive_desktop_core::ConflictResolutionStrategy;
+
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.seed_file(
+        DriveFile::regular("f_loc", "KeepLocal.txt", ""),
+        b"v1".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_rem", "KeepRemote.txt", ""),
+        b"v1".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_both", "KeepBoth.txt", ""),
+        b"v1".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("client");
+    let db_path = tmp.path().join("client.db");
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // Create 3 concurrent edit-edit conflicts!
+    for (fid, fname) in [
+        ("f_loc", "KeepLocal.txt"),
+        ("f_rem", "KeepRemote.txt"),
+        ("f_both", "KeepBoth.txt"),
+    ] {
+        fs::write(root.join(fname), format!("LOCAL_{fid}")).unwrap();
+        server.seed_file(
+            DriveFile::regular(fid, fname, ""),
+            format!("REMOTE_{fid}").into_bytes(),
+        );
+    }
+
+    let sync_rep = client.sync_once().unwrap();
+    assert_eq!(sync_rep.conflicts_preserved, 3);
+    assert_eq!(client.list_conflicts(false).unwrap().len(), 3);
+
+    // 1. keep-local: promotes LOCAL_f_loc to canonical path & Drive v3, removes conflict copy!
+    let r_loc = client
+        .resolve_conflict("KeepLocal.txt", ConflictResolutionStrategy::KeepLocal)
+        .unwrap();
+    assert!(r_loc.uploaded_to_remote);
+    assert!(r_loc.removed_local_conflict_copy);
+    assert!(r_loc.trashed_remote_conflict_copy);
+    assert_eq!(
+        fs::read_to_string(root.join("KeepLocal.txt")).unwrap(),
+        "LOCAL_f_loc"
+    );
+    assert_eq!(server.get_content("f_loc").unwrap(), b"LOCAL_f_loc");
+
+    // 2. keep-remote: keeps REMOTE_f_rem and removes conflict copy!
+    let r_rem = client
+        .resolve_conflict("f_rem", ConflictResolutionStrategy::KeepRemote)
+        .unwrap();
+    assert!(r_rem.removed_local_conflict_copy);
+    assert!(r_rem.trashed_remote_conflict_copy);
+    assert_eq!(
+        fs::read_to_string(root.join("KeepRemote.txt")).unwrap(),
+        "REMOTE_f_rem"
+    );
+    assert_eq!(server.get_content("f_rem").unwrap(), b"REMOTE_f_rem");
+
+    // 3. keep-both: keeps both files cleanly and marks conflict resolved!
+    let r_both = client
+        .resolve_conflict("f_both", ConflictResolutionStrategy::KeepBoth)
+        .unwrap();
+    assert!(!r_both.removed_local_conflict_copy);
+    assert!(root.join(&r_both.local_rel_path).is_file());
+    assert!(root.join(&r_both.conflict_copy_rel_path).is_file());
+
+    assert!(client.list_conflicts(false).unwrap().is_empty());
+    assert_eq!(client.list_conflicts(true).unwrap().len(), 3);
+}
+
+#[test]
+fn live_revisions_list_keep_forever_and_restore_with_dirty_backup() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.seed_file(
+        DriveFile::regular("f_hist", "Ledger.txt", ""),
+        b"rev1-opening-balance".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_hist", "Ledger.txt", ""),
+        b"rev2-mid-year".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_hist", "Ledger.txt", ""),
+        b"rev3-current-head".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("rev_client");
+    let db_path = tmp.path().join("rev.db");
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // List all 3 revisions via Drive v3 HTTP API.
+    let revs = client.list_revisions("Ledger.txt").unwrap();
+    assert_eq!(revs.len(), 3);
+    assert_eq!(revs[0].id, "rev_1");
+    assert_eq!(revs[2].id, "rev_3");
+
+    // Toggle `keepForever` on rev_1!
+    let pinned_rev = client
+        .set_revision_keep_forever("f_hist", "rev_1", true)
+        .unwrap();
+    assert!(pinned_rev.keep_forever);
+    let revs_after_pin = client.list_revisions("f_hist").unwrap();
+    assert!(revs_after_pin[0].keep_forever);
+
+    // Dirty the local file BEFORE restoring rev_1 -> MUST back up unsynced edits!
+    fs::write(root.join("Ledger.txt"), b"UNSYNCED_DIRTY_LOCAL_EDIT").unwrap();
+    let restored = client
+        .restore_revision("Ledger.txt", "rev_1", true)
+        .unwrap();
+    assert_eq!(restored.revision_id, "rev_1");
+    assert!(restored.pushed_to_remote);
+    assert_eq!(
+        fs::read_to_string(root.join("Ledger.txt")).unwrap(),
+        "rev1-opening-balance"
+    );
+    assert_eq!(
+        server.get_content("f_hist").unwrap(),
+        b"rev1-opening-balance"
+    );
+
+    let backup_rel = restored
+        .dirty_backup_rel_path
+        .expect("dirty local edit must be backed up before restore!");
+    assert_eq!(
+        fs::read_to_string(root.join(&backup_rel)).unwrap(),
+        "UNSYNCED_DIRTY_LOCAL_EDIT"
+    );
+
+    // Server now has rev_4 holding the restored payload!
+    assert_eq!(client.list_revisions("f_hist").unwrap().len(), 4);
+}
+
+#[test]
+fn live_quota_exceeded_pauses_uploads_keeps_downloads_and_auto_resumes_after_delete() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.set_storage_quota_limit(Some(100));
+    server.set_about_user(Some("Quota User".into()), Some("quota@example.com".into()));
+    server.seed_file(
+        DriveFile::regular("f_big", "ExistingBig.bin", ""),
+        vec![b'A'; 80],
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("quota_client");
+    let db_path = tmp.path().join("quota.db");
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // Create a 50-byte local file (80 + 50 = 130 > 100 quota limit!) -> triggers 403 storageQuotaExceeded!
+    let pending_bytes = vec![b'P'; 50];
+    fs::write(root.join("PendingUpload.bin"), &pending_bytes).unwrap();
+    let r_paused = client.sync_once().unwrap();
+    assert_eq!(r_paused.quota_paused_uploads, 1);
+    assert_eq!(r_paused.quota_paused_drives, vec!["my_drive"]);
+    assert!(client.db().is_drive_quota_paused(None).unwrap());
+    // Local file MUST remain untouched on disk (zero data loss)!
+    assert_eq!(
+        fs::read(root.join("PendingUpload.bin")).unwrap(),
+        pending_bytes
+    );
+
+    // While paused, remote downloads MUST still work cleanly!
+    server.seed_file(
+        DriveFile::regular("f_small_dl", "RemoteNote.txt", ""),
+        b"tiny download".to_vec(),
+    );
+    let q_count_before = server.quota_exceeded_count();
+    let r_dl = client.sync_once().unwrap();
+    assert_eq!(r_dl.downloads, 1);
+    assert_eq!(r_dl.quota_paused_uploads, 1);
+    assert_eq!(
+        server.quota_exceeded_count(),
+        q_count_before,
+        "paused drive should not hammer server with doomed uploads"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("RemoteNote.txt")).unwrap(),
+        "tiny download"
+    );
+
+    // User deletes ExistingBig.bin locally -> TrashRemote frees 80 bytes -> PendingUpload.bin auto-resumes!
+    fs::remove_file(root.join("ExistingBig.bin")).unwrap();
+    let r_resumed = client.sync_once().unwrap();
+    assert_eq!(r_resumed.quota_resumed_drives, vec!["my_drive"]);
+    assert_eq!(r_resumed.uploads, 1);
+    assert!(!client.db().is_drive_quota_paused(None).unwrap());
+    let about = client.http().get_about().unwrap();
+    assert_eq!(about.storage_quota.limit, Some(100));
+    assert_eq!(about.storage_quota.usage_in_drive, 63); // 13 (RemoteNote) + 50 (PendingUpload)
+}

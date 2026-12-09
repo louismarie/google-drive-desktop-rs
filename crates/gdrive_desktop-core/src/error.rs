@@ -25,6 +25,15 @@ pub enum GDriveError {
         message: String,
     },
 
+    #[error(
+        "storage quota or drive limit exceeded (drive={drive_id:?}, reason={reason}): {message}"
+    )]
+    QuotaExceeded {
+        drive_id: Option<String>,
+        reason: String,
+        message: String,
+    },
+
     #[error("path traversal or unsafe path rejected: {path:?}")]
     PathTraversal { path: String },
 

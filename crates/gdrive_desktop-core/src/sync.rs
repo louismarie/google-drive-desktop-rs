@@ -449,58 +449,85 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
                 }
             }
 
-            // Previously synced item removed locally (missing from local scan).
+            // Previously synced item missing locally (either deleted locally OR previously trashed and now restored remotely).
             (Some(b), None, Some(r)) => {
                 if !r.trashed {
-                    let caps = effective_capabilities(r, &shared_drive_map);
-                    if content_differs(r, b) {
+                    if b.trashed {
+                        // Item was previously trashed in baseline and has now been restored remotely -> download!
                         let local_path = materialized_path_for(&remote_tree, id, &r.name);
-                        let workspace = build_workspace_placeholder(
-                            id,
-                            &r.mime_type,
-                            &snapshot.config.tree_config.workspace_policy,
-                        )?;
-                        actions.push(SyncAction::PreserveConflictCopy {
-                            file_id: id.to_string(),
-                            original_name: r.name.clone(),
-                            conflict_copy_name: conflict_copy_name(&r.name, id),
-                            reason: ConflictReason::LocalTrashedVsRemoteEdit,
-                        });
-                        actions.push(SyncAction::Download {
-                            file_id: id.to_string(),
-                            local_path,
-                            remote_name: r.name.clone(),
-                            mime_type: r.mime_type.clone(),
-                            workspace,
-                        });
-                    } else if !caps.can_trash_or_delete() {
-                        let local_path = materialized_path_for(&remote_tree, id, &r.name);
-                        let workspace = build_workspace_placeholder(
-                            id,
-                            &r.mime_type,
-                            &snapshot.config.tree_config.workspace_policy,
-                        )?;
-                        actions.push(SyncAction::AuditReadOnly {
-                            file_id: id.to_string(),
-                            local_path: local_path.clone(),
-                            attempted_operation: "trash".to_string(),
-                            required_capability: "canTrash".to_string(),
-                            preserved_copy_name: None,
-                            detail: "cannot trash read-only item; restored canonical file"
-                                .to_string(),
-                        });
-                        actions.push(SyncAction::Download {
-                            file_id: id.to_string(),
-                            local_path,
-                            remote_name: r.name.clone(),
-                            mime_type: r.mime_type.clone(),
-                            workspace,
-                        });
+                        if r.mime_type == MIME_SHORTCUT {
+                            if let Some(res) = remote_tree.shortcuts.get(id) {
+                                actions.push(SyncAction::ResolveShortcut {
+                                    file_id: id.to_string(),
+                                    local_path,
+                                    resolution: res.clone(),
+                                });
+                            }
+                        } else {
+                            let workspace = build_workspace_placeholder(
+                                id,
+                                &r.mime_type,
+                                &snapshot.config.tree_config.workspace_policy,
+                            )?;
+                            actions.push(SyncAction::Download {
+                                file_id: id.to_string(),
+                                local_path,
+                                remote_name: r.name.clone(),
+                                mime_type: r.mime_type.clone(),
+                                workspace,
+                            });
+                        }
                     } else {
-                        actions.push(SyncAction::TrashRemote {
-                            file_id: id.to_string(),
-                            name: r.name.clone(),
-                        });
+                        let caps = effective_capabilities(r, &shared_drive_map);
+                        if content_differs(r, b) {
+                            let local_path = materialized_path_for(&remote_tree, id, &r.name);
+                            let workspace = build_workspace_placeholder(
+                                id,
+                                &r.mime_type,
+                                &snapshot.config.tree_config.workspace_policy,
+                            )?;
+                            actions.push(SyncAction::PreserveConflictCopy {
+                                file_id: id.to_string(),
+                                original_name: r.name.clone(),
+                                conflict_copy_name: conflict_copy_name(&r.name, id),
+                                reason: ConflictReason::LocalTrashedVsRemoteEdit,
+                            });
+                            actions.push(SyncAction::Download {
+                                file_id: id.to_string(),
+                                local_path,
+                                remote_name: r.name.clone(),
+                                mime_type: r.mime_type.clone(),
+                                workspace,
+                            });
+                        } else if !caps.can_trash_or_delete() {
+                            let local_path = materialized_path_for(&remote_tree, id, &r.name);
+                            let workspace = build_workspace_placeholder(
+                                id,
+                                &r.mime_type,
+                                &snapshot.config.tree_config.workspace_policy,
+                            )?;
+                            actions.push(SyncAction::AuditReadOnly {
+                                file_id: id.to_string(),
+                                local_path: local_path.clone(),
+                                attempted_operation: "trash".to_string(),
+                                required_capability: "canTrash".to_string(),
+                                preserved_copy_name: None,
+                                detail: "cannot trash read-only item; restored canonical file"
+                                    .to_string(),
+                            });
+                            actions.push(SyncAction::Download {
+                                file_id: id.to_string(),
+                                local_path,
+                                remote_name: r.name.clone(),
+                                mime_type: r.mime_type.clone(),
+                                workspace,
+                            });
+                        } else {
+                            actions.push(SyncAction::TrashRemote {
+                                file_id: id.to_string(),
+                                name: r.name.clone(),
+                            });
+                        }
                     }
                 }
             }

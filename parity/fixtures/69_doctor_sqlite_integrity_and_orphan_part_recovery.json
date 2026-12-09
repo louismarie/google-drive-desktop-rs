@@ -1,0 +1,8 @@
+{
+  "kind": "doctor_integrity_and_orphan_parts",
+  "orphan_part_names": [
+    ".Broken1.bin.gdrive.part",
+    "sub/.Broken2.dat.part"
+  ],
+  "include_stale_download_session": true
+}

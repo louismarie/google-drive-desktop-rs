@@ -1,0 +1,9 @@
+{
+  "kind": "revisions_keep_forever",
+  "file_name": "AuditTrail.log",
+  "versions": [
+    "audit-snapshot-1",
+    "audit-snapshot-2"
+  ],
+  "target_revision_id": "rev_1"
+}

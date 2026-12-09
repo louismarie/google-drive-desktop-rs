@@ -1,0 +1,9 @@
+{
+  "kind": "conflict_resolver_strategy",
+  "strategy": "keep-remote",
+  "file_name": "Roadmap.txt",
+  "initial_content": "v1-base-roadmap",
+  "local_content": "v2-local-discarded",
+  "remote_content": "v2-remote-canonical-wins",
+  "remote_trash": false
+}

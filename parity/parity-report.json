@@ -1,8 +1,8 @@
 {
   "repo": "google-drive-desktop-rs",
   "upstream": "Google Drive for Desktop",
-  "passed": 56,
-  "total": 56,
+  "passed": 73,
+  "total": 73,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
@@ -10,7 +10,7 @@
       "id": "01_duplicate_names_disambiguation",
       "description": "Two Drive files with identical name in same folder mapped cleanly by fileId",
       "passed": true,
-      "elapsed_us": 313,
+      "elapsed_us": 362,
       "detail": "names=[\"Report.pdf\", \"Report (f2).pdf\"]"
     },
     {
@@ -24,379 +24,498 @@
       "id": "03_triple_duplicates_and_extensionless",
       "description": "Three duplicate sibling PDFs, extensionless Makefiles, and adversarial pre-existing disambiguated collision",
       "passed": true,
-      "elapsed_us": 962,
+      "elapsed_us": 588,
       "detail": "entries=7, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "04_shared_drives_isolation",
       "description": "My Drive and Shared Drives (Engineering, Finance) isolated cleanly with cross-drive orphan safety",
       "passed": true,
-      "elapsed_us": 780,
+      "elapsed_us": 514,
       "detail": "entries=6, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "05_workspace_placeholders_stubs",
       "description": "Google Workspace Docs/Sheets/Slides/Drawings/Forms mapped to .gdoc/.gsheet/.gslides/.gdraw/.gform JSON stubs",
       "passed": true,
-      "elapsed_us": 1240,
+      "elapsed_us": 1962,
       "detail": "entries=5, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "06_workspace_export_policy",
       "description": "Configurable Google Workspace export MIME mapping (.docx, .xlsx, .pdf) with stub fallback",
       "passed": true,
-      "elapsed_us": 832,
+      "elapsed_us": 501,
       "detail": "entries=4, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "07_shortcut_resolution",
       "description": "Single-hop and multi-hop Drive shortcut resolution plus missing and trashed target detection",
       "passed": true,
-      "elapsed_us": 380,
+      "elapsed_us": 450,
       "detail": "entries=6, bijective=true, shortcuts=4, cycles=0"
     },
     {
       "id": "08_shortcut_cycle_breaking",
       "description": "Self-loop, 3-node circular, and lasso shortcut graphs terminate deterministically with full cycle chain",
       "passed": true,
-      "elapsed_us": 296,
+      "elapsed_us": 487,
       "detail": "entries=5, bijective=true, shortcuts=5, cycles=0"
     },
     {
       "id": "09_remote_trash_vs_local_edit_v3",
       "description": "Drive v3 three-way sync protects locally edited file on remote trash while trashing unmodified local file",
       "passed": true,
-      "elapsed_us": 197,
+      "elapsed_us": 258,
       "detail": "actions=[\"conflict:f1:RemoteTrashedVsLocalEdit\", \"trash_local:f2\"]"
     },
     {
       "id": "10_edit_edit_conflict_preservation",
       "description": "Concurrent edit-edit conflict preserves local edits as conflict copy alongside remote update",
       "passed": true,
-      "elapsed_us": 165,
+      "elapsed_us": 2381,
       "detail": "actions=[\"conflict:f1:EditEdit\", \"update_local:f1\"]"
     },
     {
       "id": "11_rename_and_move_by_file_id",
       "description": "Remote/local renames, folder moves, and cross-Shared-Drive moves tracked cleanly by fileId",
       "passed": true,
-      "elapsed_us": 591,
+      "elapsed_us": 878,
       "detail": "actions=[\"rename_remote:f_loc_ren\", \"move_local:f_rem_mov\", \"rename_local:f_rem_ren\", \"move_local:f_sd_mov\"]"
     },
     {
       "id": "12_changes_list_multipage_tokens",
       "description": "Multi-page Drive v3 changes.list pagination advancing startPageToken -> nextPageToken -> newStartPageToken",
       "passed": true,
-      "elapsed_us": 308,
+      "elapsed_us": 298,
       "detail": "pages=3, final_token=Some(\"15\"), active=3"
     },
     {
       "id": "13_os_illegal_filename_escaping",
       "description": "OS-illegal characters and Windows reserved device names sanitized while preserving remote name by fileId",
       "passed": true,
-      "elapsed_us": 413,
+      "elapsed_us": 386,
       "detail": "entries=7, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "14_resumable_upload_chunk_planner",
       "description": "Drive v3 resumable upload chunk planner enforcing 256 KiB alignment and exact Content-Range headers",
       "passed": true,
-      "elapsed_us": 53,
+      "elapsed_us": 59,
       "detail": "cases=3, total_chunks=6"
     },
     {
       "id": "15_parent_folder_cycle_recovery",
       "description": "Circular parent folder graph broken deterministically and trashed ancestor hides descendants",
       "passed": true,
-      "elapsed_us": 278,
+      "elapsed_us": 283,
       "detail": "entries=3, bijective=true, shortcuts=0, cycles=1"
     },
     {
       "id": "16_multiclient_crash_recovery",
       "description": "Multi-client crash-safe sync simulation with mid-sync crash injection proving convergence and zero data loss",
       "passed": true,
-      "elapsed_us": 2481,
+      "elapsed_us": 2835,
       "detail": "converged=true, crashes_recovered=2, active=3, conflicts=2"
     },
     {
       "id": "17_scale_5000_item_tree",
       "description": "5,000-item Drive tree materialization (Shared Drives, duplicates, Workspace docs, shortcuts) verified bijective and deterministic",
       "passed": true,
-      "elapsed_us": 559375,
-      "detail": "items=5000, bijective=true, materialize=271.76 ms"
+      "elapsed_us": 749927,
+      "detail": "items=5000, bijective=true, materialize=331.48 ms"
     },
     {
       "id": "18_sqlite_wal_persistence_and_tokens",
       "description": "SQLite WAL persistence of per-drive startPageTokens, ID-indexed metadata, and atomic transaction rollback",
       "passed": true,
-      "elapsed_us": 2901843,
+      "elapsed_us": 63826,
       "detail": "wal=true, tokens=3, items=3, sessions=0, rollback_ok=true"
     },
     {
       "id": "19_sqlite_resumable_session_crash_survival",
       "description": "Pending resumable upload sessions survive SQLite DB close/reopen across crashes with offset progress tracking",
       "passed": true,
-      "elapsed_us": 82689,
+      "elapsed_us": 128583,
       "detail": "wal=true, tokens=1, items=0, sessions=2, rollback_ok=true"
     },
     {
       "id": "20_http_live_changes_multipage_and_shared_drives",
       "description": "Live HTTP Drive v3 changes.list multi-page pagination loop across My Drive and Shared Drives",
       "passed": true,
-      "elapsed_us": 31841,
+      "elapsed_us": 14578,
       "detail": "pages=3, changes=5, new_token=6, filtered_ok=true"
     },
     {
       "id": "21_http_resumable_upload_308_crash_recovery",
       "description": "Live HTTP 256 KiB chunked resumable upload with forced crash, 308 offset probe, resume, and MD5 verification",
       "passed": true,
-      "elapsed_us": 1449666,
+      "elapsed_us": 1013007,
       "detail": "crashed_ok=true, probes=1, 308s=3, md5_match=true"
     },
     {
       "id": "22_http_rate_limit_403_429_5xx_backoff",
       "description": "Automatic HTTP exponential backoff recovering from 403 userRateLimitExceeded, 429, and 503",
       "passed": true,
-      "elapsed_us": 16529,
+      "elapsed_us": 7505,
       "detail": "retries=3, faults_served=3"
     },
     {
       "id": "23_http_download_streaming_md5_verification",
       "description": "Streaming GET ?alt=media download with RFC 1321 MD5 verification, atomic rename, and corruption rejection",
       "passed": true,
-      "elapsed_us": 52894,
+      "elapsed_us": 18069,
       "detail": "clean_bytes=48, corrupt_rejected=true"
     },
     {
       "id": "24_http_workspace_stub_vs_office_export",
       "description": "Live HTTP Workspace /export?mimeType= (.docx/.xlsx/.pptx) vs .gdoc/.gsheet/.gslides JSON stub generation",
       "passed": true,
-      "elapsed_us": 46582,
+      "elapsed_us": 58276,
       "detail": "workspace_docs_verified=3"
     },
     {
       "id": "25_http_patch_rename_move_and_trash",
       "description": "Live HTTP PATCH /drive/v3/files/{fileId} rename, addParents/removeParents move, and trashed=true",
       "passed": true,
-      "elapsed_us": 39373,
+      "elapsed_us": 3401,
       "detail": "renamed=PublishedSpec.md, trashed_ok=true, changes=2"
     },
     {
       "id": "26_live_two_client_duplicate_filenames_disk",
       "description": "Two real on-disk clients with SQLite WAL DBs syncing duplicate sibling Report.pdf files over live HTTP without overwriting",
       "passed": true,
-      "elapsed_us": 309868,
+      "elapsed_us": 138682,
       "detail": "2 clients materialized Report.pdf + Report (f2).pdf cleanly"
     },
     {
       "id": "27_live_two_client_remote_trash_vs_local_edit",
       "description": "Two real on-disk clients preserving local edits as synced conflict copy when remote trashes file over live HTTP",
       "passed": true,
-      "elapsed_us": 480474,
+      "elapsed_us": 254063,
       "detail": "remote trash vs local edit preserved on both disks"
     },
     {
       "id": "28_live_two_client_shared_drives_and_shortcut_cycles",
       "description": "Two real on-disk clients syncing Shared Drives isolation, Workspace stub/export modes, and circular shortcut cycle termination over live HTTP",
       "passed": true,
-      "elapsed_us": 323783,
+      "elapsed_us": 236793,
       "detail": "stub_ok=true, cycle_ok=true, sd_token=true"
     },
     {
       "id": "29_watch_coalescer_debounce_and_atomic_saves",
       "description": "Watch event coalescer burst debouncing, atomic editor-save rename coalescing, transient swap/tmp suppression, and ephemeral cancellation",
       "passed": true,
-      "elapsed_us": 144,
+      "elapsed_us": 418,
       "detail": "batches=2, total_ops=2"
     },
     {
       "id": "30_live_watch_daemon_atomic_editor_save",
       "description": "Live WatchDaemon monitoring real disk directory during Vim/VSCode atomic temp-rename save and syncing cleanly to second client",
       "passed": true,
-      "elapsed_us": 6013625,
+      "elapsed_us": 341465,
       "detail": "backend=os_native, uploads=1, reason=graceful_signal"
     },
     {
       "id": "31_live_watch_daemon_remote_poll_and_graceful_shutdown",
       "description": "Live WatchDaemon detecting remote Drive v3 changes on poll interval with zero echo uploads and graceful shutdown",
       "passed": true,
-      "elapsed_us": 291516,
+      "elapsed_us": 785158,
       "detail": "backend=os_native, downloads=1, uploads=0, polls=1"
     },
     {
       "id": "32_shared_drive_roles_reader_commenter_readonly",
       "description": "Shared Drive reader and commenter role enforcement protecting read-only files from unauthorized edits/trashes with zero data loss",
       "passed": true,
-      "elapsed_us": 409,
+      "elapsed_us": 501,
       "detail": "actions=[\"audit_readonly:f_del:trash\", \"download:f_del\", \"conflict:f_edit:ReadOnlyLocalEdit\", \"audit_readonly:f_edit:edit\", \"update_local:f_edit\"]"
     },
     {
       "id": "33_shared_drive_roles_writer_vs_file_organizer_vs_organizer",
       "description": "Complete 5-role Drive v3 capability matrix (reader, commenter, writer, fileOrganizer, organizer) verified against planner mutations",
       "passed": true,
-      "elapsed_us": 1633,
+      "elapsed_us": 8419,
       "detail": "roles_verified=5"
     },
     {
       "id": "34_live_http_readonly_shared_drive_zero_403_loop",
       "description": "Live HTTP read-only Shared Drive enforcement and dynamic server-side 403 downgrade recovery with local copy preservation and SQLite audit log",
       "passed": true,
-      "elapsed_us": 195218,
+      "elapsed_us": 333977,
       "detail": "http_403s=1, retries=0, audits=3"
     },
     {
       "id": "35_http_expired_page_token_410_full_resync",
       "description": "Live HTTP 410 Gone expired pageToken automatic full files.list resync protecting dirty local edits and resuming incremental changes.list",
       "passed": true,
-      "elapsed_us": 135006,
+      "elapsed_us": 146677,
       "detail": "status=410, scope=my_drive, resync=true, next_actions=0"
     },
     {
       "id": "36_http_invalid_page_token_400_shared_drive_resync",
       "description": "Live HTTP 400 invalidPageToken on Shared Drive triggering full resync across My Drive + Shared Drives and resuming incremental polling",
       "passed": true,
-      "elapsed_us": 218112,
+      "elapsed_us": 112173,
       "detail": "status=400, scope=sd_ops, resync=true, next_actions=0"
     },
     {
       "id": "37_security_malicious_api_path_traversal_confinement",
       "description": "Malicious Drive API filenames (../../etc/passwd, NUL/slash injection, Windows CON/PRN/AUX/COM1, all-dots) confined strictly inside local root",
       "passed": true,
-      "elapsed_us": 203937,
+      "elapsed_us": 147146,
       "detail": "malicious_files=8, all_confined=true"
     },
     {
       "id": "38_security_multiparent_and_circular_folder_graph",
       "description": "Adversarial multi-parent fallback, cross-drive parent isolation, self-loop folder, and 3-node circular folder graph deterministically broken",
       "passed": true,
-      "elapsed_us": 818,
+      "elapsed_us": 711,
       "detail": "entries=7, bijective=true, shortcuts=0, cycles=2"
     },
     {
       "id": "39_security_local_symlink_escape_and_fifo_safety",
       "description": "Local disk scanner safely skips escaping symlinks, cyclic directory symlinks, and POSIX FIFOs without escaping root or hanging",
       "passed": true,
-      "elapsed_us": 62751,
+      "elapsed_us": 98186,
       "detail": "uploads=1, skipped_special=3"
     },
     {
       "id": "40_scale_10000_item_tree_and_sqlite_wal",
       "description": "10,000-item Drive tree materialization plus atomic SQLite WAL bulk commit and reload verified bijective and deterministic",
       "passed": true,
-      "elapsed_us": 2609835,
-      "detail": "items=10000, materialize=523.06 ms, sqlite_commit=1208.79 ms, sqlite_read=78.62 ms"
+      "elapsed_us": 3231358,
+      "detail": "items=10000, materialize=908.00 ms, sqlite_commit=1141.01 ms, sqlite_read=82.06 ms"
     },
     {
       "id": "41_live_watch_daemon_poll_fallback_e2e",
       "description": "Live WatchDaemon running in deterministic PollWatcher fallback mode syncing local and remote changes cleanly over HTTP",
       "passed": true,
-      "elapsed_us": 203552,
+      "elapsed_us": 347108,
       "detail": "backend=poll_fallback, downloads=1, uploads=1, polls=1"
     },
     {
       "id": "42_stream_files_lru_eviction_and_pinning",
       "description": "Stream Files LRU cache eviction dehydrates oldest clean cached files to CloudStub while strictly protecting PinnedOffline and dirty files",
       "passed": true,
-      "elapsed_us": 184378,
+      "elapsed_us": 116802,
       "detail": "evicted=[\"f_clean_old\"], pinned=[\"f_pinned\"], dirty=[\"f_dirty\"], freed=400"
     },
     {
       "id": "43_stream_files_hydrate_md5_sha256_and_atomic_swap",
       "description": "Stream Files hydrate by fileId and relative path with streaming MD5 + SHA-256 verification, atomic swap, corruption guard, and WAL durability",
       "passed": true,
-      "elapsed_us": 158803,
+      "elapsed_us": 199762,
       "detail": "h1_sha256_ok=true, h2_sha256_ok=true, corrupt_rejected=true, wal_ok=true"
     },
     {
       "id": "44_stream_files_dirty_edit_protection_zero_loss",
       "description": "Stream Files evict-cache --limit-bytes 0 detects un-flagged on-disk MD5 drift and refuses to evict dirty or pinned files (zero data loss)",
       "passed": true,
-      "elapsed_us": 161457,
+      "elapsed_us": 96430,
       "detail": "evicted=[\"f_clean\"], dirty_survived=true, pinned_survived=true, db_flagged=true"
     },
     {
       "id": "45_workspace_export_full_matrix",
       "description": "Full Google Workspace export matrix (Docs docx/pdf/md, Sheets xlsx/csv/ods, Slides pptx/pdf, Drawings svg/png) verified over live HTTP",
       "passed": true,
-      "elapsed_us": 42615,
+      "elapsed_us": 114086,
       "detail": "matrix_exports_verified=10"
     },
     {
       "id": "46_workspace_stale_export_resync_on_version_bump",
       "description": "Automatic stale Google Workspace export re-sync triggered by remote version and modifiedTime bumps without binary md5Checksum",
       "passed": true,
-      "elapsed_us": 98295,
+      "elapsed_us": 2238265,
       "detail": "r1_dl=2, r2_resync_dl=2, r3_noop=0"
     },
     {
       "id": "47_workspace_stub_roundtrip_and_convert_upload",
       "description": "Exact .gdoc/.gsheet/.gslides JSON shortcut stub round-trip plus live HTTP convert=true upload conversion hints",
       "passed": true,
-      "elapsed_us": 86331,
+      "elapsed_us": 49069,
       "detail": "stubs_ok=true, conversions=5/5, server_convert=5"
     },
     {
       "id": "48_http_range_download_crash_resume_part",
       "description": "Live HTTP resumable .part download via Range: bytes=<offset>- (206 Partial Content) surviving mid-download crash with MD5 + SHA-256 verification",
       "passed": true,
-      "elapsed_us": 458042,
+      "elapsed_us": 178871,
       "detail": "crashed_ok=true, resumed_from=32768, range_206=1, sha256_ok=true"
     },
     {
       "id": "49_http_range_download_version_change_restart",
       "description": "Mid-download remote version/md5 change detected during HTTP Range resume discards stale .part and cleanly restarts from byte 0",
       "passed": true,
-      "elapsed_us": 262391,
+      "elapsed_us": 201502,
       "detail": "restarted_on_v2=true, resumed_from=0, bytes=49152, sha256_ok=true"
     },
     {
       "id": "50_transfer_token_bucket_throttling_and_pool",
       "description": "Token-bucket upload/download bandwidth throttling and bounded concurrent transfer pool with deterministic keyed outputs",
       "passed": true,
-      "elapsed_us": 108950,
+      "elapsed_us": 33923,
       "detail": "bucket_ok=true, tasks=8, peak_concurrency=3/3, bytes=32768"
     },
     {
       "id": "51_http_rate_limit_403_429_503_deterministic_jitter",
       "description": "403 userRateLimitExceeded, 429, and 503 exponential backoff with deterministic jitter bounds and live HTTP recovery",
       "passed": true,
-      "elapsed_us": 13142,
+      "elapsed_us": 7889,
       "detail": "jitter_ok=true, d_a=330ms, retries=3, faults=3"
     },
     {
       "id": "52_oauth2_401_refresh_0600_storage",
       "description": "OAuth2 401 token refresh lifecycle with rotated token persisted atomically under 0600 Unix permissions and transparent retry",
       "passed": true,
-      "elapsed_us": 30943,
+      "elapsed_us": 5165,
       "detail": "refreshes=1, 401s=1, mode_0600_ok=true, files=1"
     },
     {
       "id": "53_oauth2_zero_secret_leak_redaction",
       "description": "Strict zero-secret-leak redaction across Debug output, HTTP/Auth error surfaces, and SQLite WAL audit_log",
       "passed": true,
-      "elapsed_us": 7742,
+      "elapsed_us": 2606,
       "detail": "debug_clean=true, err_clean=true, sqlite_clean=true"
     },
     {
       "id": "54_multi_account_and_shared_drive_isolation",
       "description": "Multi-account isolation with independent 0600 token stores, SQLite WAL DBs, and overlapping Shared Drive filenames",
       "passed": true,
-      "elapsed_us": 130286,
+      "elapsed_us": 212545,
       "detail": "accounts_isolated=true, alice_items=1, bob_items=1"
     },
     {
       "id": "55_stream_files_live_sync_and_cli_hydrate_evict",
       "description": "End-to-end Stream Files sync creating lightweight CloudStub placeholders with zero spurious uploads, on-demand hydrate, pin, and LRU eviction",
       "passed": true,
-      "elapsed_us": 96254,
+      "elapsed_us": 44112,
       "detail": "init_stubs=3, noop_uploads=0, evicted=[\"sf_0\"], pinned=1"
     },
     {
       "id": "56_transfer_resumable_download_sha256_corruption_guard",
       "description": "Streaming SHA-256 mismatch guard during Range download rejects corrupted transfer without clobbering existing clean file or leaving .part files",
       "passed": true,
-      "elapsed_us": 79462,
+      "elapsed_us": 39263,
       "detail": "sha256_rejected=true, clean_untouched=true, no_part_left=true"
+    },
+    {
+      "id": "57_live_three_client_chaos_convergence",
+      "description": "Three real on-disk clients syncing live HTTP across duplicate creations, Shared Drive edits, moves, trash/restore, 410 resync, and mid-upload crash converge with zero silent data loss",
+      "passed": true,
+      "elapsed_us": 4017538,
+      "detail": "converged_3way=true, zero_loss=true, 410_resync=true, probes=1, files=6"
+    },
+    {
+      "id": "58_conflict_resolver_keep_local",
+      "description": "Conflict resolver --strategy keep-local promotes preserved local edit to canonical path and Drive v3, removes conflict copy, and marks conflict resolved in SQLite WAL",
+      "passed": true,
+      "elapsed_us": 105458,
+      "detail": "strategy=keep-local, before=1, after=0, uploaded=true, removed_copy=true"
+    },
+    {
+      "id": "59_conflict_resolver_keep_remote",
+      "description": "Conflict resolver --strategy keep-remote retains canonical Drive v3 file, removes local and remote conflict copy, and marks conflict resolved in SQLite WAL",
+      "passed": true,
+      "elapsed_us": 3984771,
+      "detail": "strategy=keep-remote, before=1, after=0, uploaded=false, removed_copy=true"
+    },
+    {
+      "id": "60_conflict_resolver_keep_both",
+      "description": "Conflict resolver --strategy keep-both keeps canonical and sibling conflict copy tracked cleanly on disk and Drive v3 and marks conflict resolved",
+      "passed": true,
+      "elapsed_us": 808878,
+      "detail": "strategy=keep-both, before=1, after=0, uploaded=false, removed_copy=false"
+    },
+    {
+      "id": "61_conflict_resolver_trashed_vs_local_edit",
+      "description": "Conflict resolver --strategy keep-local on remote-trashed-vs-local-edit un-trashes canonical file on Drive v3 and restores local content cleanly",
+      "passed": true,
+      "elapsed_us": 82326,
+      "detail": "strategy=keep-local, before=1, after=0, uploaded=true, removed_copy=true"
+    },
+    {
+      "id": "62_revisions_list_and_history_metadata",
+      "description": "Live HTTP Drive v3 GET /drive/v3/files/{id}/revisions paginated history listing with exact revision IDs, MD5 checksums, and byte sizes",
+      "passed": true,
+      "elapsed_us": 4123,
+      "detail": "revisions=4, pages_served=2"
+    },
+    {
+      "id": "63_revisions_point_in_time_restore_clean",
+      "description": "Live HTTP point-in-time revision restore via GET /revisions/{revId}?alt=media updates local disk, pushes new Drive v3 head revision, and converges to second client",
+      "passed": true,
+      "elapsed_us": 244460,
+      "detail": "restored=rev_1, bytes=16, backup=None, peer_synced=true"
+    },
+    {
+      "id": "64_revisions_restore_dirty_file_backup_zero_loss",
+      "description": "Point-in-time revision restore on a locally dirty file preserves unsynced local copy in .gdrive-local-copies/ before overwriting (zero silent data loss)",
+      "passed": true,
+      "elapsed_us": 234454,
+      "detail": "restored=rev_1, bytes=32, backup=Some(\".gdrive-local-copies/Proposal (pre-restore rev_1).md\"), peer_synced=true"
+    },
+    {
+      "id": "65_revisions_keep_forever_flag",
+      "description": "Live HTTP PATCH /drive/v3/files/{id}/revisions/{revId} toggles keepForever=true/false and persists across revisions.list",
+      "passed": true,
+      "elapsed_us": 99823,
+      "detail": "rev=rev_1, toggled_true=true, toggled_false=true"
+    },
+    {
+      "id": "66_quota_403_storage_quota_exceeded_pause_and_resume",
+      "description": "Live HTTP 403 storageQuotaExceeded pauses My Drive uploads without losing local edits, keeps downloads and deletions working, and auto-resumes uploads once space is freed",
+      "passed": true,
+      "elapsed_us": 158303,
+      "detail": "paused_uploads=1, dl_while_paused=1, resumed=1, final_noop=true"
+    },
+    {
+      "id": "67_quota_403_team_drive_file_limit_isolation",
+      "description": "Live HTTP 403 teamDriveFileLimitExceeded pauses uploads only for the exhausted Shared Drive while My Drive uploads continue unaffected, resuming after delete",
+      "passed": true,
+      "elapsed_us": 129938,
+      "detail": "sd_paused=true, my_drive_unaffected=true, resumed_uploads=1"
+    },
+    {
+      "id": "68_quota_about_endpoint_and_status_json",
+      "description": "Live HTTP GET /drive/v3/about?fields=storageQuota and status --json report per-drive state, quota usage, cache residency bytes, pending queues, and conflicts",
+      "passed": true,
+      "elapsed_us": 106870,
+      "detail": "active=2, shared_drives=1, quota_usage=4096, cached_bytes=6144"
+    },
+    {
+      "id": "69_doctor_sqlite_integrity_and_orphan_part_recovery",
+      "description": "Doctor diagnostic runs SQLite WAL PRAGMA integrity_check, detects orphan .part files and stale download sessions, and repairs them safely with --repair",
+      "passed": true,
+      "elapsed_us": 85760,
+      "detail": "sqlite=ok, found_parts=2, repaired_parts=2, healthy_after=true"
+    },
+    {
+      "id": "70_doctor_shortcut_cycles_and_duplicate_name_audit",
+      "description": "Doctor diagnostic audits circular shortcut chains, broken shortcuts, parent folder cycles, and sibling duplicate-name groups while confirming tree bijectivity",
+      "passed": true,
+      "elapsed_us": 100659,
+      "detail": "bijective=true, dup_groups=1, sc_cycles=3, broken=1, parent_cycles=1"
+    },
+    {
+      "id": "71_prometheus_metrics_exposition_and_http_endpoint",
+      "description": "Prometheus 0.0.4 metrics renderer and live HTTP /metrics + /healthz exporter serve accurate item, cache residency, quota, conflict, and transfer metrics",
+      "passed": true,
+      "elapsed_us": 39018,
+      "detail": "metrics_bytes=3227, active_files=3, healthz_ok=true"
+    },
+    {
+      "id": "72_scale_20000_item_tree_and_sqlite_wal",
+      "description": "20,000-item Drive tree materialization plus atomic SQLite WAL bulk commit and reload verified bijective and deterministic",
+      "passed": true,
+      "elapsed_us": 6114537,
+      "detail": "items=20000, materialize=1448.74 ms, sqlite_commit=2319.32 ms, sqlite_read=182.56 ms"
+    },
+    {
+      "id": "73_pass5_enterprise_workflow_e2e",
+      "description": "End-to-end Pass 5 enterprise workflow combining conflict resolution, revision history/restore, storageQuotaExceeded recovery, status --json, doctor, and Prometheus metrics",
+      "passed": true,
+      "elapsed_us": 240974,
+      "detail": "revs=4, restored_rev=rev_1, doctor_healthy=true, conflicts=0"
     }
   ]
 }

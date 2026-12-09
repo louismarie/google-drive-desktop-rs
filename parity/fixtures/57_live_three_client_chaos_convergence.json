@@ -1,0 +1,7 @@
+{
+  "kind": "live_three_client_chaos",
+  "shared_drive_name": "Engineering",
+  "upload_crash_payload_bytes": 614400,
+  "crash_after_chunks": 1,
+  "trigger_410_resync": true
+}

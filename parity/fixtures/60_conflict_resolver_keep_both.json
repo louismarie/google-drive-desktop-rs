@@ -1,0 +1,9 @@
+{
+  "kind": "conflict_resolver_strategy",
+  "strategy": "keep-both",
+  "file_name": "Notes.txt",
+  "initial_content": "v1-base-notes",
+  "local_content": "v2-local-preserved-sibling",
+  "remote_content": "v2-remote-preserved-canonical",
+  "remote_trash": false
+}

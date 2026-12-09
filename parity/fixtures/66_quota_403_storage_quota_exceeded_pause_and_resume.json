@@ -1,0 +1,7 @@
+{
+  "kind": "quota_storage_exceeded_pause_resume",
+  "quota_limit_bytes": 120,
+  "existing_file_bytes": 90,
+  "pending_upload_bytes": 60,
+  "remote_download_payload": "download-works-while-paused"
+}

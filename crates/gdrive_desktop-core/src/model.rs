@@ -556,3 +556,195 @@ pub struct ChangeListPage {
     #[serde(default)]
     pub changes: Vec<DriveChange>,
 }
+
+fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(u64),
+        Str(String),
+    }
+
+    match Option::<NumOrStr>::deserialize(deserializer)? {
+        None => Ok(0),
+        Some(NumOrStr::Num(v)) => Ok(v),
+        Some(NumOrStr::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed.parse::<u64>().map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
+fn deserialize_opt_u64_or_string<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(u64),
+        Str(String),
+    }
+
+    match Option::<NumOrStr>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(NumOrStr::Num(v)) => Ok(Some(v)),
+        Some(NumOrStr::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
+/// Google Drive API v3 `Revision` resource returned by `revisions.list` / `revisions.get`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriveRevision {
+    pub id: String,
+    #[serde(rename = "mimeType", alias = "mime_type", default)]
+    pub mime_type: String,
+    #[serde(rename = "modifiedTime", alias = "modified_time", default)]
+    pub modified_time: String,
+    #[serde(rename = "keepForever", alias = "keep_forever", default)]
+    pub keep_forever: bool,
+    #[serde(
+        rename = "md5Checksum",
+        alias = "md5_checksum",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub md5_checksum: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_or_string")]
+    pub size: u64,
+    #[serde(
+        rename = "originalFilename",
+        alias = "original_filename",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub original_filename: Option<String>,
+}
+
+/// Google Drive API v3 `about.storageQuota` resource.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageQuota {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_u64_or_string"
+    )]
+    pub limit: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_u64_or_string")]
+    pub usage: u64,
+    #[serde(
+        rename = "usageInDrive",
+        alias = "usage_in_drive",
+        default,
+        deserialize_with = "deserialize_u64_or_string"
+    )]
+    pub usage_in_drive: u64,
+    #[serde(
+        rename = "usageInDriveTrash",
+        alias = "usage_in_drive_trash",
+        default,
+        deserialize_with = "deserialize_u64_or_string"
+    )]
+    pub usage_in_drive_trash: u64,
+}
+
+impl StorageQuota {
+    /// Returns remaining bytes under `limit`, or `None` for unlimited accounts.
+    pub fn available_bytes(&self) -> Option<u64> {
+        self.limit.map(|l| l.saturating_sub(self.usage))
+    }
+
+    /// Returns `true` when `limit` is finite and `usage >= limit`.
+    pub fn is_exhausted(&self) -> bool {
+        self.limit.is_some_and(|l| self.usage >= l)
+    }
+
+    /// Returns quota utilization percentage (`0.0..=100.0+`), or `None` if unlimited or limit is 0.
+    pub fn usage_pct(&self) -> Option<f64> {
+        self.limit.and_then(|l| {
+            if l == 0 {
+                None
+            } else {
+                Some((self.usage as f64) * 100.0 / (l as f64))
+            }
+        })
+    }
+}
+
+/// Google Drive API v3 `about.user` summary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AboutUser {
+    #[serde(
+        rename = "displayName",
+        alias = "display_name",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+    #[serde(
+        rename = "emailAddress",
+        alias = "email_address",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub email_address: Option<String>,
+}
+
+/// Google Drive API v3 `GET /drive/v3/about?fields=storageQuota,user` response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AboutInfo {
+    #[serde(rename = "storageQuota", alias = "storage_quota", default)]
+    pub storage_quota: StorageQuota,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<AboutUser>,
+}
+
+/// Strategy for resolving a tracked sync conflict via `google-drive-desktop-rs resolve`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictResolutionStrategy {
+    /// Promote the preserved local conflict copy to the canonical path & Drive v3 file.
+    KeepLocal,
+    /// Keep the canonical remote file and remove the preserved local conflict copy.
+    KeepRemote,
+    /// Keep both files cleanly tracked on disk and Drive v3 and clear the conflict flag.
+    KeepBoth,
+}
+
+impl ConflictResolutionStrategy {
+    /// Canonical kebab-case CLI/storage name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepLocal => "keep-local",
+            Self::KeepRemote => "keep-remote",
+            Self::KeepBoth => "keep-both",
+        }
+    }
+
+    /// Parses a strategy string (`keep-local`, `keep-remote`, `keep-both`, or snake_case aliases).
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep-local" | "keep_local" | "local" => Some(Self::KeepLocal),
+            "keep-remote" | "keep_remote" | "remote" => Some(Self::KeepRemote),
+            "keep-both" | "keep_both" | "both" => Some(Self::KeepBoth),
+            _ => None,
+        }
+    }
+}

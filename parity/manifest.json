@@ -282,6 +282,91 @@
       "id": "56_transfer_resumable_download_sha256_corruption_guard",
       "description": "Streaming SHA-256 mismatch guard during Range download rejects corrupted transfer without clobbering existing clean file or leaving .part files",
       "fixture": "fixtures/56_transfer_resumable_download_sha256_corruption_guard.json"
+    },
+    {
+      "id": "57_live_three_client_chaos_convergence",
+      "description": "Three real on-disk clients syncing live HTTP across duplicate creations, Shared Drive edits, moves, trash/restore, 410 resync, and mid-upload crash converge with zero silent data loss",
+      "fixture": "fixtures/57_live_three_client_chaos_convergence.json"
+    },
+    {
+      "id": "58_conflict_resolver_keep_local",
+      "description": "Conflict resolver --strategy keep-local promotes preserved local edit to canonical path and Drive v3, removes conflict copy, and marks conflict resolved in SQLite WAL",
+      "fixture": "fixtures/58_conflict_resolver_keep_local.json"
+    },
+    {
+      "id": "59_conflict_resolver_keep_remote",
+      "description": "Conflict resolver --strategy keep-remote retains canonical Drive v3 file, removes local and remote conflict copy, and marks conflict resolved in SQLite WAL",
+      "fixture": "fixtures/59_conflict_resolver_keep_remote.json"
+    },
+    {
+      "id": "60_conflict_resolver_keep_both",
+      "description": "Conflict resolver --strategy keep-both keeps canonical and sibling conflict copy tracked cleanly on disk and Drive v3 and marks conflict resolved",
+      "fixture": "fixtures/60_conflict_resolver_keep_both.json"
+    },
+    {
+      "id": "61_conflict_resolver_trashed_vs_local_edit",
+      "description": "Conflict resolver --strategy keep-local on remote-trashed-vs-local-edit un-trashes canonical file on Drive v3 and restores local content cleanly",
+      "fixture": "fixtures/61_conflict_resolver_trashed_vs_local_edit.json"
+    },
+    {
+      "id": "62_revisions_list_and_history_metadata",
+      "description": "Live HTTP Drive v3 GET /drive/v3/files/{id}/revisions paginated history listing with exact revision IDs, MD5 checksums, and byte sizes",
+      "fixture": "fixtures/62_revisions_list_and_history_metadata.json"
+    },
+    {
+      "id": "63_revisions_point_in_time_restore_clean",
+      "description": "Live HTTP point-in-time revision restore via GET /revisions/{revId}?alt=media updates local disk, pushes new Drive v3 head revision, and converges to second client",
+      "fixture": "fixtures/63_revisions_point_in_time_restore_clean.json"
+    },
+    {
+      "id": "64_revisions_restore_dirty_file_backup_zero_loss",
+      "description": "Point-in-time revision restore on a locally dirty file preserves unsynced local copy in .gdrive-local-copies/ before overwriting (zero silent data loss)",
+      "fixture": "fixtures/64_revisions_restore_dirty_file_backup_zero_loss.json"
+    },
+    {
+      "id": "65_revisions_keep_forever_flag",
+      "description": "Live HTTP PATCH /drive/v3/files/{id}/revisions/{revId} toggles keepForever=true/false and persists across revisions.list",
+      "fixture": "fixtures/65_revisions_keep_forever_flag.json"
+    },
+    {
+      "id": "66_quota_403_storage_quota_exceeded_pause_and_resume",
+      "description": "Live HTTP 403 storageQuotaExceeded pauses My Drive uploads without losing local edits, keeps downloads and deletions working, and auto-resumes uploads once space is freed",
+      "fixture": "fixtures/66_quota_403_storage_quota_exceeded_pause_and_resume.json"
+    },
+    {
+      "id": "67_quota_403_team_drive_file_limit_isolation",
+      "description": "Live HTTP 403 teamDriveFileLimitExceeded pauses uploads only for the exhausted Shared Drive while My Drive uploads continue unaffected, resuming after delete",
+      "fixture": "fixtures/67_quota_403_team_drive_file_limit_isolation.json"
+    },
+    {
+      "id": "68_quota_about_endpoint_and_status_json",
+      "description": "Live HTTP GET /drive/v3/about?fields=storageQuota and status --json report per-drive state, quota usage, cache residency bytes, pending queues, and conflicts",
+      "fixture": "fixtures/68_quota_about_endpoint_and_status_json.json"
+    },
+    {
+      "id": "69_doctor_sqlite_integrity_and_orphan_part_recovery",
+      "description": "Doctor diagnostic runs SQLite WAL PRAGMA integrity_check, detects orphan .part files and stale download sessions, and repairs them safely with --repair",
+      "fixture": "fixtures/69_doctor_sqlite_integrity_and_orphan_part_recovery.json"
+    },
+    {
+      "id": "70_doctor_shortcut_cycles_and_duplicate_name_audit",
+      "description": "Doctor diagnostic audits circular shortcut chains, broken shortcuts, parent folder cycles, and sibling duplicate-name groups while confirming tree bijectivity",
+      "fixture": "fixtures/70_doctor_shortcut_cycles_and_duplicate_name_audit.json"
+    },
+    {
+      "id": "71_prometheus_metrics_exposition_and_http_endpoint",
+      "description": "Prometheus 0.0.4 metrics renderer and live HTTP /metrics + /healthz exporter serve accurate item, cache residency, quota, conflict, and transfer metrics",
+      "fixture": "fixtures/71_prometheus_metrics_exposition_and_http_endpoint.json"
+    },
+    {
+      "id": "72_scale_20000_item_tree_and_sqlite_wal",
+      "description": "20,000-item Drive tree materialization plus atomic SQLite WAL bulk commit and reload verified bijective and deterministic",
+      "fixture": "fixtures/72_scale_20000_item_tree_and_sqlite_wal.json"
+    },
+    {
+      "id": "73_pass5_enterprise_workflow_e2e",
+      "description": "End-to-end Pass 5 enterprise workflow combining conflict resolution, revision history/restore, storageQuotaExceeded recovery, status --json, doctor, and Prometheus metrics",
+      "fixture": "fixtures/73_pass5_enterprise_workflow_e2e.json"
     }
   ]
 }

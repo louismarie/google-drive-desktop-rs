@@ -1,0 +1,7 @@
+{
+  "kind": "doctor_shortcut_cycles_and_duplicates",
+  "duplicate_count": 3,
+  "shortcut_cycle_len": 3,
+  "include_broken_shortcut": true,
+  "include_parent_cycle": true
+}

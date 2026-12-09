@@ -1,6 +1,7 @@
 use gdrive_desktop_core::{
-    effective_capabilities, md5_hex, sha256_hex, ChangeListPage, DriveChange, DriveFile,
-    FileCapabilities, SharedDrive, SharedDriveRole, MIME_OCTET_STREAM,
+    effective_capabilities, md5_hex, sha256_hex, AboutInfo, AboutUser, ChangeListPage, DriveChange,
+    DriveFile, DriveRevision, FileCapabilities, SharedDrive, SharedDriveRole, StorageQuota,
+    MIME_OCTET_STREAM,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -29,10 +30,17 @@ struct ServerUploadSession {
     completed_file: Option<DriveFile>,
 }
 
+#[derive(Debug, Clone)]
+struct ServerRevision {
+    meta: DriveRevision,
+    bytes: Vec<u8>,
+}
+
 #[derive(Debug, Default)]
 struct MockServerState {
     files: BTreeMap<String, DriveFile>,
     contents: BTreeMap<String, Vec<u8>>,
+    revisions: BTreeMap<String, Vec<ServerRevision>>,
     export_payloads: BTreeMap<(String, String), Vec<u8>>,
     shared_drives: BTreeMap<String, SharedDrive>,
     change_log: Vec<DriveChange>,
@@ -44,15 +52,23 @@ struct MockServerState {
     fault_queue: VecDeque<InjectedFault>,
     /// Per-scope `(drive_key -> (min_valid_token_1based, http_status))` for expired token simulation.
     min_valid_tokens: BTreeMap<String, (usize, u16)>,
+    /// Optional finite byte quota for My Drive (`403 storageQuotaExceeded`).
+    storage_quota_limit: Option<u64>,
+    /// Optional per-Shared-Drive active file count cap (`403 teamDriveFileLimitExceeded`).
+    shared_drive_file_limits: BTreeMap<String, usize>,
+    about_user: Option<AboutUser>,
     status_probe_count: usize,
     resumable_308_count: usize,
     faults_served_count: usize,
     permission_denied_count: usize,
+    quota_exceeded_count: usize,
     expired_token_rejections: usize,
     range_requests_served: usize,
     convert_uploads_served: usize,
     oauth_refreshes_served: usize,
     unauthorized_401_count: usize,
+    revisions_served_count: usize,
+    about_requests_served: usize,
     /// When `Some(tok)`, all `/drive/v3/*` and `/upload/*` endpoints require `Authorization: Bearer <tok>`.
     required_bearer_token: Option<String>,
     /// Optional OAuth2 refresh rule: `(expected_refresh_token, new_access_token, rotated_refresh_token)`.
@@ -60,6 +76,82 @@ struct MockServerState {
 }
 
 impl MockServerState {
+    fn compute_storage_quota(&self) -> StorageQuota {
+        let mut usage_in_drive: u64 = 0;
+        let mut usage_in_drive_trash: u64 = 0;
+        for f in self.files.values() {
+            if f.drive_id.is_some() || f.is_folder() || f.is_shortcut() {
+                continue;
+            }
+            if f.trashed {
+                usage_in_drive_trash = usage_in_drive_trash.saturating_add(f.size);
+            } else {
+                usage_in_drive = usage_in_drive.saturating_add(f.size);
+            }
+        }
+        StorageQuota {
+            limit: self.storage_quota_limit,
+            usage: usage_in_drive,
+            usage_in_drive,
+            usage_in_drive_trash,
+        }
+    }
+
+    fn check_quota_for_upload(
+        &self,
+        existing_file_id: Option<&str>,
+        drive_id: Option<&str>,
+        incoming_size: u64,
+    ) -> Option<(&'static str, String)> {
+        if let Some(did) = drive_id {
+            if let Some(&max_files) = self.shared_drive_file_limits.get(did) {
+                let is_new_file = existing_file_id
+                    .and_then(|fid| self.files.get(fid))
+                    .is_none_or(|f| f.trashed);
+                if is_new_file {
+                    let current_active = self
+                        .files
+                        .values()
+                        .filter(|f| {
+                            !f.trashed && !f.is_folder() && f.drive_id.as_deref() == Some(did)
+                        })
+                        .count();
+                    if current_active >= max_files {
+                        return Some((
+                            "teamDriveFileLimitExceeded",
+                            format!(
+                                "Shared Drive {did} file limit exceeded ({current_active}/{max_files})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            return None;
+        }
+
+        if let Some(limit) = self.storage_quota_limit {
+            let quota = self.compute_storage_quota();
+            let replaced_size = existing_file_id
+                .and_then(|fid| self.files.get(fid))
+                .filter(|f| !f.trashed && f.drive_id.is_none())
+                .map(|f| f.size)
+                .unwrap_or(0);
+            let projected = quota
+                .usage_in_drive
+                .saturating_sub(replaced_size)
+                .saturating_add(incoming_size);
+            if projected > limit {
+                return Some((
+                    "storageQuotaExceeded",
+                    format!(
+                        "The user's Drive storage quota has been exceeded (projected={projected}, limit={limit})."
+                    ),
+                ));
+            }
+        }
+        None
+    }
+
     fn upsert_file_and_content(&mut self, mut file: DriveFile, content: Vec<u8>) -> DriveFile {
         let prev_version = self
             .files
@@ -69,13 +161,41 @@ impl MockServerState {
         if file.version.is_none() {
             file.version = Some(prev_version.saturating_add(1));
         }
-        if !file.is_folder()
+        let prev_md5 = self
+            .files
+            .get(&file.id)
+            .and_then(|f| f.md5_checksum.clone());
+        let is_binary_content = !file.is_folder()
             && !file.is_shortcut()
-            && !file.mime_type.starts_with("application/vnd.google-apps.")
-        {
+            && !file.mime_type.starts_with("application/vnd.google-apps.");
+        if is_binary_content {
+            let new_md5 = md5_hex(&content);
             file.size = content.len() as u64;
-            file.md5_checksum = Some(md5_hex(&content));
+            file.md5_checksum = Some(new_md5.clone());
             file.sha256_checksum = Some(sha256_hex(&content));
+            let content_changed = prev_md5.as_deref() != Some(new_md5.as_str())
+                || !self.revisions.contains_key(&file.id);
+            if content_changed {
+                let rev_list = self.revisions.entry(file.id.clone()).or_default();
+                let rev_num = rev_list.len() + 1;
+                let modified_time = if file.modified_time.is_empty() {
+                    format!("2026-01-01T00:00:{:02}Z", (rev_num % 60))
+                } else {
+                    file.modified_time.clone()
+                };
+                rev_list.push(ServerRevision {
+                    meta: DriveRevision {
+                        id: format!("rev_{rev_num}"),
+                        mime_type: file.mime_type.clone(),
+                        modified_time,
+                        keep_forever: false,
+                        md5_checksum: Some(new_md5),
+                        size: content.len() as u64,
+                        original_filename: Some(file.name.clone()),
+                    },
+                    bytes: content.clone(),
+                });
+            }
             self.contents.insert(file.id.clone(), content);
         } else if !content.is_empty() {
             self.contents.insert(file.id.clone(), content);
@@ -110,9 +230,24 @@ impl MockServerState {
         Some(file)
     }
 
+    fn untrash_file(&mut self, file_id: &str) -> Option<DriveFile> {
+        let mut file = self.files.get(file_id)?.clone();
+        file.trashed = false;
+        self.files.insert(file_id.to_string(), file.clone());
+        self.change_log.push(DriveChange {
+            file_id: file_id.to_string(),
+            removed: false,
+            drive_id: file.drive_id.clone(),
+            time: None,
+            file: Some(file.clone()),
+        });
+        Some(file)
+    }
+
     fn remove_file(&mut self, file_id: &str) {
         let drive_id = self.files.remove(file_id).and_then(|f| f.drive_id);
         self.contents.remove(file_id);
+        self.revisions.remove(file_id);
         self.change_log.push(DriveChange {
             file_id: file_id.to_string(),
             removed: true,
@@ -273,6 +408,83 @@ impl LiveMockDriveServer {
             .lock()
             .ok()
             .and_then(|mut st| st.trash_file(file_id))
+    }
+
+    /// Restores (un-trashes) `file_id` on the server and records a `DriveChange`.
+    pub fn untrash_file(&self, file_id: &str) -> Option<DriveFile> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut st| st.untrash_file(file_id))
+    }
+
+    /// Configures a finite My Drive storage quota byte limit (`403 storageQuotaExceeded`).
+    pub fn set_storage_quota_limit(&self, limit_bytes: Option<u64>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.storage_quota_limit = limit_bytes;
+        }
+    }
+
+    /// Configures a per-Shared-Drive active file count limit (`403 teamDriveFileLimitExceeded`).
+    pub fn set_shared_drive_file_limit(&self, drive_id: impl Into<String>, limit: Option<usize>) {
+        if let Ok(mut st) = self.state.lock() {
+            let key = drive_id.into();
+            match limit {
+                Some(n) => {
+                    st.shared_drive_file_limits.insert(key, n);
+                }
+                None => {
+                    st.shared_drive_file_limits.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Sets the `about.user` metadata returned by `GET /drive/v3/about`.
+    pub fn set_about_user(&self, display_name: Option<String>, email_address: Option<String>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.about_user = Some(AboutUser {
+                display_name,
+                email_address,
+            });
+        }
+    }
+
+    /// Returns how many `403 storageQuotaExceeded` / `teamDriveFileLimitExceeded` responses were served.
+    pub fn quota_exceeded_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.quota_exceeded_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many revision API calls were served.
+    pub fn revisions_served_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.revisions_served_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many `GET /drive/v3/about` calls were served.
+    pub fn about_requests_served(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.about_requests_served)
+            .unwrap_or(0)
+    }
+
+    /// Lists revisions recorded on the server for `file_id`.
+    pub fn list_server_revisions(&self, file_id: &str) -> Vec<DriveRevision> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| {
+                st.revisions
+                    .get(file_id)
+                    .map(|v| v.iter().map(|r| r.meta.clone()).collect())
+            })
+            .unwrap_or_default()
     }
 
     /// Permanently removes `file_id` on the server (`removed: true` in `changes.list`).
@@ -639,6 +851,15 @@ fn route_request(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/drive/v3/about") => {
+            st.about_requests_served += 1;
+            let info = AboutInfo {
+                storage_quota: st.compute_storage_quota(),
+                user: st.about_user.clone(),
+            };
+            let val = serde_json::to_value(&info).unwrap_or_default();
+            HttpResponse::json(200, &val)
+        }
         ("GET", "/drive/v3/drives") => {
             let drives: Vec<SharedDrive> = st.shared_drives.values().cloned().collect();
             HttpResponse::json(200, &serde_json::json!({ "drives": drives }))
@@ -662,6 +883,18 @@ fn route_request(
                 }
             }
             if let Some(rest) = req.path.strip_prefix("/drive/v3/files/") {
+                if let Some((file_id, rev_tail)) = rest.split_once("/revisions") {
+                    if rev_tail.is_empty() && req.method == "GET" {
+                        return handle_revisions_list(req, file_id, &mut st);
+                    }
+                    if let Some(rev_id) = rev_tail.strip_prefix('/') {
+                        if req.method == "GET" {
+                            return handle_revision_get(req, file_id, rev_id, &mut st);
+                        } else if req.method == "PATCH" {
+                            return handle_revision_patch(req, file_id, rev_id, &mut st);
+                        }
+                    }
+                }
                 if let Some(file_id) = rest.strip_suffix("/export") {
                     if req.method == "GET" {
                         return handle_export(req, file_id, &st);
@@ -670,6 +903,8 @@ fn route_request(
                     return handle_file_get(req, rest, &mut st);
                 } else if req.method == "PATCH" {
                     return handle_file_patch(req, rest, &mut st);
+                } else if req.method == "DELETE" {
+                    return handle_file_delete(rest, &mut st);
                 }
             }
             HttpResponse::json(
@@ -1032,6 +1267,15 @@ fn handle_upload_init(
         .get("x-upload-content-length")
         .and_then(|s| s.parse::<u64>().ok());
 
+    if let Some((q_reason, q_msg)) = st.check_quota_for_upload(
+        existing_file_id.as_deref(),
+        drive_id.as_deref(),
+        expected_size.unwrap_or(0),
+    ) {
+        st.quota_exceeded_count += 1;
+        return quota_exceeded_response(q_reason, &q_msg);
+    }
+
     if req.query.get("convert").map(String::as_str) == Some("true") {
         st.convert_uploads_served += 1;
     }
@@ -1174,6 +1418,15 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
         return HttpResponse::empty(404);
     };
 
+    if let Some((q_reason, q_msg)) = st.check_quota_for_upload(
+        sess.file_id.as_deref(),
+        sess.drive_id.as_deref(),
+        sess.buffer.len() as u64,
+    ) {
+        st.quota_exceeded_count += 1;
+        return quota_exceeded_response(q_reason, &q_msg);
+    }
+
     let file_id = match sess.file_id {
         Some(id) => id,
         None => {
@@ -1301,6 +1554,141 @@ fn permission_denied_response(message: &str) -> HttpResponse {
             }
         }),
     )
+}
+
+fn quota_exceeded_response(reason: &str, message: &str) -> HttpResponse {
+    HttpResponse::json(
+        403,
+        &serde_json::json!({
+            "error": {
+                "code": 403,
+                "message": message,
+                "errors": [{
+                    "domain": "usageLimits",
+                    "reason": reason,
+                    "message": message
+                }]
+            }
+        }),
+    )
+}
+
+fn handle_file_delete(file_id: &str, st: &mut MockServerState) -> HttpResponse {
+    let Some(file) = st.files.get(file_id).cloned() else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    };
+    let caps = effective_capabilities(&file, &st.shared_drives);
+    if !caps.can_delete {
+        st.permission_denied_count += 1;
+        return permission_denied_response("User does not have canDelete capability");
+    }
+    st.remove_file(file_id);
+    HttpResponse::empty(200)
+}
+
+fn handle_revisions_list(
+    req: &HttpRequest,
+    file_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    if !st.files.contains_key(file_id) {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    }
+    st.revisions_served_count += 1;
+    let all_revs: Vec<DriveRevision> = st
+        .revisions
+        .get(file_id)
+        .map(|list| list.iter().map(|r| r.meta.clone()).collect())
+        .unwrap_or_default();
+
+    let start = req
+        .query
+        .get("pageToken")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page_size = req
+        .query
+        .get("pageSize")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .max(1);
+    let effective = match st.forced_page_size {
+        Some(forced) => page_size.min(forced.max(1)),
+        None => page_size,
+    };
+    let clamped = start.min(all_revs.len());
+    let end = clamped.saturating_add(effective).min(all_revs.len());
+    let slice = all_revs.get(clamped..end).unwrap_or(&[]);
+    let next_token = if end < all_revs.len() {
+        Some(end.to_string())
+    } else {
+        None
+    };
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "revisions".to_string(),
+        serde_json::to_value(slice).unwrap_or_default(),
+    );
+    if let Some(tok) = next_token {
+        map.insert("nextPageToken".to_string(), serde_json::Value::String(tok));
+    }
+    HttpResponse::json(200, &serde_json::Value::Object(map))
+}
+
+fn handle_revision_get(
+    req: &HttpRequest,
+    file_id: &str,
+    rev_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    let Some(rev) = st
+        .revisions
+        .get(file_id)
+        .and_then(|list| list.iter().find(|r| r.meta.id == rev_id))
+        .cloned()
+    else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "revision not found" }));
+    };
+    st.revisions_served_count += 1;
+
+    if req.query.get("alt").map(String::as_str) == Some("media") {
+        return HttpResponse::bytes(200, &rev.meta.mime_type, rev.bytes);
+    }
+
+    let val = serde_json::to_value(&rev.meta).unwrap_or_default();
+    HttpResponse::json(200, &val)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PatchRevisionBody {
+    #[serde(rename = "keepForever", default)]
+    keep_forever: Option<bool>,
+}
+
+fn handle_revision_patch(
+    req: &HttpRequest,
+    file_id: &str,
+    rev_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    let body: PatchRevisionBody = if req.body.is_empty() {
+        PatchRevisionBody::default()
+    } else {
+        serde_json::from_slice(&req.body).unwrap_or_default()
+    };
+    let Some(list) = st.revisions.get_mut(file_id) else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    };
+    let Some(rev) = list.iter_mut().find(|r| r.meta.id == rev_id) else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "revision not found" }));
+    };
+    st.revisions_served_count += 1;
+    if let Some(kf) = body.keep_forever {
+        rev.meta.keep_forever = kf;
+    }
+    let val = serde_json::to_value(&rev.meta).unwrap_or_default();
+    HttpResponse::json(200, &val)
 }
 
 fn percent_decode(input: &str) -> String {

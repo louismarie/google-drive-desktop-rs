@@ -1,0 +1,11 @@
+{
+  "kind": "revisions_list_history",
+  "file_name": "ReleaseNotes.md",
+  "versions": [
+    "release v1.0 initial draft",
+    "release v1.1 added benchmarks",
+    "release v1.2 added security audit",
+    "release v1.3 final signoff"
+  ],
+  "forced_page_size": 2
+}

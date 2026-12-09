@@ -1,0 +1,9 @@
+{
+  "kind": "prometheus_metrics_exporter",
+  "account_id": "metrics@example.com",
+  "quota_limit_bytes": 65536,
+  "active_file_count": 3,
+  "sync_cycles_total": 12,
+  "uploads_total": 5,
+  "downloads_total": 8
+}

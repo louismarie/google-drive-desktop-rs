@@ -1,0 +1,7 @@
+{
+  "kind": "about_and_status_json",
+  "account_id": "engineer@example.com",
+  "quota_limit_bytes": 1048576,
+  "shared_drive_name": "Platform",
+  "file_payload_bytes": 4096
+}

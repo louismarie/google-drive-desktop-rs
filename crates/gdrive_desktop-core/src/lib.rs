@@ -27,6 +27,7 @@ pub mod error;
 pub mod http_drive;
 pub mod live_sync;
 pub mod model;
+pub mod observability;
 pub mod security;
 pub mod simulator;
 pub mod sync;
@@ -45,23 +46,33 @@ pub use cache::{
 };
 pub use checksum::{md5_digest, md5_hex, sha256_digest, sha256_hex, Md5Hasher, Sha256Hasher};
 pub use db::{
-    drive_token_key, AuditLogEntry, CacheUsageSummary, DbItemRecord, ResumableDownloadSession,
-    ResumableUploadSession, SyncDb, MY_DRIVE_TOKEN_KEY,
+    drive_token_key, AuditLogEntry, CacheUsageSummary, ConflictRecord, DbItemRecord,
+    QuotaPauseRecord, ResumableDownloadSession, ResumableUploadSession, SyncDb, MY_DRIVE_TOKEN_KEY,
 };
 pub use error::GDriveError;
 pub use http_drive::{
-    compute_backoff_duration, hash_file_md5_and_sha256, hash_file_streaming,
-    is_expired_page_token_error, is_permission_denied_error, is_retryable_status,
-    parse_content_range_header, parse_range_next_offset, percent_encode, write_bytes_atomically,
-    ChangesFetchResult, DownloadResumeRequest, DownloadedFile, DriveHttpClient, DriveHttpConfig,
-    FileMetadataPatch, ResumableStatus, UploadInitRequest,
+    classify_quota_exceeded_error, compute_backoff_duration, hash_file_md5_and_sha256,
+    hash_file_streaming, is_expired_page_token_error, is_permission_denied_error,
+    is_quota_exceeded_error, is_retryable_status, parse_content_range_header,
+    parse_range_next_offset, percent_encode, write_bytes_atomically, ChangesFetchResult,
+    DownloadResumeRequest, DownloadedFile, DriveHttpClient, DriveHttpConfig, FileMetadataPatch,
+    ResumableStatus, UploadInitRequest,
 };
-pub use live_sync::{DiskSyncClient, LiveSyncReport, LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME};
+pub use live_sync::{
+    ConflictResolutionReport, DiskSyncClient, LiveSyncReport, RevisionRestoreReport,
+    LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME,
+};
 pub use model::{
-    can_add_child_in_parent, effective_capabilities, ChangeListPage, DriveChange, DriveFile,
-    DriveItem, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole, ShortcutDetails,
-    SyncMode, MIME_FOLDER, MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM,
-    MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT,
+    can_add_child_in_parent, effective_capabilities, AboutInfo, AboutUser, ChangeListPage,
+    ConflictResolutionStrategy, DriveChange, DriveFile, DriveItem, DriveRevision, FileCapabilities,
+    FileResidency, SharedDrive, SharedDriveRole, ShortcutDetails, StorageQuota, SyncMode,
+    MIME_FOLDER, MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET,
+    MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT,
+};
+pub use observability::{
+    collect_sync_status, escape_prometheus_label, render_prometheus_metrics, run_doctor,
+    BrokenShortcutFinding, DoctorCheck, DoctorReport, DriveScopeStatus, DuplicateNameGroup,
+    MetricsCounters, MetricsHttpServer, SharedDriveStatus, ShortcutCycleFinding, SyncStatusReport,
 };
 pub use security::{
     confine_relative_path, is_internal_or_transient_entry, is_safe_relative_posix_path,

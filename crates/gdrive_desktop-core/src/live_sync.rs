@@ -2,7 +2,9 @@ use crate::cache::{
     parse_cloud_stub, plan_lru_eviction, render_cloud_stub, CacheEvictionReport, HydrationReport,
 };
 use crate::checksum::md5_hex;
-use crate::db::{drive_token_key, AuditLogEntry, DbItemRecord, SyncDb, MY_DRIVE_TOKEN_KEY};
+use crate::db::{
+    drive_token_key, AuditLogEntry, ConflictRecord, DbItemRecord, SyncDb, MY_DRIVE_TOKEN_KEY,
+};
 use crate::error::GDriveError;
 use crate::http_drive::{
     hash_file_md5_and_sha256, hash_file_streaming, is_permission_denied_error,
@@ -10,18 +12,21 @@ use crate::http_drive::{
     UploadInitRequest,
 };
 use crate::model::{
-    DriveChange, DriveFile, FileResidency, SharedDrive, SyncMode, MIME_FOLDER, MIME_OCTET_STREAM,
-    MIME_SHORTCUT,
+    ConflictResolutionStrategy, DriveChange, DriveFile, DriveRevision, FileResidency, SharedDrive,
+    StorageQuota, SyncMode, MIME_FOLDER, MIME_OCTET_STREAM, MIME_SHORTCUT,
 };
 use crate::security::{confine_relative_path, safe_walk_disk_entries};
 use crate::sync::{plan_sync_v3, ConflictReason, SyncAction, SyncPlanConfig, SyncSnapshot};
-use crate::tree::{sanitize_filename, DriveTree, MaterializedTree};
+use crate::tree::{sanitize_filename, split_stem_ext, DriveTree, MaterializedTree};
 use crate::workspace::WorkspaceKind;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static STAGE_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const TRASH_DIR_NAME: &str = ".gdrive-trash";
 pub const LOCAL_COPIES_DIR_NAME: &str = ".gdrive-local-copies";
@@ -46,6 +51,45 @@ pub struct LiveSyncReport {
     pub page_tokens: BTreeMap<String, String>,
     pub materialized_paths: BTreeMap<String, String>,
     pub actions: Vec<SyncAction>,
+    #[serde(default)]
+    pub quota_paused_uploads: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_paused_drives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_resumed_drives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_quota: Option<StorageQuota>,
+}
+
+/// Result returned by [`DiskSyncClient::resolve_conflict`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictResolutionReport {
+    pub conflict_id: String,
+    pub file_id: String,
+    pub strategy: ConflictResolutionStrategy,
+    pub local_rel_path: String,
+    pub conflict_copy_rel_path: String,
+    pub uploaded_to_remote: bool,
+    pub removed_local_conflict_copy: bool,
+    pub trashed_remote_conflict_copy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_md5: Option<String>,
+}
+
+/// Result returned by [`DiskSyncClient::restore_revision`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevisionRestoreReport {
+    pub file_id: String,
+    pub revision_id: String,
+    pub local_rel_path: String,
+    pub bytes_restored: u64,
+    pub md5_hex: String,
+    pub sha256_hex: String,
+    pub pushed_to_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_remote_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_backup_rel_path: Option<String>,
 }
 
 /// Real on-disk Google Drive API v3 sync client backed by a SQLite WAL database
@@ -105,6 +149,433 @@ impl DiskSyncClient {
     /// Returns a reference to the live Drive v3 HTTP client.
     pub fn http(&self) -> &DriveHttpClient {
         &self.http
+    }
+
+    /// Lists sync conflicts persisted in SQLite WAL.
+    pub fn list_conflicts(
+        &self,
+        include_resolved: bool,
+    ) -> Result<Vec<ConflictRecord>, GDriveError> {
+        self.db.list_conflicts(include_resolved)
+    }
+
+    /// Resolves a tracked sync conflict cleanly across SQLite WAL, local disk, and Drive v3.
+    pub fn resolve_conflict(
+        &mut self,
+        id_or_path: &str,
+        strategy: ConflictResolutionStrategy,
+    ) -> Result<ConflictResolutionReport, GDriveError> {
+        let conflict = self
+            .db
+            .resolve_conflict_by_id_or_path(id_or_path)?
+            .ok_or_else(|| GDriveError::NotFound(format!("conflict not found: {id_or_path}")))?;
+
+        let canonical_disk = confine_relative_path(&self.local_root, &conflict.local_rel_path)?;
+        let copy_disk = confine_relative_path(&self.local_root, &conflict.conflict_copy_rel_path)?;
+
+        let mut uploaded_to_remote = false;
+        let mut removed_local_conflict_copy = false;
+        let mut trashed_remote_conflict_copy = false;
+        let mut final_md5: Option<String> = None;
+
+        match strategy {
+            ConflictResolutionStrategy::KeepLocal => {
+                let local_bytes = if copy_disk.is_file() {
+                    fs::read(&copy_disk)?
+                } else if canonical_disk.is_file() {
+                    fs::read(&canonical_disk)?
+                } else {
+                    return Err(GDriveError::NotFound(format!(
+                        "conflict copy missing on disk: {}",
+                        conflict.conflict_copy_rel_path
+                    )));
+                };
+
+                write_bytes_atomically(&canonical_disk, &local_bytes)?;
+
+                // If canonical file was trashed remotely, untrash it before uploading restored bytes.
+                let existing_meta =
+                    self.http
+                        .get_file_metadata(&conflict.file_id)
+                        .ok()
+                        .or_else(|| {
+                            self.db
+                                .get_item(&conflict.file_id)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.to_drive_file())
+                        });
+
+                if existing_meta.as_ref().is_some_and(|m| m.trashed) {
+                    let _ = self.http.patch_file_metadata(
+                        &conflict.file_id,
+                        &FileMetadataPatch {
+                            trashed: Some(false),
+                            ..FileMetadataPatch::default()
+                        },
+                    )?;
+                }
+
+                let init_req = UploadInitRequest {
+                    file_id: Some(conflict.file_id.clone()),
+                    name: existing_meta
+                        .as_ref()
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| conflict.original_name.clone()),
+                    mime_type: existing_meta
+                        .as_ref()
+                        .map(|m| m.mime_type.clone())
+                        .unwrap_or_else(|| MIME_OCTET_STREAM.to_string()),
+                    parent_id: existing_meta
+                        .as_ref()
+                        .and_then(|m| m.primary_parent().map(str::to_string)),
+                    drive_id: existing_meta.as_ref().and_then(|m| m.drive_id.clone()),
+                    total_size: local_bytes.len() as u64,
+                    convert: false,
+                };
+                let uploaded = self.http.upload_file_resumable(
+                    &mut self.db,
+                    &init_req,
+                    &canonical_disk,
+                    None,
+                )?;
+                uploaded_to_remote = true;
+                final_md5 = uploaded.md5_checksum.clone();
+
+                let now = current_wall_ns();
+                let mut rec = DbItemRecord::from_drive_file(
+                    &uploaded,
+                    Some(conflict.local_rel_path.clone()),
+                    read_mtime_ns(&canonical_disk),
+                    None,
+                );
+                rec.residency = FileResidency::Cached;
+                rec.cached_bytes = uploaded.size;
+                rec.last_accessed_ns = now;
+                rec.locally_dirty = false;
+                self.db.upsert_item(&rec)?;
+
+                if copy_disk.is_file() && copy_disk != canonical_disk {
+                    fs::remove_file(&copy_disk)?;
+                    removed_local_conflict_copy = true;
+                }
+                if let Some(ref copy_fid) = conflict.conflict_copy_file_id {
+                    let _ = self.http.patch_file_metadata(
+                        copy_fid,
+                        &FileMetadataPatch {
+                            trashed: Some(true),
+                            ..FileMetadataPatch::default()
+                        },
+                    )?;
+                    if let Some(mut copy_rec) = self.db.get_item(copy_fid)? {
+                        copy_rec.trashed = true;
+                        copy_rec.local_rel_path = None;
+                        self.db.upsert_item(&copy_rec)?;
+                    }
+                    trashed_remote_conflict_copy = true;
+                }
+            }
+            ConflictResolutionStrategy::KeepRemote => {
+                let remote_meta = self.http.get_file_metadata(&conflict.file_id)?;
+                if !remote_meta.trashed {
+                    let need_dl = if canonical_disk.is_file() {
+                        match hash_file_streaming(&canonical_disk) {
+                            Ok((_, disk_md5)) => remote_meta
+                                .md5_checksum
+                                .as_deref()
+                                .is_some_and(|exp| !exp.eq_ignore_ascii_case(&disk_md5)),
+                            Err(_) => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if need_dl {
+                        self.http.download_file_to_path(
+                            &conflict.file_id,
+                            &canonical_disk,
+                            remote_meta.md5_checksum.as_deref(),
+                        )?;
+                    }
+                    let mut rec = DbItemRecord::from_drive_file(
+                        &remote_meta,
+                        Some(conflict.local_rel_path.clone()),
+                        read_mtime_ns(&canonical_disk),
+                        None,
+                    );
+                    rec.residency = FileResidency::Cached;
+                    rec.cached_bytes = remote_meta.size;
+                    rec.last_accessed_ns = current_wall_ns();
+                    rec.locally_dirty = false;
+                    self.db.upsert_item(&rec)?;
+                }
+                final_md5 = remote_meta.md5_checksum.clone();
+
+                if copy_disk.is_file() && copy_disk != canonical_disk {
+                    fs::remove_file(&copy_disk)?;
+                    removed_local_conflict_copy = true;
+                }
+                if let Some(ref copy_fid) = conflict.conflict_copy_file_id {
+                    let _ = self.http.patch_file_metadata(
+                        copy_fid,
+                        &FileMetadataPatch {
+                            trashed: Some(true),
+                            ..FileMetadataPatch::default()
+                        },
+                    )?;
+                    if let Some(mut copy_rec) = self.db.get_item(copy_fid)? {
+                        copy_rec.trashed = true;
+                        copy_rec.local_rel_path = None;
+                        self.db.upsert_item(&copy_rec)?;
+                    }
+                    trashed_remote_conflict_copy = true;
+                }
+            }
+            ConflictResolutionStrategy::KeepBoth => {
+                if canonical_disk.is_file() {
+                    if let Ok((_, md5)) = hash_file_streaming(&canonical_disk) {
+                        final_md5 = Some(md5);
+                    }
+                }
+                // If conflict copy is a sibling file not yet uploaded (and not quarantined in
+                // `.gdrive-local-copies/`), upload it so both files exist cleanly in Drive v3.
+                if conflict.conflict_copy_file_id.is_none()
+                    && !conflict
+                        .conflict_copy_rel_path
+                        .starts_with(LOCAL_COPIES_DIR_NAME)
+                    && copy_disk.is_file()
+                {
+                    let base_rec = self.db.get_item(&conflict.file_id)?;
+                    let copy_name = copy_disk
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| conflict.conflict_copy_rel_path.clone());
+                    let copy_size = fs::symlink_metadata(&copy_disk)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let init_req = UploadInitRequest {
+                        file_id: None,
+                        name: copy_name,
+                        mime_type: base_rec
+                            .as_ref()
+                            .map(|b| b.mime_type.clone())
+                            .unwrap_or_else(|| MIME_OCTET_STREAM.to_string()),
+                        parent_id: base_rec.as_ref().and_then(|b| b.parent_id.clone()),
+                        drive_id: base_rec.as_ref().and_then(|b| b.drive_id.clone()),
+                        total_size: copy_size,
+                        convert: false,
+                    };
+                    if let Ok(uploaded) =
+                        self.http
+                            .upload_file_resumable(&mut self.db, &init_req, &copy_disk, None)
+                    {
+                        let mut rec = DbItemRecord::from_drive_file(
+                            &uploaded,
+                            Some(conflict.conflict_copy_rel_path.clone()),
+                            read_mtime_ns(&copy_disk),
+                            None,
+                        );
+                        rec.residency = FileResidency::Cached;
+                        rec.cached_bytes = uploaded.size;
+                        rec.last_accessed_ns = current_wall_ns();
+                        self.db.upsert_item(&rec)?;
+                        uploaded_to_remote = true;
+                    }
+                }
+            }
+        }
+
+        self.db
+            .mark_conflict_resolved(&conflict.conflict_id, strategy.as_str())?;
+        self.db.append_audit_event(
+            "conflict_resolved",
+            Some(&conflict.file_id),
+            Some(&conflict.local_rel_path),
+            &format!(
+                "resolved conflict {} with strategy={} (uploaded={}, removed_local_copy={}, trashed_remote_copy={})",
+                conflict.conflict_id,
+                strategy.as_str(),
+                uploaded_to_remote,
+                removed_local_conflict_copy,
+                trashed_remote_conflict_copy
+            ),
+        )?;
+
+        Ok(ConflictResolutionReport {
+            conflict_id: conflict.conflict_id,
+            file_id: conflict.file_id,
+            strategy,
+            local_rel_path: conflict.local_rel_path,
+            conflict_copy_rel_path: conflict.conflict_copy_rel_path,
+            uploaded_to_remote,
+            removed_local_conflict_copy,
+            trashed_remote_conflict_copy,
+            final_md5,
+        })
+    }
+
+    /// Lists historical Drive v3 revisions for a file identified by `fileId` or `local_rel_path`.
+    pub fn list_revisions(&self, id_or_path: &str) -> Result<Vec<DriveRevision>, GDriveError> {
+        let file_id = match self.db.resolve_item_by_id_or_path(id_or_path)? {
+            Some(item) => item.file_id,
+            None => id_or_path.trim().to_string(),
+        };
+        self.http.list_revisions(&file_id, Some(100))
+    }
+
+    /// Updates the `keepForever` flag on a Drive v3 file revision.
+    pub fn set_revision_keep_forever(
+        &mut self,
+        id_or_path: &str,
+        revision_id: &str,
+        keep_forever: bool,
+    ) -> Result<DriveRevision, GDriveError> {
+        let (file_id, local_rel) = match self.db.resolve_item_by_id_or_path(id_or_path)? {
+            Some(item) => (item.file_id, item.local_rel_path),
+            None => (id_or_path.trim().to_string(), None),
+        };
+        let rev = self
+            .http
+            .update_revision_keep_forever(&file_id, revision_id, keep_forever)?;
+        self.db.append_audit_event(
+            "revision_keep_forever_updated",
+            Some(&file_id),
+            local_rel.as_deref(),
+            &format!("revision {revision_id} keepForever={keep_forever}"),
+        )?;
+        Ok(rev)
+    }
+
+    /// Point-in-time restore of a prior Drive v3 revision (`GET /drive/v3/files/{id}/revisions/{revId}?alt=media`).
+    ///
+    /// **Zero-data-loss guarantee:** If the local file currently has unsynced/dirty edits (on-disk
+    /// MD5 differs from baseline or `locally_dirty == true`), the current local copy is safely
+    /// preserved under `.gdrive-local-copies/` before writing the restored revision!
+    pub fn restore_revision(
+        &mut self,
+        id_or_path: &str,
+        revision_id: &str,
+        push_to_remote: bool,
+    ) -> Result<RevisionRestoreReport, GDriveError> {
+        let existing_db = self.db.resolve_item_by_id_or_path(id_or_path)?;
+        let (file_id, local_rel_path, remote_meta) = match existing_db.clone() {
+            Some(item) => {
+                let rel = item
+                    .local_rel_path
+                    .clone()
+                    .unwrap_or_else(|| sanitize_filename(&item.remote_name));
+                let meta = self
+                    .http
+                    .get_file_metadata(&item.file_id)
+                    .unwrap_or_else(|_| item.to_drive_file());
+                (item.file_id, rel, meta)
+            }
+            None => {
+                let fid = id_or_path.trim().to_string();
+                let meta = self.http.get_file_metadata(&fid)?;
+                let rel = sanitize_filename(&meta.name);
+                (fid, rel, meta)
+            }
+        };
+
+        let dest = confine_relative_path(&self.local_root, &local_rel_path)?;
+        let rev_meta = self.http.get_revision_metadata(&file_id, revision_id)?;
+
+        // Check whether current local copy is dirty; if so, back it up before overwriting!
+        let mut dirty_backup_rel_path: Option<String> = None;
+        if dest.is_file() {
+            let baseline_md5 = existing_db
+                .as_ref()
+                .and_then(|r| r.md5_checksum.as_deref())
+                .or(remote_meta.md5_checksum.as_deref());
+            let flagged_dirty = existing_db.as_ref().is_some_and(|r| r.locally_dirty);
+            let disk_differs = match (hash_file_streaming(&dest), baseline_md5) {
+                (Ok((_, disk_md5)), Some(expected)) => !expected.eq_ignore_ascii_case(&disk_md5),
+                _ => false,
+            };
+            if flagged_dirty || disk_differs {
+                let current_bytes = fs::read(&dest)?;
+                let backup_name = pre_restore_backup_name(&remote_meta.name, revision_id);
+                let backup_rel = preserve_in_local_copies_dir(
+                    &self.local_root,
+                    &local_rel_path,
+                    &backup_name,
+                    &current_bytes,
+                )?;
+                self.db.append_audit_event(
+                    "revision_restore_dirty_backup",
+                    Some(&file_id),
+                    Some(&backup_rel),
+                    &format!(
+                        "backed up dirty local file before restoring revision {revision_id} -> {backup_rel}"
+                    ),
+                )?;
+                dirty_backup_rel_path = Some(backup_rel);
+            }
+        }
+
+        let dl = self.http.download_revision_to_path(
+            &file_id,
+            revision_id,
+            &dest,
+            rev_meta.md5_checksum.as_deref(),
+        )?;
+
+        let mut new_remote_version = remote_meta.version;
+        let now = current_wall_ns();
+        if push_to_remote {
+            let init_req = UploadInitRequest {
+                file_id: Some(file_id.clone()),
+                name: remote_meta.name.clone(),
+                mime_type: remote_meta.mime_type.clone(),
+                parent_id: remote_meta.primary_parent().map(str::to_string),
+                drive_id: remote_meta.drive_id.clone(),
+                total_size: dl.bytes_written,
+                convert: false,
+            };
+            let uploaded = self
+                .http
+                .upload_file_resumable(&mut self.db, &init_req, &dest, None)?;
+            new_remote_version = uploaded.version;
+            let mut rec = DbItemRecord::from_drive_file(
+                &uploaded,
+                Some(local_rel_path.clone()),
+                read_mtime_ns(&dest),
+                None,
+            );
+            rec.residency = FileResidency::Cached;
+            rec.cached_bytes = dl.bytes_written;
+            rec.last_accessed_ns = now;
+            rec.locally_dirty = false;
+            self.db.upsert_item(&rec)?;
+        } else if let Some(mut rec) = existing_db {
+            rec.residency = FileResidency::Cached;
+            rec.cached_bytes = dl.bytes_written;
+            rec.last_accessed_ns = now;
+            rec.locally_dirty = true;
+            self.db.upsert_item(&rec)?;
+        }
+
+        self.db.append_audit_event(
+            "revision_restored",
+            Some(&file_id),
+            Some(&local_rel_path),
+            &format!(
+                "restored revision {revision_id} ({} bytes, pushed_to_remote={}, backup={:?})",
+                dl.bytes_written, push_to_remote, dirty_backup_rel_path
+            ),
+        )?;
+
+        Ok(RevisionRestoreReport {
+            file_id,
+            revision_id: revision_id.to_string(),
+            local_rel_path,
+            bytes_restored: dl.bytes_written,
+            md5_hex: dl.md5_hex,
+            sha256_hex: dl.sha256_hex,
+            pushed_to_remote: push_to_remote,
+            new_remote_version,
+            dirty_backup_rel_path,
+        })
     }
 
     /// Hydrates a `CloudStub` (or refreshes a cached file) by `fileId` or `local_rel_path` using
@@ -350,6 +821,40 @@ impl DiskSyncClient {
         crash_after_upload_chunks: Option<usize>,
     ) -> Result<LiveSyncReport, GDriveError> {
         let audit_start_count = self.db.list_audit_events()?.len();
+        let prev_cached_quota = self.db.get_cached_storage_quota()?;
+        let mut quota_paused_uploads = 0usize;
+        let mut quota_paused_drives_set: BTreeSet<String> = BTreeSet::new();
+        let mut quota_resumed_drives_set: BTreeSet<String> = BTreeSet::new();
+
+        // 0. Check Drive API v3 `about` storageQuota (gracefully ignored if endpoint unsupported).
+        let mut latest_storage_quota: Option<StorageQuota> = match self.http.get_about() {
+            Ok(about) => {
+                let q = about.storage_quota;
+                self.db.set_cached_storage_quota(&q)?;
+                let quota_freed = match &prev_cached_quota {
+                    Some(prev) => {
+                        q.usage < prev.usage
+                            || q.limit.is_none()
+                            || matches!((q.limit, prev.limit), (Some(cur), Some(old)) if cur > old)
+                    }
+                    None => !q.is_exhausted(),
+                };
+                if quota_freed && self.db.clear_drive_quota_paused(None)? {
+                    quota_resumed_drives_set.insert(MY_DRIVE_TOKEN_KEY.to_string());
+                    self.db.append_audit_event(
+                        "quota_uploads_resumed",
+                        None,
+                        None,
+                        &format!(
+                            "storageQuota freed (usage={}, limit={:?}); resumed My Drive uploads",
+                            q.usage, q.limit
+                        ),
+                    )?;
+                }
+                Some(q)
+            }
+            Err(_) => prev_cached_quota,
+        };
 
         // 1. Discover Shared Drives and pull remote state / incremental changes via live HTTP.
         let shared_drives = match self.http.list_shared_drives() {
@@ -366,6 +871,7 @@ impl DiskSyncClient {
         let mut pages_fetched: usize = 0;
         let mut full_resync_triggered = false;
         let mut resync_reason: Option<String> = None;
+        let mut drives_with_remote_deletions: BTreeSet<Option<String>> = BTreeSet::new();
 
         if let Some(existing_token) = self.db.get_page_token(None)? {
             // Incremental sync: start from persisted baseline and replay changes.list pages.
@@ -378,6 +884,7 @@ impl DiskSyncClient {
             match self.http.list_all_changes(&existing_token, None, Some(100)) {
                 Ok(fetched) => {
                     pages_fetched += fetched.pages_fetched;
+                    collect_deleted_drives(&fetched.changes, &mut drives_with_remote_deletions);
                     apply_changes_to_map(&mut remote_files_map, &fetched.changes);
                     next_tokens
                         .insert(MY_DRIVE_TOKEN_KEY.to_string(), fetched.new_start_page_token);
@@ -400,6 +907,10 @@ impl DiskSyncClient {
                         match self.http.list_all_changes(&sd_tok, Some(&sd.id), Some(100)) {
                             Ok(sd_fetched) => {
                                 pages_fetched += sd_fetched.pages_fetched;
+                                collect_deleted_drives(
+                                    &sd_fetched.changes,
+                                    &mut drives_with_remote_deletions,
+                                );
                                 apply_changes_to_map(&mut remote_files_map, &sd_fetched.changes);
                                 next_tokens.insert(key, sd_fetched.new_start_page_token);
                             }
@@ -448,6 +959,20 @@ impl DiskSyncClient {
             pages_fetched += full.pages_fetched;
         }
 
+        // If remote deletions/trashes occurred on a quota-paused drive, clear its pause to retry.
+        for freed_drive in drives_with_remote_deletions {
+            if self.db.clear_drive_quota_paused(freed_drive.as_deref())? {
+                let key = drive_token_key(freed_drive.as_deref()).to_string();
+                quota_resumed_drives_set.insert(key.clone());
+                self.db.append_audit_event(
+                    "quota_uploads_resumed",
+                    None,
+                    None,
+                    &format!("remote deletion freed space on drive {key}; resumed pending uploads"),
+                )?;
+            }
+        }
+
         // 2. Safely scan real local disk against persisted baseline metadata (no symlink escape, no FIFO hang).
         let local_scan = self.scan_local_disk(&baseline_items, &shared_drives)?;
         let local_files = local_scan.files;
@@ -487,9 +1012,25 @@ impl DiskSyncClient {
         let mut uploads = 0usize;
         let mut conflicts_preserved = 0usize;
         let mut readonly_violations = 0usize;
-        let mut uploaded_disk_paths: BTreeMap<String, String> = BTreeMap::new();
+        let mut disk_path_by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut next_residency_map: BTreeMap<String, (FileResidency, u64, i64, bool)> =
             BTreeMap::new();
+        let planned_write_paths: BTreeSet<String> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::Download {
+                    local_path,
+                    mime_type,
+                    ..
+                } if mime_type != MIME_FOLDER => Some(local_path.clone()),
+                SyncAction::UpdateLocal { local_path, .. }
+                | SyncAction::RenameLocal { local_path, .. }
+                | SyncAction::MoveLocal { local_path, .. }
+                | SyncAction::ResolveShortcut { local_path, .. } => Some(local_path.clone()),
+                _ => None,
+            })
+            .collect();
         for (fid, rec) in &baseline_by_id {
             next_residency_map.insert(
                 fid.clone(),
@@ -548,6 +1089,23 @@ impl DiskSyncClient {
                             // now that its exact bytes are safely preserved in `.gdrive-local-copies/`.
                             let _ = fs::remove_file(&src_disk);
                         }
+                        self.db.upsert_conflict(&ConflictRecord {
+                            conflict_id: format!("conflict:{file_id}"),
+                            file_id: file_id.clone(),
+                            conflict_copy_file_id: None,
+                            original_name: original_name.clone(),
+                            local_rel_path: src_rel.clone(),
+                            conflict_copy_rel_path: copy_rel.clone(),
+                            reason: format!("{reason:?}"),
+                            local_md5: Some(md5_hex(&bytes)),
+                            remote_md5: remote_files_map
+                                .get(file_id)
+                                .and_then(|f| f.md5_checksum.clone()),
+                            detected_at_ns: current_wall_ns(),
+                            resolved: false,
+                            resolution_strategy: None,
+                            resolved_at_ns: None,
+                        })?;
                         self.db.append_audit_event(
                             "readonly_local_copy_preserved",
                             Some(file_id),
@@ -562,6 +1120,7 @@ impl DiskSyncClient {
                         write_bytes_atomically(&conflict_disk, &bytes)?;
 
                         let base_meta = baseline_by_id.get(file_id);
+                        let target_drive_id = base_meta.and_then(|b| b.drive_id.clone());
                         let init_req = UploadInitRequest {
                             file_id: None,
                             name: conflict_copy_name.clone(),
@@ -569,10 +1128,12 @@ impl DiskSyncClient {
                                 .map(|b| b.mime_type.clone())
                                 .unwrap_or_else(|| MIME_OCTET_STREAM.to_string()),
                             parent_id: base_meta.and_then(|b| b.parent_id.clone()),
-                            drive_id: base_meta.and_then(|b| b.drive_id.clone()),
+                            drive_id: target_drive_id.clone(),
                             total_size: bytes.len() as u64,
                             convert: false,
                         };
+                        let mut tracked_copy_id: Option<String> = None;
+                        let mut tracked_copy_rel = conflict_rel.clone();
                         match self.http.upload_file_resumable(
                             &mut self.db,
                             &init_req,
@@ -580,7 +1141,8 @@ impl DiskSyncClient {
                             None,
                         ) {
                             Ok(uploaded) => {
-                                uploaded_disk_paths.insert(uploaded.id.clone(), conflict_rel);
+                                tracked_copy_id = Some(uploaded.id.clone());
+                                disk_path_by_id.insert(uploaded.id.clone(), conflict_disk.clone());
                                 remote_files_map.insert(uploaded.id.clone(), uploaded);
                                 uploads += 1;
                             }
@@ -594,6 +1156,7 @@ impl DiskSyncClient {
                                     &bytes,
                                 )?;
                                 let _ = fs::remove_file(&conflict_disk);
+                                tracked_copy_rel = copy_rel.clone();
                                 readonly_violations += 1;
                                 self.db.append_audit_event(
                                     "server_403_readonly_fallback",
@@ -602,8 +1165,48 @@ impl DiskSyncClient {
                                     &format!("server returned 403 uploading conflict copy; preserved at {copy_rel}: {err}"),
                                 )?;
                             }
+                            Err(GDriveError::QuotaExceeded {
+                                reason: q_reason,
+                                message: q_msg,
+                                ..
+                            }) => {
+                                let dkey = drive_token_key(target_drive_id.as_deref()).to_string();
+                                self.db.set_drive_quota_paused(
+                                    target_drive_id.as_deref(),
+                                    &q_reason,
+                                    &q_msg,
+                                )?;
+                                quota_paused_uploads += 1;
+                                quota_paused_drives_set.insert(dkey);
+                                self.db.append_audit_event(
+                                    "quota_exceeded_upload_paused",
+                                    Some(file_id),
+                                    Some(&tracked_copy_rel),
+                                    &format!(
+                                        "paused conflict copy upload due to {q_reason}; local copy preserved at {tracked_copy_rel}"
+                                    ),
+                                )?;
+                            }
                             Err(err) => return Err(err),
                         }
+
+                        self.db.upsert_conflict(&ConflictRecord {
+                            conflict_id: format!("conflict:{file_id}"),
+                            file_id: file_id.clone(),
+                            conflict_copy_file_id: tracked_copy_id,
+                            original_name: original_name.clone(),
+                            local_rel_path: src_rel.clone(),
+                            conflict_copy_rel_path: tracked_copy_rel,
+                            reason: format!("{reason:?}"),
+                            local_md5: Some(md5_hex(&bytes)),
+                            remote_md5: remote_files_map
+                                .get(file_id)
+                                .and_then(|f| f.md5_checksum.clone()),
+                            detected_at_ns: current_wall_ns(),
+                            resolved: false,
+                            resolution_strategy: None,
+                            resolved_at_ns: None,
+                        })?;
 
                         // For RemoteTrashedVsLocalEdit, once local edits are safely preserved in
                         // the conflict copy & uploaded, move the trashed original path into local trash.
@@ -640,7 +1243,175 @@ impl DiskSyncClient {
             }
         }
 
-        // 4c. Third pass: all remaining actions (downloads, shortcuts, renames, moves, trash, uploads, audits).
+        // 4b.5. Execute remote deletions (`TrashRemote`) BEFORE uploads so freeing space
+        // automatically unblocks pending uploads on a quota-exhausted drive in the same cycle!
+        for action in &plan.actions {
+            if let SyncAction::TrashRemote { file_id, .. } = action {
+                let trashed_drive_id = remote_files_map
+                    .get(file_id)
+                    .and_then(|f| f.drive_id.clone())
+                    .or_else(|| baseline_by_id.get(file_id).and_then(|b| b.drive_id.clone()));
+                match self.http.patch_file_metadata(
+                    file_id,
+                    &FileMetadataPatch {
+                        trashed: Some(true),
+                        ..FileMetadataPatch::default()
+                    },
+                ) {
+                    Ok(updated) => {
+                        let d_opt = updated.drive_id.clone().or(trashed_drive_id);
+                        remote_files_map.insert(updated.id.clone(), updated);
+                        if self.db.clear_drive_quota_paused(d_opt.as_deref())? {
+                            let dkey = drive_token_key(d_opt.as_deref()).to_string();
+                            quota_resumed_drives_set.insert(dkey.clone());
+                            self.db.append_audit_event(
+                                "quota_uploads_resumed",
+                                Some(file_id),
+                                None,
+                                &format!(
+                                    "trashed remote file {file_id} on drive {dkey}; resumed pending uploads"
+                                ),
+                            )?;
+                        }
+                    }
+                    Err(err) if is_permission_denied_error(&err) => {
+                        // Server refused trash (403): restore canonical remote file to disk!
+                        if let Ok(fresh_meta) = self.http.get_file_metadata(file_id) {
+                            if let Some(rel) = baseline_by_id
+                                .get(file_id)
+                                .and_then(|r| r.local_rel_path.as_deref())
+                            {
+                                let dest = confine_relative_path(&self.local_root, rel)?;
+                                self.http.download_file_to_path(
+                                    file_id,
+                                    &dest,
+                                    fresh_meta.md5_checksum.as_deref(),
+                                )?;
+                                downloads += 1;
+                            }
+                            remote_files_map.insert(fresh_meta.id.clone(), fresh_meta);
+                        }
+                        readonly_violations += 1;
+                        self.db.append_audit_event(
+                            "server_403_readonly_fallback",
+                            Some(file_id),
+                            None,
+                            &format!(
+                                "server rejected trash with 403; restored canonical file: {err}"
+                            ),
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
+                actions_executed += 1;
+            }
+        }
+
+        // 4b.6. Execute brand-new local `Upload`s BEFORE `Download`s so colliding sibling names
+        // (two clients creating `Report.pdf` concurrently) never overwrite an unsynced local file!
+        for action in &plan.actions {
+            if let SyncAction::Upload {
+                file_id,
+                local_path,
+                name,
+                parent_id,
+                drive_id,
+                size,
+                ..
+            } = action
+            {
+                let src_rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .unwrap_or(local_path.as_str());
+                let disk_path = confine_relative_path(&self.local_root, src_rel)?;
+                let dkey = drive_token_key(drive_id.as_deref()).to_string();
+                if self.db.is_drive_quota_paused(drive_id.as_deref())? {
+                    quota_paused_uploads += 1;
+                    quota_paused_drives_set.insert(dkey);
+                    actions_executed += 1;
+                    continue;
+                }
+                let init_req = UploadInitRequest {
+                    file_id: None,
+                    name: name.clone(),
+                    mime_type: MIME_OCTET_STREAM.to_string(),
+                    parent_id: parent_id.clone(),
+                    drive_id: drive_id.clone(),
+                    total_size: *size,
+                    convert: false,
+                };
+                match self.http.upload_file_resumable(
+                    &mut self.db,
+                    &init_req,
+                    &disk_path,
+                    crash_after_upload_chunks,
+                ) {
+                    Ok(uploaded) => {
+                        let tracked_path =
+                            if planned_write_paths.contains(src_rel) && disk_path.exists() {
+                                // Free `src_rel` cleanly for incoming remote download at the same name;
+                                // Step 6 will rename this staged file to its canonical disambiguated path.
+                                let staged = sibling_stage_path(&disk_path);
+                                fs::rename(&disk_path, &staged)?;
+                                staged
+                            } else {
+                                disk_path
+                            };
+                        disk_path_by_id.insert(uploaded.id.clone(), tracked_path);
+                        remote_files_map.insert(uploaded.id.clone(), uploaded);
+                        uploads += 1;
+                    }
+                    Err(GDriveError::QuotaExceeded {
+                        reason, message, ..
+                    }) => {
+                        let local_key = disk_path.to_string_lossy().to_string();
+                        if let Some(sess) = self.db.find_upload_session_by_local_path(&local_key)? {
+                            let _ = self.db.delete_upload_session(&sess.session_uri);
+                        }
+                        self.db
+                            .set_drive_quota_paused(drive_id.as_deref(), &reason, &message)?;
+                        quota_paused_uploads += 1;
+                        quota_paused_drives_set.insert(dkey.clone());
+                        self.db.append_audit_event(
+                            "quota_exceeded_upload_paused",
+                            Some(file_id),
+                            Some(src_rel),
+                            &format!(
+                                "paused upload on drive {dkey} ({reason}); local file preserved untouched at {src_rel}"
+                            ),
+                        )?;
+                    }
+                    Err(err) if is_permission_denied_error(&err) => {
+                        // Server dynamically rejected creation with 403: quarantine locally
+                        // with zero data loss and zero 403 retry loop!
+                        let bytes = fs::read(&disk_path)?;
+                        let copy_name = crate::sync::conflict_copy_name(name, file_id);
+                        let copy_rel = preserve_in_local_copies_dir(
+                            &self.local_root,
+                            src_rel,
+                            &copy_name,
+                            &bytes,
+                        )?;
+                        let _ = fs::remove_file(&disk_path);
+                        conflicts_preserved += 1;
+                        readonly_violations += 1;
+                        self.db.append_audit_event(
+                            "server_403_readonly_fallback",
+                            Some(file_id),
+                            Some(&copy_rel),
+                            &format!(
+                                "server rejected upload with 403; preserved locally at {copy_rel}: {err}"
+                            ),
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
+                actions_executed += 1;
+            }
+        }
+
+        // 4c. Third pass: all remaining actions (downloads, shortcuts, renames, moves, trash, updates, audits).
         for action in &plan.actions {
             match action {
                 SyncAction::PreserveConflictCopy { .. } => {
@@ -738,6 +1509,7 @@ impl DiskSyncClient {
                             ),
                         );
                     }
+                    disk_path_by_id.insert(file_id.clone(), dest);
                     downloads += 1;
                     actions_executed += 1;
                 }
@@ -811,13 +1583,14 @@ impl DiskSyncClient {
                     actions_executed += 1;
                 }
                 SyncAction::ResolveShortcut {
+                    file_id,
                     local_path,
                     resolution,
-                    ..
                 } => {
                     let dest = confine_relative_path(&self.local_root, local_path)?;
                     let payload = serde_json::to_vec_pretty(resolution)?;
                     write_bytes_atomically(&dest, &payload)?;
+                    disk_path_by_id.insert(file_id.clone(), dest);
                     downloads += 1;
                     actions_executed += 1;
                 }
@@ -844,6 +1617,7 @@ impl DiskSyncClient {
                             }
                             fs::rename(&src, &dst)?;
                         }
+                        disk_path_by_id.insert(file_id.clone(), dst);
                     }
                     actions_executed += 1;
                 }
@@ -864,64 +1638,8 @@ impl DiskSyncClient {
                     move_to_local_trash(&self.local_root, rel)?;
                     actions_executed += 1;
                 }
-                SyncAction::Upload {
-                    file_id,
-                    local_path,
-                    name,
-                    parent_id,
-                    drive_id,
-                    size,
-                    ..
-                } => {
-                    let src_rel = local_id_to_rel
-                        .get(file_id)
-                        .map(String::as_str)
-                        .unwrap_or(local_path.as_str());
-                    let disk_path = confine_relative_path(&self.local_root, src_rel)?;
-                    let init_req = UploadInitRequest {
-                        file_id: None,
-                        name: name.clone(),
-                        mime_type: MIME_OCTET_STREAM.to_string(),
-                        parent_id: parent_id.clone(),
-                        drive_id: drive_id.clone(),
-                        total_size: *size,
-                        convert: false,
-                    };
-                    match self.http.upload_file_resumable(
-                        &mut self.db,
-                        &init_req,
-                        &disk_path,
-                        crash_after_upload_chunks,
-                    ) {
-                        Ok(uploaded) => {
-                            uploaded_disk_paths.insert(uploaded.id.clone(), src_rel.to_string());
-                            remote_files_map.insert(uploaded.id.clone(), uploaded);
-                            uploads += 1;
-                        }
-                        Err(err) if is_permission_denied_error(&err) => {
-                            // Server dynamically rejected creation with 403: quarantine locally
-                            // with zero data loss and zero 403 retry loop!
-                            let bytes = fs::read(&disk_path)?;
-                            let copy_name = crate::sync::conflict_copy_name(name, file_id);
-                            let copy_rel = preserve_in_local_copies_dir(
-                                &self.local_root,
-                                src_rel,
-                                &copy_name,
-                                &bytes,
-                            )?;
-                            let _ = fs::remove_file(&disk_path);
-                            conflicts_preserved += 1;
-                            readonly_violations += 1;
-                            self.db.append_audit_event(
-                                "server_403_readonly_fallback",
-                                Some(file_id),
-                                Some(&copy_rel),
-                                &format!("server rejected upload with 403; preserved locally at {copy_rel}: {err}"),
-                            )?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                    actions_executed += 1;
+                SyncAction::Upload { .. } => {
+                    // Already executed in pass 4b.6 before downloads to prevent duplicate-name clobbering.
                 }
                 SyncAction::UpdateRemote {
                     file_id,
@@ -935,6 +1653,17 @@ impl DiskSyncClient {
                         .unwrap_or(local_path.as_str());
                     let disk_path = confine_relative_path(&self.local_root, src_rel)?;
                     let remote_meta = remote_files_map.get(file_id).cloned();
+                    let target_drive_id = remote_meta.as_ref().and_then(|f| f.drive_id.clone());
+                    let dkey = drive_token_key(target_drive_id.as_deref()).to_string();
+                    if self.db.is_drive_quota_paused(target_drive_id.as_deref())? {
+                        quota_paused_uploads += 1;
+                        quota_paused_drives_set.insert(dkey);
+                        if let Some(entry) = next_residency_map.get_mut(file_id) {
+                            entry.3 = true;
+                        }
+                        actions_executed += 1;
+                        continue;
+                    }
                     let init_req = UploadInitRequest {
                         file_id: Some(file_id.clone()),
                         name: remote_meta
@@ -948,7 +1677,7 @@ impl DiskSyncClient {
                         parent_id: remote_meta
                             .as_ref()
                             .and_then(|f| f.primary_parent().map(str::to_string)),
-                        drive_id: remote_meta.as_ref().and_then(|f| f.drive_id.clone()),
+                        drive_id: target_drive_id.clone(),
                         total_size: *size,
                         convert: false,
                     };
@@ -959,8 +1688,39 @@ impl DiskSyncClient {
                         crash_after_upload_chunks,
                     ) {
                         Ok(updated) => {
+                            if let Some(entry) = next_residency_map.get_mut(file_id) {
+                                entry.3 = false;
+                            }
                             remote_files_map.insert(updated.id.clone(), updated);
                             uploads += 1;
+                        }
+                        Err(GDriveError::QuotaExceeded {
+                            reason, message, ..
+                        }) => {
+                            let local_key = disk_path.to_string_lossy().to_string();
+                            if let Some(sess) =
+                                self.db.find_upload_session_by_local_path(&local_key)?
+                            {
+                                let _ = self.db.delete_upload_session(&sess.session_uri);
+                            }
+                            self.db.set_drive_quota_paused(
+                                target_drive_id.as_deref(),
+                                &reason,
+                                &message,
+                            )?;
+                            quota_paused_uploads += 1;
+                            quota_paused_drives_set.insert(dkey.clone());
+                            if let Some(entry) = next_residency_map.get_mut(file_id) {
+                                entry.3 = true;
+                            }
+                            self.db.append_audit_event(
+                                "quota_exceeded_upload_paused",
+                                Some(file_id),
+                                Some(src_rel),
+                                &format!(
+                                    "paused update on drive {dkey} ({reason}); local edits preserved untouched at {src_rel}"
+                                ),
+                            )?;
                         }
                         Err(err) if is_permission_denied_error(&err) => {
                             // Server dynamically revoked edit permission (403): preserve user edit
@@ -1060,45 +1820,8 @@ impl DiskSyncClient {
                     }
                     actions_executed += 1;
                 }
-                SyncAction::TrashRemote { file_id, .. } => {
-                    match self.http.patch_file_metadata(
-                        file_id,
-                        &FileMetadataPatch {
-                            trashed: Some(true),
-                            ..FileMetadataPatch::default()
-                        },
-                    ) {
-                        Ok(updated) => {
-                            remote_files_map.insert(updated.id.clone(), updated);
-                        }
-                        Err(err) if is_permission_denied_error(&err) => {
-                            // Server refused trash (403): restore canonical remote file to disk!
-                            if let Ok(fresh_meta) = self.http.get_file_metadata(file_id) {
-                                if let Some(rel) = baseline_by_id
-                                    .get(file_id)
-                                    .and_then(|r| r.local_rel_path.as_deref())
-                                {
-                                    let dest = confine_relative_path(&self.local_root, rel)?;
-                                    self.http.download_file_to_path(
-                                        file_id,
-                                        &dest,
-                                        fresh_meta.md5_checksum.as_deref(),
-                                    )?;
-                                    downloads += 1;
-                                }
-                                remote_files_map.insert(fresh_meta.id.clone(), fresh_meta);
-                            }
-                            readonly_violations += 1;
-                            self.db.append_audit_event(
-                                "server_403_readonly_fallback",
-                                Some(file_id),
-                                None,
-                                &format!("server rejected trash with 403; restored canonical file: {err}"),
-                            )?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                    actions_executed += 1;
+                SyncAction::TrashRemote { .. } => {
+                    // Already executed in pass 4b.5 before uploads so deletions free quota first.
                 }
             }
         }
@@ -1122,24 +1845,32 @@ impl DiskSyncClient {
             }
         }
 
-        // 6. Re-materialize canonical tree and align any newly-uploaded disambiguated paths on disk.
+        // 6. Re-materialize canonical tree and align any staged/disambiguated paths on disk
+        // using a two-phase collision-free rename so swaps and duplicate creates never clobber!
         let final_files: Vec<DriveFile> = remote_files_map.values().cloned().collect();
         let final_tree: MaterializedTree = DriveTree::from_files(&final_files, &shared_drives)
             .materialize(&self.config.tree_config)?;
 
-        for (file_id, prev_rel) in &uploaded_disk_paths {
+        let mut pending_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (file_id, current_path) in &disk_path_by_id {
             if let Some(entry) = final_tree.entries.get(file_id) {
-                if &entry.local_path != prev_rel {
-                    let src = confine_relative_path(&self.local_root, prev_rel)?;
-                    let dst = confine_relative_path(&self.local_root, &entry.local_path)?;
-                    if src.exists() && !dst.exists() {
-                        if let Some(p) = dst.parent() {
-                            fs::create_dir_all(p)?;
-                        }
-                        fs::rename(&src, &dst)?;
-                    }
+                let target_path = confine_relative_path(&self.local_root, &entry.local_path)?;
+                if current_path != &target_path && current_path.exists() {
+                    pending_renames.push((current_path.clone(), target_path));
                 }
             }
+        }
+        let mut staged_renames: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pending_renames.len());
+        for (src, dst) in pending_renames {
+            let tmp_stage = sibling_stage_path(&src);
+            fs::rename(&src, &tmp_stage)?;
+            staged_renames.push((tmp_stage, dst));
+        }
+        for (staged, dst) in staged_renames {
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::rename(&staged, &dst)?;
         }
 
         // 7. Atomically persist final items + shared drives + page tokens into SQLite WAL!
@@ -1182,6 +1913,12 @@ impl DiskSyncClient {
         self.db
             .commit_sync_state_tx(&records, &shared_drives, &next_tokens)?;
 
+        // Refresh cached storageQuota after mutations (best-effort).
+        if let Ok(about) = self.http.get_about() {
+            let _ = self.db.set_cached_storage_quota(&about.storage_quota);
+            latest_storage_quota = Some(about.storage_quota);
+        }
+
         let all_audit = self.db.list_audit_events()?;
         let new_audit_events = all_audit.get(audit_start_count..).unwrap_or(&[]).to_vec();
 
@@ -1200,6 +1937,10 @@ impl DiskSyncClient {
             page_tokens: next_tokens,
             materialized_paths,
             actions: plan.actions,
+            quota_paused_uploads,
+            quota_paused_drives: quota_paused_drives_set.into_iter().collect(),
+            quota_resumed_drives: quota_resumed_drives_set.into_iter().collect(),
+            storage_quota: latest_storage_quota,
         })
     }
 
@@ -1392,6 +2133,28 @@ struct LocalDiskScan {
     skipped_special: Vec<String>,
 }
 
+fn collect_deleted_drives(changes: &[DriveChange], freed_drives: &mut BTreeSet<Option<String>>) {
+    for change in changes {
+        let is_deleted = change.removed || change.file.as_ref().is_none_or(|f| f.trashed);
+        if is_deleted {
+            let did = change
+                .drive_id
+                .clone()
+                .or_else(|| change.file.as_ref().and_then(|f| f.drive_id.clone()));
+            freed_drives.insert(did);
+        }
+    }
+}
+
+fn pre_restore_backup_name(original_name: &str, revision_id: &str) -> String {
+    let safe_name = sanitize_filename(original_name);
+    let safe_rev = sanitize_filename(revision_id);
+    match split_stem_ext(&safe_name) {
+        Some((stem, ext)) => format!("{stem} (pre-restore {safe_rev}).{ext}"),
+        None => format!("{safe_name} (pre-restore {safe_rev})"),
+    }
+}
+
 fn apply_changes_to_map(map: &mut BTreeMap<String, DriveFile>, changes: &[DriveChange]) {
     for change in changes {
         if change.removed {
@@ -1451,6 +2214,16 @@ fn read_mtime_ns(path: &Path) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+fn sibling_stage_path(path: &Path) -> PathBuf {
+    let seq = STAGE_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stage_name = format!(".gdrive-stage-{pid}-{seq}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(stage_name),
+        _ => PathBuf::from(stage_name),
+    }
 }
 
 fn current_wall_ns() -> i64 {

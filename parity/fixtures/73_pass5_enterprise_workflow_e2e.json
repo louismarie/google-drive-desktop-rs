@@ -1,0 +1,6 @@
+{
+  "kind": "pass5_enterprise_workflow_e2e",
+  "account_id": "enterprise@example.com",
+  "quota_limit_bytes": 500,
+  "shared_drive_name": "Ops"
+}

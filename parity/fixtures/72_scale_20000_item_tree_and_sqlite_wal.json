@@ -1,0 +1,6 @@
+{
+  "kind": "scale_tree_and_sqlite",
+  "folder_count": 200,
+  "file_count": 19800,
+  "expected_total_entries": 20000
+}

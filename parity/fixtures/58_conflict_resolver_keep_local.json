@@ -1,0 +1,9 @@
+{
+  "kind": "conflict_resolver_strategy",
+  "strategy": "keep-local",
+  "file_name": "Contract.txt",
+  "initial_content": "v1-base-contract",
+  "local_content": "v2-local-edits-win",
+  "remote_content": "v2-remote-edits",
+  "remote_trash": false
+}

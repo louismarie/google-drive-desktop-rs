@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
-    md5_hex, plan_sync_v3, safe_walk_disk_entries, ChangeListPage, DiskSyncClient, DriveFile,
-    DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, RootMode, SharedDrive,
-    ShortcutResolution, SyncAction, SyncMode, SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig,
-    WatchConfig, WatchDaemon, WorkspacePolicy, MIME_OCTET_STREAM,
+    collect_sync_status, md5_hex, plan_sync_v3, render_prometheus_metrics, run_doctor,
+    safe_walk_disk_entries, ChangeListPage, ConflictResolutionStrategy, DiskSyncClient, DriveFile,
+    DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, MetricsCounters,
+    MetricsHttpServer, RootMode, SharedDrive, ShortcutResolution, SyncAction, SyncDb, SyncMode,
+    SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy,
+    MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -187,6 +189,209 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List sync conflicts recorded in SQLite WAL
+    Conflicts {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Include already-resolved historical conflicts
+        #[arg(long)]
+        include_resolved: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a tracked sync conflict cleanly across SQLite WAL, disk, and Drive v3
+    Resolve {
+        /// Conflict ID, Drive fileId, or local relative path
+        target: String,
+        /// Conflict resolution strategy (`keep-local`, `keep-remote`, or `keep-both`)
+        #[arg(long, value_enum)]
+        strategy: CliResolveStrategy,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect Drive v3 revision history, toggle keepForever, and perform point-in-time restores
+    Revisions {
+        #[command(subcommand)]
+        action: RevisionsCommand,
+    },
+    /// Query Drive API v3 `about` storageQuota and account metadata
+    About {
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display production sync status (per-drive state, quota, cache residency, pending queues, conflicts)
+    Status {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional live Google Drive API v3 base URL to refresh storageQuota
+        #[arg(long)]
+        drive_url: Option<String>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run health & integrity diagnostics (SQLite integrity, orphan .part recovery, shortcut cycles, duplicate-name audit)
+    Doctor {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Repair safe recoverable issues (remove orphan `.part` files and stale download sessions)
+        #[arg(long)]
+        repair: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export Prometheus 0.0.4 metrics (stdout or live HTTP `/metrics` server)
+    Metrics {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional live Google Drive API v3 base URL to refresh storageQuota
+        #[arg(long)]
+        drive_url: Option<String>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Optional TCP listen address to serve HTTP `/metrics` & `/healthz` (e.g. `127.0.0.1:9108`)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Optional maximum HTTP requests to serve before graceful exit (with `--listen`)
+        #[arg(long)]
+        max_requests: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[allow(clippy::enum_variant_names)]
+enum CliResolveStrategy {
+    KeepLocal,
+    KeepRemote,
+    KeepBoth,
+}
+
+impl From<CliResolveStrategy> for ConflictResolutionStrategy {
+    fn from(s: CliResolveStrategy) -> Self {
+        match s {
+            CliResolveStrategy::KeepLocal => Self::KeepLocal,
+            CliResolveStrategy::KeepRemote => Self::KeepRemote,
+            CliResolveStrategy::KeepBoth => Self::KeepBoth,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum RevisionsCommand {
+    /// List historical Drive v3 revisions for a fileId or local relative path
+    List {
+        /// Drive fileId or local relative path
+        target: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a prior Drive v3 revision safely (backing up dirty local edits before overwriting)
+    Restore {
+        /// Drive fileId or local relative path
+        target: String,
+        /// Revision ID to restore (e.g. `rev_1`)
+        #[arg(long)]
+        revision: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Restore locally without uploading as the new Drive v3 head revision
+        #[arg(long)]
+        local_only: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Toggle Drive v3 `keepForever` flag on a file revision
+    KeepForever {
+        /// Drive fileId or local relative path
+        target: String,
+        /// Revision ID to update
+        #[arg(long)]
+        revision: String,
+        /// Set `keepForever=false` instead of `true`
+        #[arg(long)]
+        unset: bool,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,9 +552,72 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_duration_ms,
             json,
         }),
+        Some(Command::Conflicts {
+            local,
+            db,
+            include_resolved,
+            json,
+        }) => cmd_conflicts(&local, db.as_deref(), include_resolved, json),
+        Some(Command::Resolve {
+            target,
+            strategy,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        }) => cmd_resolve(
+            &target,
+            strategy.into(),
+            &local,
+            &drive_url,
+            db.as_deref(),
+            bearer_token,
+            json,
+        ),
+        Some(Command::Revisions { action }) => cmd_revisions(action),
+        Some(Command::About {
+            drive_url,
+            bearer_token,
+            json,
+        }) => cmd_about(&drive_url, bearer_token, json),
+        Some(Command::Status {
+            local,
+            db,
+            drive_url,
+            bearer_token,
+            json,
+        }) => cmd_status(
+            &local,
+            db.as_deref(),
+            drive_url.as_deref(),
+            bearer_token,
+            json,
+        ),
+        Some(Command::Doctor {
+            local,
+            db,
+            repair,
+            json,
+        }) => cmd_doctor(&local, db.as_deref(), repair, json),
+        Some(Command::Metrics {
+            local,
+            db,
+            drive_url,
+            bearer_token,
+            listen,
+            max_requests,
+        }) => cmd_metrics(
+            &local,
+            db.as_deref(),
+            drive_url.as_deref(),
+            bearer_token,
+            listen.as_deref(),
+            max_requests,
+        ),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `hydrate`, `evict-cache`, or `watch` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -679,6 +947,313 @@ fn cmd_evict_cache(
             report.protected_pinned_ids.len(),
             report.protected_dirty_ids.len()
         );
+    }
+    Ok(())
+}
+
+fn cmd_conflicts(
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    include_resolved: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let db = SyncDb::open(&resolved_db)?;
+    let conflicts = db.list_conflicts(include_resolved)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&conflicts)?);
+    } else if conflicts.is_empty() {
+        println!("No conflicts found.");
+    } else {
+        println!("Conflicts ({}):", conflicts.len());
+        for c in &conflicts {
+            let status = if c.resolved {
+                format!(
+                    "resolved({})",
+                    c.resolution_strategy.as_deref().unwrap_or("unknown")
+                )
+            } else {
+                "unresolved".to_string()
+            };
+            println!(
+                "  {}  file={}  path={:?}  copy={:?}  reason={}  [{}]",
+                c.conflict_id,
+                c.file_id,
+                c.local_rel_path,
+                c.conflict_copy_rel_path,
+                c.reason,
+                status
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_resolve(
+    target: &str,
+    strategy: ConflictResolutionStrategy,
+    local_dir: &Path,
+    drive_url: &str,
+    db_path: Option<&Path>,
+    bearer_token: Option<String>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+    http_cfg.access_token = bearer_token;
+    let http = DriveHttpClient::new(http_cfg)?;
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut client =
+        DiskSyncClient::open(local_dir, &resolved_db, http, SyncPlanConfig::default())?;
+    let report = client.resolve_conflict(target, strategy)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Resolved {} (file={}) with strategy={} (uploaded={}, removed_local_copy={}, trashed_remote_copy={})",
+            report.conflict_id,
+            report.file_id,
+            report.strategy.as_str(),
+            report.uploaded_to_remote,
+            report.removed_local_conflict_copy,
+            report.trashed_remote_conflict_copy
+        );
+    }
+    Ok(())
+}
+
+fn cmd_revisions(action: RevisionsCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        RevisionsCommand::List {
+            target,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        } => {
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            let revs = client.list_revisions(&target)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&revs)?);
+            } else {
+                println!("Revisions for {target} ({}):", revs.len());
+                for r in &revs {
+                    println!(
+                        "  {}  size={}  modified={}  keepForever={}  md5={}",
+                        r.id,
+                        r.size,
+                        r.modified_time,
+                        r.keep_forever,
+                        r.md5_checksum.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(())
+        }
+        RevisionsCommand::Restore {
+            target,
+            revision,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            local_only,
+            json,
+        } => {
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            let report = client.restore_revision(&target, &revision, !local_only)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Restored {} revision {} -> {} ({} bytes, pushed_to_remote={}, backup={:?})",
+                    report.file_id,
+                    report.revision_id,
+                    report.local_rel_path,
+                    report.bytes_restored,
+                    report.pushed_to_remote,
+                    report.dirty_backup_rel_path
+                );
+            }
+            Ok(())
+        }
+        RevisionsCommand::KeepForever {
+            target,
+            revision,
+            unset,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        } => {
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            let rev = client.set_revision_keep_forever(&target, &revision, !unset)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rev)?);
+            } else {
+                println!(
+                    "Updated revision {} keepForever={}",
+                    rev.id, rev.keep_forever
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_about(
+    drive_url: &str,
+    bearer_token: Option<String>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+    http_cfg.access_token = bearer_token;
+    let http = DriveHttpClient::new(http_cfg)?;
+    let about = http.get_about()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&about)?);
+    } else {
+        let limit_str = about
+            .storage_quota
+            .limit
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "unlimited".to_string());
+        println!(
+            "Drive Storage Quota: usage={} / limit={} (in_drive={}, in_trash={})",
+            about.storage_quota.usage,
+            limit_str,
+            about.storage_quota.usage_in_drive,
+            about.storage_quota.usage_in_drive_trash
+        );
+    }
+    Ok(())
+}
+
+fn cmd_status(
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    drive_url: Option<&str>,
+    bearer_token: Option<String>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut db = SyncDb::open(&resolved_db)?;
+    let http = match drive_url {
+        Some(url) => {
+            let mut cfg = DriveHttpConfig::with_base_url(url);
+            cfg.access_token = bearer_token;
+            Some(DriveHttpClient::new(cfg)?)
+        }
+        None => None,
+    };
+    let report = collect_sync_status(local_dir, &resolved_db, &mut db, http.as_ref())?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Status (account={:?}, journal={}, active_files={}, folders={}, trashed={}, shared_drives={}, conflicts={}, pending_uploads={}, pending_downloads={}, cached_bytes={}, pinned_bytes={})",
+            report.account_id,
+            report.journal_mode,
+            report.active_files,
+            report.active_folders,
+            report.trashed_items,
+            report.shared_drives.len(),
+            report.unresolved_conflicts,
+            report.pending_uploads,
+            report.pending_downloads,
+            report.cache_residency.cached_bytes,
+            report.cache_residency.pinned_bytes
+        );
+    }
+    Ok(())
+}
+
+fn cmd_doctor(
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    repair: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let db_file_name = resolved_db
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string());
+    let mut db = SyncDb::open(&resolved_db)?;
+    let report = run_doctor(local_dir, db_file_name.as_deref(), &mut db, repair)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Doctor (healthy={}, sqlite={}, bijective={}, orphan_parts={}, repaired_parts={}, shortcut_cycles={}, duplicate_groups={}, conflicts={})",
+            report.healthy,
+            report.sqlite_integrity,
+            report.tree_bijective,
+            report.orphan_part_files.len(),
+            report.orphan_parts_repaired.len(),
+            report.shortcut_cycles.len(),
+            report.duplicate_name_groups.len(),
+            report.unresolved_conflicts
+        );
+        for chk in &report.checks {
+            println!("  [{}] {}: {}", chk.status, chk.name, chk.detail);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_metrics(
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    drive_url: Option<&str>,
+    bearer_token: Option<String>,
+    listen_addr: Option<&str>,
+    max_requests: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut db = SyncDb::open(&resolved_db)?;
+    let http = match drive_url {
+        Some(url) => {
+            let mut cfg = DriveHttpConfig::with_base_url(url);
+            cfg.access_token = bearer_token;
+            Some(DriveHttpClient::new(cfg)?)
+        }
+        None => None,
+    };
+    let status = collect_sync_status(local_dir, &resolved_db, &mut db, http.as_ref())?;
+    let body = render_prometheus_metrics(&status, &MetricsCounters::default());
+    if let Some(addr) = listen_addr {
+        let server = MetricsHttpServer::start(addr, body, max_requests)?;
+        eprintln!("Serving Prometheus metrics at {}", server.metrics_url());
+        server.wait();
+    } else {
+        print!("{body}");
     }
     Ok(())
 }

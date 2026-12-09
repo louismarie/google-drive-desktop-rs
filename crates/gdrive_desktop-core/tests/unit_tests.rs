@@ -2014,3 +2014,305 @@ fn test_sqlite_resumable_downloads_residency_and_audit_redaction() {
     let audits = db2.list_audit_events().unwrap();
     assert!(!audits[0].detail.contains("ya29.super_secret_xyz"));
 }
+
+#[test]
+fn test_quota_error_classification_never_retries_or_misclassifies_as_readonly() {
+    use gdrive_desktop_core::{
+        classify_quota_exceeded_error, is_permission_denied_error, is_quota_exceeded_error,
+        is_retryable_status,
+    };
+
+    let storage_body = r#"{"error":{"code":403,"errors":[{"reason":"storageQuotaExceeded"}]}}"#;
+    let team_body = r#"{"error":{"code":403,"errors":[{"reason":"teamDriveFileLimitExceeded"}]}}"#;
+    let perm_body = r#"{"error":{"code":403,"errors":[{"reason":"insufficientFilePermissions"}]}}"#;
+    let rate_body = r#"{"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+
+    assert_eq!(
+        classify_quota_exceeded_error(403, storage_body),
+        Some("storageQuotaExceeded")
+    );
+    assert_eq!(
+        classify_quota_exceeded_error(403, team_body),
+        Some("teamDriveFileLimitExceeded")
+    );
+    assert_eq!(classify_quota_exceeded_error(403, perm_body), None);
+    assert_eq!(classify_quota_exceeded_error(403, rate_body), None);
+
+    assert!(!is_retryable_status(403, storage_body));
+    assert!(!is_retryable_status(403, team_body));
+
+    let q_err = GDriveError::QuotaExceeded {
+        drive_id: None,
+        reason: "storageQuotaExceeded".into(),
+        message: storage_body.into(),
+    };
+    assert!(is_quota_exceeded_error(&q_err));
+    assert!(!is_permission_denied_error(&q_err));
+
+    let raw_http_q = GDriveError::Http {
+        status: Some(403),
+        message: storage_body.into(),
+    };
+    assert!(is_quota_exceeded_error(&raw_http_q));
+    assert!(!is_permission_denied_error(&raw_http_q));
+
+    let perm_err = GDriveError::Http {
+        status: Some(403),
+        message: perm_body.into(),
+    };
+    assert!(is_permission_denied_error(&perm_err));
+    assert!(!is_quota_exceeded_error(&perm_err));
+}
+
+#[test]
+fn test_drive_revision_and_storage_quota_serde_handles_string_and_integer_fields() {
+    use gdrive_desktop_core::{AboutInfo, ConflictResolutionStrategy, DriveRevision};
+
+    let about_json = r#"{
+        "storageQuota": {
+            "limit": "16106127360",
+            "usage": "8053063680",
+            "usageInDrive": 7000000000,
+            "usageInDriveTrash": "1053063680"
+        },
+        "user": {
+            "displayName": "Alice Dev",
+            "emailAddress": "alice@example.com"
+        }
+    }"#;
+    let about: AboutInfo = serde_json::from_str(about_json).unwrap();
+    assert_eq!(about.storage_quota.limit, Some(16_106_127_360));
+    assert_eq!(about.storage_quota.usage, 8_053_063_680);
+    assert_eq!(about.storage_quota.usage_in_drive, 7_000_000_000);
+    assert_eq!(about.storage_quota.usage_in_drive_trash, 1_053_063_680);
+    assert_eq!(about.storage_quota.available_bytes(), Some(8_053_063_680));
+    assert!(!about.storage_quota.is_exhausted());
+
+    let rev_json = r#"{
+        "id": "rev_42",
+        "mimeType": "text/plain",
+        "modifiedTime": "2026-05-01T12:00:00Z",
+        "keepForever": true,
+        "md5Checksum": "deadbeef",
+        "size": "4096",
+        "originalFilename": "Notes.txt"
+    }"#;
+    let rev: DriveRevision = serde_json::from_str(rev_json).unwrap();
+    assert_eq!(rev.id, "rev_42");
+    assert!(rev.keep_forever);
+    assert_eq!(rev.size, 4096);
+    assert_eq!(rev.original_filename.as_deref(), Some("Notes.txt"));
+
+    assert_eq!(
+        ConflictResolutionStrategy::parse_str("keep-local"),
+        Some(ConflictResolutionStrategy::KeepLocal)
+    );
+    assert_eq!(
+        ConflictResolutionStrategy::parse_str("keep_remote"),
+        Some(ConflictResolutionStrategy::KeepRemote)
+    );
+    assert_eq!(
+        ConflictResolutionStrategy::parse_str("keep-both"),
+        Some(ConflictResolutionStrategy::KeepBoth)
+    );
+    assert_eq!(ConflictResolutionStrategy::parse_str("unknown"), None);
+}
+
+#[test]
+fn test_sqlite_wal_conflicts_quota_pauses_and_integrity_check() {
+    use gdrive_desktop_core::{ConflictRecord, StorageQuota};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("pass5_state.db");
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        assert_eq!(db.integrity_check().unwrap(), "ok");
+        db.upsert_conflict(&ConflictRecord {
+            conflict_id: "conflict:f1".into(),
+            file_id: "f1".into(),
+            conflict_copy_file_id: Some("f1_copy".into()),
+            original_name: "Budget.xlsx".into(),
+            local_rel_path: "Budget.xlsx".into(),
+            conflict_copy_rel_path: "Budget (conflict copy f1).xlsx".into(),
+            reason: "EditEdit".into(),
+            local_md5: Some("aaa".into()),
+            remote_md5: Some("bbb".into()),
+            detected_at_ns: 1234,
+            resolved: false,
+            resolution_strategy: None,
+            resolved_at_ns: None,
+        })
+        .unwrap();
+        db.set_drive_quota_paused(None, "storageQuotaExceeded", "quota full")
+            .unwrap();
+        db.set_drive_quota_paused(Some("sd_eng"), "teamDriveFileLimitExceeded", "limit hit")
+            .unwrap();
+        db.set_cached_storage_quota(&StorageQuota {
+            limit: Some(1024),
+            usage: 1024,
+            usage_in_drive: 1024,
+            usage_in_drive_trash: 0,
+        })
+        .unwrap();
+    }
+
+    let mut reopened = SyncDb::open(&db_path).unwrap();
+    assert_eq!(reopened.integrity_check().unwrap(), "ok");
+    let by_path = reopened
+        .resolve_conflict_by_id_or_path("Budget.xlsx")
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_path.conflict_id, "conflict:f1");
+    assert!(!by_path.resolved);
+    assert!(reopened
+        .mark_conflict_resolved("conflict:f1", "keep-local")
+        .unwrap());
+    assert!(reopened.list_conflicts(false).unwrap().is_empty());
+    assert_eq!(reopened.list_conflicts(true).unwrap().len(), 1);
+
+    assert!(reopened.is_drive_quota_paused(None).unwrap());
+    assert!(reopened.is_drive_quota_paused(Some("sd_eng")).unwrap());
+    assert!(reopened.clear_drive_quota_paused(None).unwrap());
+    assert!(!reopened.is_drive_quota_paused(None).unwrap());
+    assert_eq!(reopened.list_quota_pauses().unwrap().len(), 1);
+    let q = reopened.get_cached_storage_quota().unwrap().unwrap();
+    assert!(q.is_exhausted());
+}
+
+#[test]
+fn test_plan_sync_v3_downloads_previously_trashed_file_when_restored_remotely() {
+    let base_trashed = DriveFile::regular("f_restored", "Archive.txt", "h1").with_trashed(true);
+    let remote_live = DriveFile::regular("f_restored", "Archive.txt", "h1").with_trashed(false);
+
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: vec![base_trashed],
+        local: vec![],
+        remote: vec![remote_live],
+        shared_drives: vec![],
+        config: SyncPlanConfig::default(),
+    })
+    .unwrap();
+
+    assert!(plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, SyncAction::Download { file_id, .. } if file_id == "f_restored")));
+    assert!(!plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, SyncAction::TrashRemote { .. })));
+}
+
+#[test]
+fn test_doctor_repair_orphan_parts_shortcut_cycles_and_prometheus_metrics() {
+    use gdrive_desktop_core::{
+        collect_sync_status, render_prometheus_metrics, run_doctor, MetricsCounters,
+        MetricsHttpServer, ResumableDownloadSession, StorageQuota,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("sync_root");
+    std::fs::create_dir_all(&root).unwrap();
+    let db_path = root.join(".gdrive-sync.db");
+    let orphan_part = root.join(".Ghost.bin.gdrive.part");
+    std::fs::write(&orphan_part, b"partial-bytes").unwrap();
+
+    let mut db = SyncDb::open(&db_path).unwrap();
+    db.set_account_id("ops@example.com").unwrap();
+    db.set_cached_storage_quota(&StorageQuota {
+        limit: Some(10_000),
+        usage: 2_500,
+        usage_in_drive: 2_000,
+        usage_in_drive_trash: 500,
+    })
+    .unwrap();
+    db.upsert_download_session(&ResumableDownloadSession {
+        file_id: "stale_dl".into(),
+        part_path: root
+            .join(".missing.gdrive.part")
+            .to_string_lossy()
+            .to_string(),
+        dest_path: root.join("missing.bin").to_string_lossy().to_string(),
+        expected_size: 100,
+        downloaded_bytes: 50,
+        expected_version: Some(1),
+        expected_md5: None,
+        expected_sha256: None,
+    })
+    .unwrap();
+
+    let items = vec![
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("dup_1", "Report.pdf", "m1").with_size(100),
+            Some("Report.pdf".into()),
+            10,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("dup_2", "Report.pdf", "m2").with_size(200),
+            Some("Report (dup_2).pdf".into()),
+            11,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::shortcut("sc_a", "LoopA", "sc_b", None),
+            Some("LoopA".into()),
+            12,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::shortcut("sc_b", "LoopB", "sc_a", None),
+            Some("LoopB".into()),
+            13,
+            None,
+        ),
+    ];
+    db.upsert_items_tx(&items).unwrap();
+
+    let audit = run_doctor(&root, Some(".gdrive-sync.db"), &mut db, false).unwrap();
+    assert!(!audit.healthy);
+    assert_eq!(audit.sqlite_integrity, "ok");
+    assert_eq!(audit.orphan_part_files, vec![".Ghost.bin.gdrive.part"]);
+    assert_eq!(audit.shortcut_cycles.len(), 2);
+    assert_eq!(audit.duplicate_name_groups.len(), 1);
+    assert!(audit.tree_bijective);
+
+    let repaired = run_doctor(&root, Some(".gdrive-sync.db"), &mut db, true).unwrap();
+    assert!(repaired.orphan_part_files.is_empty());
+    assert_eq!(
+        repaired.orphan_parts_repaired,
+        vec![".Ghost.bin.gdrive.part"]
+    );
+    assert_eq!(repaired.stale_download_sessions_repaired, vec!["stale_dl"]);
+    assert!(!orphan_part.exists());
+
+    let status = collect_sync_status(&root, &db_path, &mut db, None).unwrap();
+    assert_eq!(status.account_id.as_deref(), Some("ops@example.com"));
+    assert_eq!(status.active_files, 4);
+
+    let metrics = render_prometheus_metrics(
+        &status,
+        &MetricsCounters {
+            sync_cycles_total: 7,
+            uploads_total: 3,
+            downloads_total: 4,
+            retries_total: 1,
+            token_refreshes_total: 1,
+            quota_pauses_total: 0,
+        },
+    );
+    assert!(metrics.contains("gdrive_desktop_items_total{state=\"active_files\"} 4"));
+    assert!(metrics.contains("gdrive_desktop_quota_bytes{kind=\"limit\"} 10000"));
+    assert!(metrics.contains("gdrive_desktop_sync_cycles_total 7"));
+
+    let server = MetricsHttpServer::start("127.0.0.1:0", metrics.clone(), Some(1)).unwrap();
+    let resp = ureq::get(&server.metrics_url()).call().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp
+        .header("Content-Type")
+        .unwrap_or("")
+        .contains("text/plain"));
+    let body = resp.into_string().unwrap();
+    assert_eq!(body, metrics);
+    server.wait();
+}

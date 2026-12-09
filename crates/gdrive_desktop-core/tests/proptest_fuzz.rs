@@ -993,4 +993,188 @@ proptest! {
         prop_assert_eq!(d1, d2);
         prop_assert!(d1.as_millis() <= u128::from(cap));
     }
+
+    #[test]
+    fn fuzz_quota_and_permission_classifiers_mutually_exclusive(
+        status in prop_oneof![Just(200u16), Just(400), Just(401), Just(403), Just(404), Just(410), Just(429), Just(500), Just(503)],
+        reason in prop_oneof![
+            Just("storageQuotaExceeded"),
+            Just("teamDriveFileLimitExceeded"),
+            Just("userRateLimitExceeded"),
+            Just("rateLimitExceeded"),
+            Just("insufficientFilePermissions"),
+            Just("forbidden"),
+            Just("invalidPageToken"),
+        ],
+        noise in "[a-zA-Z0-9 _:-]{0,32}",
+    ) {
+        use gdrive_desktop_core::{
+            classify_quota_exceeded_error, is_permission_denied_error, is_quota_exceeded_error,
+            is_retryable_status, GDriveError,
+        };
+
+        let body = format!("{{\"error\":{{\"reason\":\"{reason}\",\"detail\":\"{noise}\"}}}}");
+        let is_quota = classify_quota_exceeded_error(status, &body).is_some();
+        let is_retry = is_retryable_status(status, &body);
+        let http_err = GDriveError::Http {
+            status: Some(status),
+            message: body,
+        };
+        let is_perm = is_permission_denied_error(&http_err);
+        let err_quota = is_quota_exceeded_error(&http_err);
+
+        prop_assert_eq!(is_quota, err_quota);
+        // Quota errors MUST NEVER be retried in a loop OR misclassified as read-only permission errors!
+        if is_quota {
+            prop_assert!(!is_retry, "quota error must never be retried");
+            prop_assert!(!is_perm, "quota error must never be misclassified as permission denied");
+        }
+        // Retryable rate limits MUST NEVER be misclassified as permission denied!
+        if is_retry {
+            prop_assert!(!is_perm);
+        }
+    }
+
+    #[test]
+    fn fuzz_revision_and_storage_quota_serde_string_or_int(
+        limit in prop::option::of(0u64..100_000_000_000),
+        usage in 0u64..100_000_000_000,
+        trash in 0u64..10_000_000_000,
+        rev_size in 0u64..10_000_000_000,
+        keep_forever in any::<bool>(),
+        as_string in any::<bool>(),
+    ) {
+        use gdrive_desktop_core::{AboutInfo, DriveRevision};
+
+        let limit_val = match (limit, as_string) {
+            (Some(l), true) => serde_json::Value::String(l.to_string()),
+            (Some(l), false) => serde_json::Value::from(l),
+            (None, _) => serde_json::Value::Null,
+        };
+        let usage_val = if as_string {
+            serde_json::Value::String(usage.to_string())
+        } else {
+            serde_json::Value::from(usage)
+        };
+        let about_json = serde_json::json!({
+            "storageQuota": {
+                "limit": limit_val,
+                "usage": usage_val,
+                "usageInDrive": usage,
+                "usageInDriveTrash": trash.to_string(),
+            }
+        });
+        let about: AboutInfo = serde_json::from_value(about_json).expect("valid AboutInfo");
+        prop_assert_eq!(about.storage_quota.limit, limit);
+        prop_assert_eq!(about.storage_quota.usage, usage);
+        prop_assert_eq!(about.storage_quota.usage_in_drive_trash, trash);
+        prop_assert_eq!(
+            about.storage_quota.is_exhausted(),
+            limit.is_some_and(|l| usage >= l)
+        );
+
+        let rev_json = serde_json::json!({
+            "id": "rev_1",
+            "mimeType": "application/octet-stream",
+            "modifiedTime": "2026-01-01T00:00:00Z",
+            "keepForever": keep_forever,
+            "size": if as_string { serde_json::Value::String(rev_size.to_string()) } else { serde_json::Value::from(rev_size) }
+        });
+        let rev: DriveRevision = serde_json::from_value(rev_json).expect("valid DriveRevision");
+        prop_assert_eq!(rev.size, rev_size);
+        prop_assert_eq!(rev.keep_forever, keep_forever);
+    }
+
+    #[test]
+    fn fuzz_prometheus_label_escaping_never_breaks_line_format(
+        raw_label in ".*",
+        active_files in 0usize..5000,
+        conflicts in 0usize..100,
+    ) {
+        use gdrive_desktop_core::{
+            escape_prometheus_label, render_prometheus_metrics, CacheUsageSummary,
+            DriveScopeStatus, MetricsCounters, SharedDriveStatus, SyncStatusReport,
+        };
+
+        let escaped = escape_prometheus_label(&raw_label);
+        prop_assert!(!escaped.contains('\n'));
+        prop_assert!(!escaped.contains('\r'));
+
+        let status = SyncStatusReport {
+            account_id: Some("fuzz@example.com".into()),
+            local_root: "/tmp/fuzz".into(),
+            db_path: "/tmp/fuzz.db".into(),
+            journal_mode: "wal".into(),
+            total_items: active_files,
+            active_files,
+            active_folders: 0,
+            trashed_items: 0,
+            my_drive: DriveScopeStatus {
+                drive_key: "my_drive".into(),
+                page_token: Some("1".into()),
+                active_items: active_files,
+                quota_paused: false,
+                quota_pause_reason: None,
+            },
+            shared_drives: vec![SharedDriveStatus {
+                drive_id: raw_label.clone(),
+                name: "Drive".into(),
+                role: None,
+                page_token: None,
+                active_items: 0,
+                quota_paused: true,
+                quota_pause_reason: Some("teamDriveFileLimitExceeded".into()),
+            }],
+            storage_quota: None,
+            cache_residency: CacheUsageSummary::default(),
+            pending_uploads: 0,
+            pending_upload_sessions: 0,
+            pending_downloads: 0,
+            unresolved_conflicts: conflicts,
+            conflicts: vec![],
+            quota_pauses: vec![],
+            audit_events_count: 0,
+        };
+
+        let text1 = render_prometheus_metrics(&status, &MetricsCounters::default());
+        let text2 = render_prometheus_metrics(&status, &MetricsCounters::default());
+        prop_assert_eq!(&text1, &text2);
+        // Every non-comment line must contain a space separating metric+labels from its numeric value!
+        for line in text1.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (_, val) = line.rsplit_once(' ').expect("metric line has value");
+            prop_assert!(val.parse::<u64>().is_ok(), "non-numeric metric value: {line}");
+        }
+    }
+
+    #[test]
+    fn fuzz_remote_untrash_never_re_trashes_restored_file(
+        file_id in "[a-z0-9_]{2,12}",
+        name in "[a-zA-Z0-9_-]{1,16}\\.txt",
+        md5 in "[a-f0-9]{8,16}",
+    ) {
+        let base = DriveFile::regular(&file_id, &name, &md5).with_trashed(true);
+        let remote = DriveFile::regular(&file_id, &name, &md5).with_trashed(false);
+        let plan = plan_sync_v3(&SyncSnapshot {
+            baseline: vec![base],
+            local: vec![],
+            remote: vec![remote],
+            shared_drives: vec![],
+            config: SyncPlanConfig::default(),
+        })
+        .expect("untrash sync plan");
+
+        let has_download = plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::Download { file_id: fid, .. } if fid == &file_id));
+        let has_trash_remote = plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::TrashRemote { .. }));
+        prop_assert!(has_download);
+        prop_assert!(!has_trash_remote);
+    }
 }

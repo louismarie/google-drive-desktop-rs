@@ -1,0 +1,12 @@
+{
+  "kind": "revisions_point_in_time_restore",
+  "file_name": "Ledger.csv",
+  "versions": [
+    "id,amount\n1,100\n",
+    "id,amount\n1,250\n",
+    "id,amount\n1,999\n"
+  ],
+  "restore_revision_id": "rev_1",
+  "dirty_local_edit": null,
+  "push_to_remote": true
+}

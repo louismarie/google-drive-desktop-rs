@@ -1,0 +1,11 @@
+{
+  "kind": "revisions_point_in_time_restore",
+  "file_name": "Proposal.md",
+  "versions": [
+    "# Proposal v1\nOriginal baseline.",
+    "# Proposal v2\nExpanded budget."
+  ],
+  "restore_revision_id": "rev_1",
+  "dirty_local_edit": "# Proposal DIRTY\nUnsynced work-in-progress that MUST NOT BE LOST!",
+  "push_to_remote": true
+}

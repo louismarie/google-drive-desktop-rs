@@ -1,0 +1,9 @@
+{
+  "kind": "conflict_resolver_strategy",
+  "strategy": "keep-local",
+  "file_name": "Spec.md",
+  "initial_content": "v1-spec",
+  "local_content": "v2-local-survived-remote-trash",
+  "remote_content": "v1-spec",
+  "remote_trash": true
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "quota_team_drive_file_limit_isolation",
+  "shared_drive_id": "sd_limited",
+  "shared_drive_name": "LimitedTeam",
+  "max_files": 1,
+  "my_drive_upload_payload": "my-drive-continues-unaffected"
+}
