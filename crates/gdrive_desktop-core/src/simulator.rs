@@ -628,6 +628,9 @@ impl SyncSimulator {
                     client.local_files.insert(remote.id.clone(), remote);
                 }
             }
+            SyncAction::AuditReadOnly { .. } => {
+                // Read-only audit action is non-mutating on remote state.
+            }
         }
         Ok(())
     }

@@ -226,10 +226,23 @@ impl DriveHttpClient {
             url.push_str(&format!("&pageSize={}", ps.max(1)));
         }
 
-        let resp = self.send_with_retry(|| {
+        let resp = match self.send_with_retry(|| {
             let req = self.with_auth(self.agent.get(&url));
             req.call().map_err(Box::new)
-        })?;
+        }) {
+            Ok(resp) => resp,
+            Err(GDriveError::Http {
+                status: Some(code),
+                message,
+            }) if is_expired_page_token_error(code, &message) => {
+                return Err(GDriveError::PageTokenExpired {
+                    drive_id: drive_id.map(str::to_string),
+                    status: code,
+                    message,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         read_json_response(resp)
     }
 
@@ -798,6 +811,9 @@ impl DriveHttpClient {
 
 /// Returns `true` for Drive API v3 retryable statuses: `403 userRateLimitExceeded`/`rateLimitExceeded`,
 /// `429`, and `500..=599`.
+///
+/// Crucially returns `false` for `403 insufficientFilePermissions` / `forbidden` and `410`/`400`
+/// so permission errors and expired tokens NEVER enter an infinite retry loop.
 pub fn is_retryable_status(status: u16, body: &str) -> bool {
     if status == 429 || (500..=599).contains(&status) {
         return true;
@@ -806,6 +822,35 @@ pub fn is_retryable_status(status: u16, body: &str) -> bool {
         return body.contains("userRateLimitExceeded") || body.contains("rateLimitExceeded");
     }
     false
+}
+
+/// Returns `true` when Drive API v3 rejects a `changes.list` `pageToken` as expired or invalid
+/// (`410 Gone`, or `400 Bad Request` with `invalidPageToken` / `Invalid Value` / `pageToken`).
+pub fn is_expired_page_token_error(status: u16, body: &str) -> bool {
+    if status == 410 {
+        return true;
+    }
+    if status == 400 {
+        let lower = body.to_ascii_lowercase();
+        return lower.contains("invalidpagetoken")
+            || lower.contains("invalid pagetoken")
+            || lower.contains("pagetoken")
+            || lower.contains("invalid value")
+            || lower.contains("expired");
+    }
+    false
+}
+
+/// Returns `true` when an HTTP error represents a non-retryable Drive v3 permission denial (`403`).
+pub fn is_permission_denied_error(err: &GDriveError) -> bool {
+    match err {
+        GDriveError::PermissionDenied { .. } => true,
+        GDriveError::Http {
+            status: Some(403),
+            message,
+        } => !is_retryable_status(403, message),
+        _ => false,
+    }
 }
 
 /// Computes bounded exponential backoff (`initial_ms * 2^attempt`, capped by `max_ms`).

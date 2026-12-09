@@ -1,5 +1,5 @@
 use crate::error::GDriveError;
-use crate::model::{DriveFile, SharedDrive, ShortcutDetails};
+use crate::model::{DriveFile, FileCapabilities, SharedDrive, SharedDriveRole, ShortcutDetails};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,6 +32,22 @@ pub struct DbItemRecord {
     pub shortcut_target_mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<FileCapabilities>,
+}
+
+/// Structured audit event persisted in SQLite WAL (read-only Shared Drive violations,
+/// expired `pageToken` full resync recoveries, skipped symlinks/FIFOs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub timestamp_ns: i64,
+    pub event_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    pub detail: String,
 }
 
 impl DbItemRecord {
@@ -59,6 +75,7 @@ impl DbItemRecord {
                 .as_ref()
                 .and_then(|s| s.target_mime_type.clone()),
             placeholder_mode,
+            capabilities: file.capabilities,
         }
     }
 
@@ -79,6 +96,7 @@ impl DbItemRecord {
             trashed: self.trashed,
             drive_id: self.drive_id.clone(),
             shortcut_details,
+            capabilities: self.capabilities,
         }
     }
 }
@@ -157,7 +175,9 @@ impl SyncDb {
 
             CREATE TABLE IF NOT EXISTS shared_drives (
                 drive_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL
+                name TEXT NOT NULL,
+                role TEXT,
+                capabilities_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS items (
@@ -173,7 +193,8 @@ impl SyncDb {
                 trashed INTEGER NOT NULL DEFAULT 0,
                 shortcut_target_id TEXT,
                 shortcut_target_mime TEXT,
-                placeholder_mode TEXT
+                placeholder_mode TEXT,
+                capabilities_json TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_parent
@@ -197,8 +218,21 @@ impl SyncDb {
 
             CREATE INDEX IF NOT EXISTS idx_resumable_local_path
                 ON resumable_uploads (local_path);
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ns INTEGER NOT NULL,
+                event_kind TEXT NOT NULL,
+                file_id TEXT,
+                local_path TEXT,
+                detail TEXT NOT NULL
+            );
             ",
         )?;
+        // Non-destructive migrations for pre-v0.3 SQLite DBs.
+        ensure_column(&self.conn, "items", "capabilities_json", "TEXT")?;
+        ensure_column(&self.conn, "shared_drives", "role", "TEXT")?;
+        ensure_column(&self.conn, "shared_drives", "capabilities_json", "TEXT")?;
         Ok(())
     }
 
@@ -264,23 +298,67 @@ impl SyncDb {
 
     /// Inserts or updates a Shared Drive record.
     pub fn upsert_shared_drive(&mut self, drive: &SharedDrive) -> Result<(), GDriveError> {
+        let role_str = drive.role.map(SharedDriveRole::as_str);
+        let caps_json = drive
+            .capabilities
+            .map(|c| serde_json::to_string(&c))
+            .transpose()?;
         self.conn.execute(
-            "INSERT INTO shared_drives (drive_id, name) VALUES (?1, ?2)
-             ON CONFLICT(drive_id) DO UPDATE SET name = excluded.name",
-            params![drive.id, drive.name],
+            "INSERT INTO shared_drives (drive_id, name, role, capabilities_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(drive_id) DO UPDATE SET
+                name = excluded.name,
+                role = excluded.role,
+                capabilities_json = excluded.capabilities_json",
+            params![drive.id, drive.name, role_str, caps_json],
         )?;
         Ok(())
     }
 
     /// Lists all persisted Shared Drives in deterministic `drive_id` order.
     pub fn list_shared_drives(&self) -> Result<Vec<SharedDrive>, GDriveError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT drive_id, name FROM shared_drives ORDER BY drive_id ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, name, role, capabilities_json FROM shared_drives ORDER BY drive_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_shared_drive)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Appends a structured audit log entry (read-only violation, 410 resync recovery, etc.).
+    pub fn append_audit_event(
+        &mut self,
+        event_kind: &str,
+        file_id: Option<&str>,
+        local_path: Option<&str>,
+        detail: &str,
+    ) -> Result<i64, GDriveError> {
+        let now = now_ns();
+        self.conn.execute(
+            "INSERT INTO audit_log (timestamp_ns, event_kind, file_id, local_path, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now, event_kind, file_id, local_path, detail],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Lists persisted audit log entries in chronological insertion order (`id ASC`).
+    pub fn list_audit_events(&self) -> Result<Vec<AuditLogEntry>, GDriveError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp_ns, event_kind, file_id, local_path, detail
+             FROM audit_log ORDER BY id ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok(SharedDrive {
+            Ok(AuditLogEntry {
                 id: row.get(0)?,
-                name: row.get(1)?,
+                timestamp_ns: row.get(1)?,
+                event_kind: row.get(2)?,
+                file_id: row.get(3)?,
+                local_path: row.get(4)?,
+                detail: row.get(5)?,
             })
         })?;
         let mut out = Vec::new();
@@ -333,9 +411,15 @@ impl SyncDb {
 
         tx.execute("DELETE FROM shared_drives", [])?;
         for sd in shared_drives {
+            let role_str = sd.role.map(SharedDriveRole::as_str);
+            let caps_json = sd
+                .capabilities
+                .map(|c| serde_json::to_string(&c))
+                .transpose()?;
             tx.execute(
-                "INSERT INTO shared_drives (drive_id, name) VALUES (?1, ?2)",
-                params![sd.id, sd.name],
+                "INSERT INTO shared_drives (drive_id, name, role, capabilities_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![sd.id, sd.name, role_str, caps_json],
             )?;
         }
 
@@ -365,7 +449,8 @@ impl SyncDb {
             .query_row(
                 "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
                         mime_type, md5_checksum, size, mtime_ns, trashed,
-                        shortcut_target_id, shortcut_target_mime, placeholder_mode
+                        shortcut_target_id, shortcut_target_mime, placeholder_mode,
+                        capabilities_json
                  FROM items WHERE file_id = ?1",
                 params![file_id],
                 row_to_item,
@@ -384,7 +469,8 @@ impl SyncDb {
             .query_row(
                 "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
                         mime_type, md5_checksum, size, mtime_ns, trashed,
-                        shortcut_target_id, shortcut_target_mime, placeholder_mode
+                        shortcut_target_id, shortcut_target_mime, placeholder_mode,
+                        capabilities_json
                  FROM items WHERE local_rel_path = ?1 AND trashed = 0
                  ORDER BY file_id ASC LIMIT 1",
                 params![local_rel_path],
@@ -407,7 +493,8 @@ impl SyncDb {
         let mut stmt = self.conn.prepare(
             "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
                     mime_type, md5_checksum, size, mtime_ns, trashed,
-                    shortcut_target_id, shortcut_target_mime, placeholder_mode
+                    shortcut_target_id, shortcut_target_mime, placeholder_mode,
+                    capabilities_json
              FROM items ORDER BY file_id ASC",
         )?;
         let rows = stmt.query_map([], row_to_item)?;
@@ -545,15 +632,40 @@ pub fn drive_token_key(drive_id: Option<&str>) -> &str {
     }
 }
 
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_type: &str,
+) -> Result<(), GDriveError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in cols {
+        if col? == column {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+        [],
+    )?;
+    Ok(())
+}
+
 fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), GDriveError> {
     let size_i64 = i64::try_from(item.size).unwrap_or(i64::MAX);
     let trashed_i64 = i64::from(item.trashed);
-    conn.execute(
+    let caps_json = item
+        .capabilities
+        .map(|c| serde_json::to_string(&c))
+        .transpose()?;
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO items (
             file_id, parent_id, drive_id, remote_name, local_rel_path,
             mime_type, md5_checksum, size, mtime_ns, trashed,
-            shortcut_target_id, shortcut_target_mime, placeholder_mode
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            shortcut_target_id, shortcut_target_mime, placeholder_mode,
+            capabilities_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(file_id) DO UPDATE SET
             parent_id = excluded.parent_id,
             drive_id = excluded.drive_id,
@@ -566,29 +678,53 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
             trashed = excluded.trashed,
             shortcut_target_id = excluded.shortcut_target_id,
             shortcut_target_mime = excluded.shortcut_target_mime,
-            placeholder_mode = excluded.placeholder_mode",
-        params![
-            item.file_id,
-            item.parent_id,
-            item.drive_id,
-            item.remote_name,
-            item.local_rel_path,
-            item.mime_type,
-            item.md5_checksum,
-            size_i64,
-            item.mtime_ns,
-            trashed_i64,
-            item.shortcut_target_id,
-            item.shortcut_target_mime,
-            item.placeholder_mode
-        ],
+            placeholder_mode = excluded.placeholder_mode,
+            capabilities_json = excluded.capabilities_json",
     )?;
+    stmt.execute(params![
+        item.file_id,
+        item.parent_id,
+        item.drive_id,
+        item.remote_name,
+        item.local_rel_path,
+        item.mime_type,
+        item.md5_checksum,
+        size_i64,
+        item.mtime_ns,
+        trashed_i64,
+        item.shortcut_target_id,
+        item.shortcut_target_mime,
+        item.placeholder_mode,
+        caps_json
+    ])?;
     Ok(())
+}
+
+fn row_to_shared_drive(row: &rusqlite::Row<'_>) -> rusqlite::Result<SharedDrive> {
+    let role_raw: Option<String> = row.get(2)?;
+    let caps_raw: Option<String> = row.get(3)?;
+    let role = role_raw.and_then(|s| match s.as_str() {
+        "reader" => Some(SharedDriveRole::Reader),
+        "commenter" => Some(SharedDriveRole::Commenter),
+        "writer" => Some(SharedDriveRole::Writer),
+        "fileOrganizer" => Some(SharedDriveRole::FileOrganizer),
+        "organizer" => Some(SharedDriveRole::Organizer),
+        _ => None,
+    });
+    let capabilities = caps_raw.and_then(|raw| serde_json::from_str::<FileCapabilities>(&raw).ok());
+    Ok(SharedDrive {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        role,
+        capabilities,
+    })
 }
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
     let size_i64: i64 = row.get(7)?;
     let trashed_i64: i64 = row.get(9)?;
+    let caps_raw: Option<String> = row.get(13)?;
+    let capabilities = caps_raw.and_then(|raw| serde_json::from_str::<FileCapabilities>(&raw).ok());
     Ok(DbItemRecord {
         file_id: row.get(0)?,
         parent_id: row.get(1)?,
@@ -603,6 +739,7 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
         shortcut_target_id: row.get(10)?,
         shortcut_target_mime: row.get(11)?,
         placeholder_mode: row.get(12)?,
+        capabilities,
     })
 }
 

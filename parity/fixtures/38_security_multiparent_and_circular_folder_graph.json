@@ -1,0 +1,29 @@
+{
+  "kind": "tree_materialize",
+  "shared_drives": [
+    {"id": "sd_eng", "name": "Engineering"}
+  ],
+  "files": [
+    {"id": "d_trash", "name": "OldFolder", "mimeType": "application/vnd.google-apps.folder", "trashed": true},
+    {"id": "d_live", "name": "ActiveFolder", "mimeType": "application/vnd.google-apps.folder"},
+    {"id": "f_multi", "name": "SharedDoc.txt", "parents": ["d_trash", "d_live"], "md5Checksum": "m1"},
+    {"id": "d_self", "name": "SelfLoop", "mimeType": "application/vnd.google-apps.folder", "parents": ["d_self"]},
+    {"id": "c1", "name": "RingA", "mimeType": "application/vnd.google-apps.folder", "parents": ["c3"]},
+    {"id": "c2", "name": "RingB", "mimeType": "application/vnd.google-apps.folder", "parents": ["c1"]},
+    {"id": "c3", "name": "RingC", "mimeType": "application/vnd.google-apps.folder", "parents": ["c2"]},
+    {"id": "f_cross", "name": "CrossParent.txt", "driveId": "sd_eng", "parents": ["d_live", "sd_eng"], "md5Checksum": "m2"}
+  ],
+  "expected_paths": {
+    "c1": "My Drive/RingA",
+    "c2": "My Drive/RingA/RingB",
+    "c3": "My Drive/RingA/RingB/RingC",
+    "d_live": "My Drive/ActiveFolder",
+    "d_self": "My Drive/SelfLoop",
+    "f_cross": "Shared Drives/Engineering/CrossParent.txt",
+    "f_multi": "My Drive/ActiveFolder/SharedDoc.txt"
+  },
+  "expected_parent_cycles": [
+    ["c1", "c3", "c2", "c1"],
+    ["d_self", "d_self"]
+  ]
+}

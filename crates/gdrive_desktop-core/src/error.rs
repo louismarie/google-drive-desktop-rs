@@ -10,6 +10,28 @@ pub enum GDriveError {
     InvalidChangeToken,
 
     #[error(
+        "change page token expired or invalid (status={status}, drive={drive_id:?}): {message}"
+    )]
+    PageTokenExpired {
+        drive_id: Option<String>,
+        status: u16,
+        message: String,
+    },
+
+    #[error("permission denied for {operation} on fileId {file_id}: {message}")]
+    PermissionDenied {
+        file_id: String,
+        operation: String,
+        message: String,
+    },
+
+    #[error("path traversal or unsafe path rejected: {path:?}")]
+    PathTraversal { path: String },
+
+    #[error("filesystem watcher error: {0}")]
+    Watch(String),
+
+    #[error(
         "invalid resumable upload chunk size {0}: must be a positive multiple of 262144 bytes"
     )]
     InvalidChunkSize(u64),

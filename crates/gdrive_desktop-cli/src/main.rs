@@ -2,15 +2,17 @@
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
-    md5_hex, plan_sync_v3, ChangeListPage, DiskSyncClient, DriveFile, DriveHttpClient,
-    DriveHttpConfig, DriveTree, MaterializedTree, RootMode, SharedDrive, ShortcutResolution,
-    SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig, WorkspacePolicy,
-    MIME_OCTET_STREAM,
+    md5_hex, plan_sync_v3, safe_walk_disk_entries, ChangeListPage, DiskSyncClient, DriveFile,
+    DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, RootMode, SharedDrive,
+    ShortcutResolution, SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig,
+    WatchConfig, WatchDaemon, WorkspacePolicy, MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 const STATE_FILE: &str = ".gdrive-state.json";
 const REMOTE_META_FILE: &str = ".gdrive-remote-meta.json";
@@ -81,6 +83,45 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
         /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a continuous filesystem watch + remote poll sync daemon against Drive API v3
+    Watch {
+        /// Local sync root directory to watch recursively
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL (e.g. https://www.googleapis.com or http://127.0.0.1:PORT)
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Export Google Workspace files as Office/PDF extensions instead of .gdoc/.gsheet stubs
+        #[arg(long)]
+        export_office: bool,
+        /// Burst debounce delay in milliseconds before syncing local edits
+        #[arg(long, default_value_t = 200)]
+        debounce_ms: u64,
+        /// Maximum batch wait in milliseconds under continuous local writes
+        #[arg(long, default_value_t = 1500)]
+        max_batch_wait_ms: u64,
+        /// Remote Drive changes.list poll interval in milliseconds
+        #[arg(long, default_value_t = 5000)]
+        poll_interval_ms: u64,
+        /// Force deterministic PollWatcher fallback instead of OS native watcher
+        #[arg(long)]
+        poll_fallback: bool,
+        /// Optional maximum number of sync cycles before graceful shutdown
+        #[arg(long)]
+        max_cycles: Option<usize>,
+        /// Optional maximum runtime in milliseconds before graceful shutdown
+        #[arg(long)]
+        max_duration_ms: Option<u64>,
+        /// Emit machine-readable JSON summary report on exit
         #[arg(long)]
         json: bool,
     },
@@ -178,9 +219,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err("specify either `--mock-remote <DIR>` or `--drive-url <URL>`".into())
             }
         }
+        Some(Command::Watch {
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            export_office,
+            debounce_ms,
+            max_batch_wait_ms,
+            poll_interval_ms,
+            poll_fallback,
+            max_cycles,
+            max_duration_ms,
+            json,
+        }) => cmd_watch(WatchCmdArgs {
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            export_office,
+            debounce_ms,
+            max_batch_wait_ms,
+            poll_interval_ms,
+            poll_fallback,
+            max_cycles,
+            max_duration_ms,
+            json,
+        }),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, or `sync` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, or `watch` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -308,6 +376,69 @@ struct RemoteScan {
 struct LocalScan {
     files: Vec<DriveFile>,
     id_to_rel: BTreeMap<String, String>,
+}
+
+struct WatchCmdArgs {
+    local: PathBuf,
+    drive_url: String,
+    db: Option<PathBuf>,
+    bearer_token: Option<String>,
+    export_office: bool,
+    debounce_ms: u64,
+    max_batch_wait_ms: u64,
+    poll_interval_ms: u64,
+    poll_fallback: bool,
+    max_cycles: Option<usize>,
+    max_duration_ms: Option<u64>,
+    json: bool,
+}
+
+fn cmd_watch(args: WatchCmdArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut http_cfg = DriveHttpConfig::with_base_url(args.drive_url);
+    http_cfg.access_token = args.bearer_token;
+    let http = DriveHttpClient::new(http_cfg)?;
+
+    let mut plan_cfg = SyncPlanConfig::default();
+    if args.export_office {
+        plan_cfg.tree_config.workspace_policy = WorkspacePolicy::office_export();
+    }
+
+    let resolved_db = args
+        .db
+        .unwrap_or_else(|| args.local.join(".gdrive-sync.db"));
+    let client = DiskSyncClient::open(&args.local, &resolved_db, http, plan_cfg)?;
+    let watch_cfg = WatchConfig {
+        debounce_ms: args.debounce_ms,
+        max_batch_wait_ms: args.max_batch_wait_ms,
+        remote_poll_interval_ms: args.poll_interval_ms,
+        use_poll_fallback: args.poll_fallback,
+        max_sync_cycles: args.max_cycles,
+        max_duration_ms: args.max_duration_ms,
+        ..WatchConfig::default()
+    };
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut daemon = WatchDaemon::new(client, watch_cfg);
+    let report = daemon.run_until(stop_flag)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Watch daemon exited cleanly (backend={}, reason={}, cycles={}, local_batches={}, remote_polls={}, uploads={}, downloads={}, conflicts={}, readonly={}, resyncs={})",
+            report.watcher_backend,
+            report.shutdown_reason,
+            report.sync_cycles,
+            report.local_batches_processed,
+            report.remote_polls_processed,
+            report.total_uploads,
+            report.total_downloads,
+            report.total_conflicts_preserved,
+            report.total_readonly_violations,
+            report.total_resyncs_recovered
+        );
+    }
+    Ok(())
 }
 
 fn cmd_sync_http(
@@ -474,6 +605,7 @@ fn scan_remote_dir(
             trashed: false,
             drive_id: None,
             shortcut_details: None,
+            capabilities: None,
         });
     }
     Ok(RemoteScan {
@@ -521,48 +653,24 @@ fn scan_local_dir(
             trashed: false,
             drive_id: None,
             shortcut_details: None,
+            capabilities: None,
         });
     }
     Ok(LocalScan { files, id_to_rel })
 }
 
 fn walk_files_sorted(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut out = Vec::new();
-    walk_recursive(root, root, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
-fn walk_recursive(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == STATE_FILE
-            || name_str == REMOTE_META_FILE
-            || name_str == TRASH_DIR
-            || name_str.ends_with(".tmp")
-        {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            walk_recursive(root, &path, out)?;
-        } else if path.is_file() {
-            let rel = path.strip_prefix(root)?;
-            let posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push(posix);
-        }
-    }
-    Ok(())
+    let scanned = safe_walk_disk_entries(
+        root,
+        None,
+        &[
+            TRASH_DIR,
+            STATE_FILE,
+            REMOTE_META_FILE,
+            ".gdrive-local-copies",
+        ],
+    )?;
+    Ok(scanned.files.into_iter().collect())
 }
 
 fn deterministic_file_id(rel_path: &str) -> String {
@@ -761,7 +869,9 @@ fn apply_sync_plan_to_dirs(
                     }
                 }
             }
-            SyncAction::MoveRemote { .. } | SyncAction::ResolveShortcut { .. } => {}
+            SyncAction::MoveRemote { .. }
+            | SyncAction::ResolveShortcut { .. }
+            | SyncAction::AuditReadOnly { .. } => {}
         }
     }
     Ok(())
@@ -851,6 +961,16 @@ fn print_human_plan(plan: &SyncPlan) {
                 local_path,
                 resolution,
             } => println!("  SHORTCUT     {file_id}  {local_path} -> {resolution:?}"),
+            SyncAction::AuditReadOnly {
+                file_id,
+                local_path,
+                attempted_operation,
+                required_capability,
+                detail,
+                ..
+            } => println!(
+                "  READONLY     {file_id}  {local_path}  op={attempted_operation} missing={required_capability} ({detail})"
+            ),
         }
     }
 }

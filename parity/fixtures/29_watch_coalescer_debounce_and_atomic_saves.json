@@ -1,0 +1,31 @@
+{
+  "kind": "watch_coalescer",
+  "config": {
+    "debounce_ms": 200,
+    "max_batch_wait_ms": 1000,
+    "db_file_name": ".gdrive-sync.db"
+  },
+  "events": [
+    {"timestamp_ms": 10, "rel_path": ".Spec.md.swp", "kind": {"kind": "create"}},
+    {"timestamp_ms": 20, "rel_path": "Spec.md.tmp", "kind": {"kind": "create"}},
+    {"timestamp_ms": 30, "rel_path": "Spec.md.tmp", "kind": {"kind": "modify"}},
+    {"timestamp_ms": 40, "rel_path": "Spec.md", "kind": {"kind": "rename", "from": "Spec.md.tmp", "to": "Spec.md"}},
+    {"timestamp_ms": 45, "rel_path": "Spec.md___jb_tmp___", "kind": {"kind": "create"}},
+    {"timestamp_ms": 50, "rel_path": ".gdrive-sync.db-wal", "kind": {"kind": "modify"}},
+    {"timestamp_ms": 60, "rel_path": "ephemeral.txt", "kind": {"kind": "create"}},
+    {"timestamp_ms": 90, "rel_path": "ephemeral.txt", "kind": {"kind": "remove"}},
+    {"timestamp_ms": 400, "rel_path": "Old.txt", "kind": {"kind": "remove"}}
+  ],
+  "expected_batches": [
+    {
+      "ops": {"Spec.md": "upsert"},
+      "transient_ignored": 5,
+      "ephemeral_cancelled": 1
+    },
+    {
+      "ops": {"Old.txt": "remove"},
+      "transient_ignored": 0,
+      "ephemeral_cancelled": 0
+    }
+  ]
+}

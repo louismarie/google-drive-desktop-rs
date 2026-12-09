@@ -1,0 +1,6 @@
+{
+  "kind": "http_expired_token_resync",
+  "status": 410,
+  "scope": "my_drive",
+  "protect_dirty_local_edit": true
+}

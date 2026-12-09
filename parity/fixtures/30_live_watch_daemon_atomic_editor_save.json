@@ -1,0 +1,4 @@
+{
+  "kind": "live_watch_daemon",
+  "scenario": "atomic_editor_save"
+}

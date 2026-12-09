@@ -1,0 +1,50 @@
+{
+  "kind": "shared_drive_role_matrix",
+  "roles": [
+    {
+      "role": "reader",
+      "can_edit": false,
+      "can_delete": false,
+      "can_trash": false,
+      "can_rename": false,
+      "can_add_children": false,
+      "can_move_item_within_drive": false
+    },
+    {
+      "role": "commenter",
+      "can_edit": false,
+      "can_delete": false,
+      "can_trash": false,
+      "can_rename": false,
+      "can_add_children": false,
+      "can_move_item_within_drive": false
+    },
+    {
+      "role": "writer",
+      "can_edit": true,
+      "can_delete": false,
+      "can_trash": false,
+      "can_rename": true,
+      "can_add_children": true,
+      "can_move_item_within_drive": false
+    },
+    {
+      "role": "fileOrganizer",
+      "can_edit": true,
+      "can_delete": false,
+      "can_trash": true,
+      "can_rename": true,
+      "can_add_children": true,
+      "can_move_item_within_drive": true
+    },
+    {
+      "role": "organizer",
+      "can_edit": true,
+      "can_delete": true,
+      "can_trash": true,
+      "can_rename": true,
+      "can_add_children": true,
+      "can_move_item_within_drive": true
+    }
+  ]
+}

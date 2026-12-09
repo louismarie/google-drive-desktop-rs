@@ -1,0 +1,59 @@
+{
+  "kind": "sync_v3",
+  "snapshot": {
+    "shared_drives": [
+      {"id": "sd_reader", "name": "Policies", "role": "reader"},
+      {"id": "sd_commenter", "name": "Reviews", "role": "commenter"}
+    ],
+    "baseline": [
+      {"id": "f_edit", "name": "Handbook.pdf", "md5Checksum": "h1", "size": 512, "driveId": "sd_reader", "parents": ["sd_reader"]},
+      {"id": "f_del", "name": "Charter.pdf", "md5Checksum": "h2", "size": 512, "driveId": "sd_commenter", "parents": ["sd_commenter"]}
+    ],
+    "local": [
+      {"id": "f_edit", "name": "Handbook.pdf", "md5Checksum": "h1_dirty_edit", "size": 700, "driveId": "sd_reader", "parents": ["sd_reader"]}
+    ],
+    "remote": [
+      {"id": "f_edit", "name": "Handbook.pdf", "md5Checksum": "h1", "size": 512, "driveId": "sd_reader", "parents": ["sd_reader"]},
+      {"id": "f_del", "name": "Charter.pdf", "md5Checksum": "h2", "size": 512, "driveId": "sd_commenter", "parents": ["sd_commenter"]}
+    ]
+  },
+  "expected_actions": [
+    {
+      "action": "audit_read_only",
+      "file_id": "f_del",
+      "local_path": "Shared Drives/Reviews/Charter.pdf",
+      "attempted_operation": "trash",
+      "required_capability": "canTrash",
+      "detail": "cannot trash read-only item; restored canonical file"
+    },
+    {
+      "action": "download",
+      "file_id": "f_del",
+      "local_path": "Shared Drives/Reviews/Charter.pdf",
+      "remote_name": "Charter.pdf",
+      "mime_type": "application/octet-stream"
+    },
+    {
+      "action": "preserve_conflict_copy",
+      "file_id": "f_edit",
+      "original_name": "Handbook.pdf",
+      "conflict_copy_name": "Handbook (conflict copy f_edit).pdf",
+      "reason": "read_only_local_edit"
+    },
+    {
+      "action": "audit_read_only",
+      "file_id": "f_edit",
+      "local_path": "Shared Drives/Policies/Handbook.pdf",
+      "attempted_operation": "edit",
+      "required_capability": "canEdit",
+      "preserved_copy_name": "Handbook (conflict copy f_edit).pdf",
+      "detail": "cannot edit read-only item; preserved local copy and restored canonical file"
+    },
+    {
+      "action": "update_local",
+      "file_id": "f_edit",
+      "local_path": "Shared Drives/Policies/Handbook.pdf",
+      "remote_name": "Handbook.pdf"
+    }
+  ]
+}

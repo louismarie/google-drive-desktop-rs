@@ -1,11 +1,14 @@
 use gdrive_desktop_core::{
-    md5_hex, parse_range_next_offset, plan_resumable_upload, sanitize_filename, ChangeListPage,
-    DriveChange, DriveFile, DriveTree, Md5Hasher, RootMode, SharedDrive, ShortcutResolution, SimOp,
-    SyncPlanConfig, SyncSimulator, TreeConfig, WorkspacePolicy, MIME_FOLDER, MIME_GOOGLE_DOC,
+    effective_capabilities, is_safe_relative_posix_path, is_transient_editor_filename, md5_hex,
+    parse_range_next_offset, plan_resumable_upload, plan_sync_v3, sanitize_filename,
+    ChangeListPage, CoalescedOp, CoalescerConfig, ConflictReason, DriveChange, DriveFile,
+    DriveTree, EventCoalescer, FileCapabilities, FsEvent, FsEventKind, Md5Hasher, RootMode,
+    SharedDrive, SharedDriveRole, ShortcutResolution, SimOp, SyncAction, SyncPlanConfig,
+    SyncSimulator, SyncSnapshot, TreeConfig, WorkspacePolicy, MIME_FOLDER, MIME_GOOGLE_DOC,
     MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY,
 };
 use proptest::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn arb_filename() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -204,8 +207,8 @@ proptest! {
         export_office in any::<bool>(),
     ) {
         let mut tree = DriveTree::new();
-        tree.register_shared_drive(SharedDrive { id: "sd1".into(), name: "Eng".into() });
-        tree.register_shared_drive(SharedDrive { id: "sd2".into(), name: "Ops".into() });
+        tree.register_shared_drive(SharedDrive::new("sd1", "Eng"));
+        tree.register_shared_drive(SharedDrive::new("sd2", "Ops"));
 
         let summaries = tree.apply_change_pages(&pages).expect("valid change pages");
         prop_assert_eq!(summaries.len(), pages.len());
@@ -260,11 +263,11 @@ proptest! {
         let mut sim = SyncSimulator::new(&["c1", "c2"], SyncPlanConfig::default())
             .with_page_size(page_size);
         sim.apply_op(&SimOp::RegisterSharedDrive {
-            drive: SharedDrive { id: "sd1".into(), name: "SharedOne".into() },
+            drive: SharedDrive::new("sd1", "SharedOne"),
         })
         .expect("register sd1");
         sim.apply_op(&SimOp::RegisterSharedDrive {
-            drive: SharedDrive { id: "sd2".into(), name: "SharedTwo".into() },
+            drive: SharedDrive::new("sd2", "SharedTwo"),
         })
         .expect("register sd2");
 
@@ -365,5 +368,415 @@ proptest! {
         prop_assert_eq!(parsed, last_byte + 1);
         // Arbitrary malformed input must never panic (only Ok or Err).
         let _ = parse_range_next_offset(Some(&garbage));
+    }
+}
+
+fn arb_adversarial_name() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("../../etc/passwd".to_string()),
+        Just("..\\..\\Windows\\System32\\cmd.exe".to_string()),
+        Just("bad\0null\u{202E}name.txt".to_string()),
+        Just("CON".to_string()),
+        Just("PRN.pdf".to_string()),
+        Just("AUX .doc".to_string()),
+        Just("NUL.txt".to_string()),
+        Just("COM1".to_string()),
+        Just("LPT9.xlsx".to_string()),
+        Just("...".to_string()),
+        Just("   ".to_string()),
+        Just(format!("{}.bin", "x".repeat(310))),
+        ".{0,40}",
+    ]
+}
+
+fn arb_role() -> impl Strategy<Value = SharedDriveRole> {
+    prop_oneof![
+        Just(SharedDriveRole::Reader),
+        Just(SharedDriveRole::Commenter),
+        Just(SharedDriveRole::Writer),
+        Just(SharedDriveRole::FileOrganizer),
+        Just(SharedDriveRole::Organizer),
+    ]
+}
+
+fn arb_capabilities() -> impl Strategy<Value = FileCapabilities> {
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(can_edit, can_delete, can_trash, can_rename, can_add_children, can_move)| {
+                FileCapabilities {
+                    can_edit,
+                    can_delete,
+                    can_trash,
+                    can_rename,
+                    can_add_children,
+                    can_move_item_within_drive: can_move,
+                }
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn fuzz_adversarial_drive_v3_json_payloads_never_panic_and_stay_confined(
+        raw_items in prop::collection::vec(
+            (
+                0usize..10,
+                arb_adversarial_name(),
+                arb_mime(),
+                prop::collection::vec(0usize..10, 0..3),
+                arb_drive_id(),
+                any::<bool>(),
+            ),
+            1..12,
+        ),
+        raw_json in ".{0,80}",
+    ) {
+        // 1. Arbitrary malformed JSON must never panic when deserialized as DriveFile or ChangeListPage.
+        let _ = serde_json::from_str::<DriveFile>(&raw_json);
+        let _ = serde_json::from_str::<ChangeListPage>(&raw_json);
+
+        // 2. Build adversarial JSON DriveFile payloads with path traversal, NULs, multi-parents, cycles.
+        let mut files = Vec::new();
+        for (idx, (id_num, name, mime, parent_nums, drive_id, trashed)) in raw_items.into_iter().enumerate() {
+            let parents: Vec<String> = parent_nums.into_iter().map(|p| format!("f{p}")).collect();
+            let payload = serde_json::json!({
+                "id": format!("f{id_num}"),
+                "name": name,
+                "mimeType": mime,
+                "parents": parents,
+                "driveId": drive_id,
+                "trashed": trashed,
+                "md5Checksum": format!("m{idx}"),
+            });
+            let parsed: DriveFile = serde_json::from_value(payload).expect("valid adversarial json");
+            files.push(parsed);
+        }
+
+        let sds = vec![
+            SharedDrive::new("sd1", "../../EvilDrive"),
+            SharedDrive::new("sd2", "CON"),
+        ];
+        let tree = DriveTree::from_files(&files, &sds);
+        let mat = tree.materialize(&TreeConfig::default()).expect("materialize succeeds");
+        prop_assert!(mat.is_bijective());
+
+        // Every single materialized local path MUST be strictly confined (no .., /, \, NUL, reserved).
+        for path in mat.sorted_paths() {
+            prop_assert!(
+                is_safe_relative_posix_path(&path),
+                "unsafe materialized path leaked: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_shared_drive_capability_matrix_never_emits_unauthorized_remote_mutations(
+        role in arb_role(),
+        file_caps_opt in prop::option::of(arb_capabilities()),
+        local_edit in any::<bool>(),
+        local_rename in any::<bool>(),
+        local_move in any::<bool>(),
+        local_delete in any::<bool>(),
+        local_create_new in any::<bool>(),
+    ) {
+        let sd = SharedDrive::new("sd_test", "TeamDrive").with_role(role);
+        let mut sd_map = BTreeMap::new();
+        sd_map.insert(sd.id.clone(), sd.clone());
+
+        let folder_a = DriveFile::folder("dir_a", "FolderA")
+            .with_drive("sd_test")
+            .with_parent("sd_test");
+        let folder_b = DriveFile::folder("dir_b", "FolderB")
+            .with_drive("sd_test")
+            .with_parent("sd_test");
+        let mut base_file = DriveFile::regular("f1", "Spec.pdf", "md5_v1")
+            .with_drive("sd_test")
+            .with_parent("dir_a")
+            .with_size(128);
+        base_file.capabilities = file_caps_opt;
+
+        let eff = effective_capabilities(&base_file, &sd_map);
+        let dir_b_can_add = effective_capabilities(&folder_b, &sd_map).can_add_children;
+
+        let baseline = vec![folder_a.clone(), folder_b.clone(), base_file.clone()];
+        let remote = baseline.clone();
+        let mut local = vec![folder_a.clone(), folder_b.clone()];
+
+        if !local_delete {
+            let mut l = base_file.clone();
+            if local_edit {
+                l.md5_checksum = Some("md5_local_dirty".into());
+            }
+            if local_rename {
+                l.name = "Renamed.pdf".into();
+            }
+            if local_move {
+                l.parents = vec!["dir_b".into()];
+            }
+            local.push(l);
+        }
+        if local_create_new {
+            local.push(
+                DriveFile::regular("loc_new", "Created.txt", "md5_new")
+                    .with_drive("sd_test")
+                    .with_parent("dir_a")
+                    .with_size(64),
+            );
+        }
+
+        let plan = plan_sync_v3(&SyncSnapshot {
+            baseline,
+            local,
+            remote,
+            shared_drives: vec![sd],
+            config: SyncPlanConfig::default(),
+        })
+        .expect("plan succeeds");
+
+        for action in &plan.actions {
+            match action {
+                SyncAction::UpdateRemote { file_id, .. } if file_id == "f1" => {
+                    prop_assert!(eff.can_edit, "emitted UpdateRemote despite canEdit=false");
+                }
+                SyncAction::RenameRemote { file_id, .. } if file_id == "f1" => {
+                    prop_assert!(eff.can_rename, "emitted RenameRemote despite canRename=false");
+                }
+                SyncAction::MoveRemote { file_id, .. } if file_id == "f1" => {
+                    prop_assert!(
+                        eff.can_move_item_within_drive && dir_b_can_add,
+                        "emitted MoveRemote despite missing move/add capability"
+                    );
+                }
+                SyncAction::TrashRemote { file_id, .. } if file_id == "f1" => {
+                    prop_assert!(
+                        eff.can_trash_or_delete(),
+                        "emitted TrashRemote despite canTrash=false && canDelete=false"
+                    );
+                }
+                SyncAction::Upload { file_id, .. } if file_id == "loc_new" => {
+                    prop_assert!(
+                        role.capabilities().can_add_children,
+                        "emitted Upload into Shared Drive despite canAddChildren=false"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // If user edited a read-only file, local edit MUST be preserved (zero data loss!).
+        if !local_delete && local_edit && !eff.can_edit {
+            let preserved = plan.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    SyncAction::PreserveConflictCopy {
+                        file_id,
+                        reason: ConflictReason::ReadOnlyLocalEdit,
+                        ..
+                    } if file_id == "f1"
+                )
+            });
+            prop_assert!(preserved, "read-only local edit was not preserved");
+        }
+    }
+
+    #[test]
+    fn fuzz_expired_token_resync_reconciliation_preserves_dirty_local_edits(
+        remote_deleted in any::<bool>(),
+        remote_edited in any::<bool>(),
+        local_dirty in any::<bool>(),
+        new_remote_count in 0usize..5,
+    ) {
+        // Models a `410 Gone` full `files.list` re-enumeration reconciled against SQLite WAL baseline.
+        let base_file = DriveFile::regular("f_base", "Doc.txt", "md5_v1").with_size(64);
+        let baseline = vec![base_file.clone()];
+
+        let mut local_file = base_file.clone();
+        if local_dirty {
+            local_file.md5_checksum = Some("md5_local_dirty".into());
+        }
+        let local = vec![local_file];
+
+        let mut remote = Vec::new();
+        if !remote_deleted {
+            let mut rf = base_file;
+            if remote_edited {
+                rf.md5_checksum = Some("md5_remote_v2".into());
+            }
+            remote.push(rf);
+        }
+        for i in 0..new_remote_count {
+            remote.push(DriveFile::regular(
+                format!("f_new_{i}"),
+                format!("Added_{i}.txt"),
+                format!("md5_new_{i}"),
+            ));
+        }
+
+        let plan = plan_sync_v3(&SyncSnapshot {
+            baseline,
+            local,
+            remote,
+            shared_drives: Vec::new(),
+            config: SyncPlanConfig::default(),
+        })
+        .expect("410 resync reconciliation plan succeeds");
+
+        // Local dirty edits must NEVER be silently overwritten or trashed during 410 full resync!
+        if local_dirty {
+            let uploaded = plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, SyncAction::UpdateRemote { file_id, .. } if file_id == "f_base"));
+            let preserved = plan.actions.iter().any(|a| {
+                matches!(a, SyncAction::PreserveConflictCopy { file_id, .. } if file_id == "f_base")
+            });
+            prop_assert!(
+                uploaded || preserved,
+                "dirty local edit was silently lost during 410 resync! actions={:?}",
+                plan.actions
+            );
+            let trashed_locally = plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, SyncAction::TrashLocal { file_id, .. } if file_id == "f_base"));
+            prop_assert!(
+                !trashed_locally,
+                "dirty local edit must never be trashed during 410 resync"
+            );
+        }
+
+        // All new remote files discovered via files.list must be scheduled for Download.
+        for i in 0..new_remote_count {
+            let target = format!("f_new_{i}");
+            let scheduled = plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, SyncAction::Download { file_id, .. } if file_id == &target));
+            prop_assert!(scheduled, "new remote file {target} missing Download action");
+        }
+    }
+
+    #[test]
+    fn fuzz_watch_event_coalescer_debounce_atomic_saves_and_determinism(
+        raw_steps in prop::collection::vec(
+            (
+                0u64..400,
+                0usize..5,
+                prop_oneof![
+                    Just("real"),
+                    Just("tmp"),
+                    Just("swp"),
+                    Just("jb"),
+                    Just("atomic_save"),
+                ],
+                0usize..3,
+            ),
+            1..30,
+        ),
+        debounce_ms in 50u64..300,
+    ) {
+        let mut ts = 0u64;
+        let mut events = Vec::new();
+        let mut had_atomic_save_targets = BTreeSet::new();
+
+        for (delta, idx, kind_tag, op_code) in raw_steps {
+            ts = ts.saturating_add(delta);
+            let real_name = format!("doc_{idx}.txt");
+            match kind_tag {
+                "tmp" => events.push(FsEvent {
+                    timestamp_ms: ts,
+                    rel_path: format!("{real_name}.tmp"),
+                    kind: FsEventKind::Modify,
+                }),
+                "swp" => events.push(FsEvent {
+                    timestamp_ms: ts,
+                    rel_path: format!(".{real_name}.swp"),
+                    kind: FsEventKind::Create,
+                }),
+                "jb" => events.push(FsEvent {
+                    timestamp_ms: ts,
+                    rel_path: format!("{real_name}___jb_tmp___"),
+                    kind: FsEventKind::Create,
+                }),
+                "atomic_save" => {
+                    let tmp_name = format!("{real_name}.tmp");
+                    events.push(FsEvent {
+                        timestamp_ms: ts,
+                        rel_path: tmp_name.clone(),
+                        kind: FsEventKind::Create,
+                    });
+                    events.push(FsEvent {
+                        timestamp_ms: ts,
+                        rel_path: real_name.clone(),
+                        kind: FsEventKind::Rename {
+                            from: tmp_name,
+                            to: real_name.clone(),
+                        },
+                    });
+                    had_atomic_save_targets.insert(real_name);
+                }
+                _ => {
+                    let kind = match op_code {
+                        0 => FsEventKind::Create,
+                        1 => FsEventKind::Modify,
+                        _ => FsEventKind::Remove,
+                    };
+                    events.push(FsEvent {
+                        timestamp_ms: ts,
+                        rel_path: real_name,
+                        kind,
+                    });
+                }
+            }
+        }
+
+        let cfg = CoalescerConfig {
+            debounce_ms,
+            max_batch_wait_ms: debounce_ms.saturating_mul(4).max(1),
+            db_file_name: Some(".gdrive-sync.db".into()),
+        };
+
+        let run1 = EventCoalescer::replay_events(cfg.clone(), &events);
+        let run2 = EventCoalescer::replay_events(cfg, &events);
+
+        // 1. Strict determinism across replays.
+        prop_assert_eq!(&run1, &run2);
+
+        // 2. NO transient editor filename may EVER leak into any emitted batch!
+        let mut emitted_paths = BTreeSet::new();
+        for batch in &run1 {
+            for (path, op) in &batch.ops {
+                let fname = path.rsplit('/').next().unwrap_or(path);
+                prop_assert!(
+                    !is_transient_editor_filename(fname),
+                    "transient editor path leaked from coalescer: {path:?}"
+                );
+                if *op == CoalescedOp::Upsert {
+                    emitted_paths.insert(path.clone());
+                }
+            }
+        }
+
+        // 3. Every atomic save target was captured cleanly (unless later removed in the same batch).
+        for target in &had_atomic_save_targets {
+            let appeared = run1.iter().any(|b| b.ops.contains_key(target));
+            let removed_later = events
+                .iter()
+                .rev()
+                .any(|e| e.rel_path == *target && matches!(e.kind, FsEventKind::Remove));
+            prop_assert!(
+                appeared || removed_later,
+                "atomic save target {target:?} missing from coalescer output"
+            );
+        }
     }
 }

@@ -1,0 +1,4 @@
+{
+  "kind": "live_watch_daemon",
+  "scenario": "remote_poll_graceful_shutdown"
+}

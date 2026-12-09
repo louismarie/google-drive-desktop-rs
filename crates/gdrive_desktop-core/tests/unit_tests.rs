@@ -1,13 +1,16 @@
 use gdrive_desktop_core::{
     apply_workspace_extension, build_workspace_placeholder, compute_backoff_duration,
-    conflict_copy_name, disambiguate_local_names, is_retryable_status, md5_hex,
-    parse_range_next_offset, percent_encode, plan_drive_sync, plan_resumable_upload, plan_sync_v3,
-    render_workspace_stub, sanitize_filename, BrokenShortcutReason, ChangeListPage, ConflictReason,
-    DbItemRecord, DriveChange, DriveFile, DriveHttpClient, DriveHttpConfig, DriveItem, DriveTree,
-    ExportFormat, GDriveError, Md5Hasher, ResumableUploadSession, RootMode, SharedDrive,
-    ShortcutResolution, SimOp, SyncAction, SyncDb, SyncPlanConfig, SyncSimulator, SyncSnapshot,
-    TreeConfig, WorkspaceKind, WorkspacePolicy, WorkspaceStub, DEFAULT_CHUNK_SIZE, MIME_GOOGLE_DOC,
-    MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    confine_relative_path, conflict_copy_name, disambiguate_local_names, effective_capabilities,
+    is_expired_page_token_error, is_retryable_status, is_safe_relative_posix_path,
+    is_transient_editor_filename, md5_hex, parse_range_next_offset, percent_encode,
+    plan_drive_sync, plan_resumable_upload, plan_sync_v3, render_workspace_stub,
+    safe_walk_disk_entries, sanitize_filename, BrokenShortcutReason, ChangeListPage, CoalescedOp,
+    CoalescerConfig, ConflictReason, DbItemRecord, DriveChange, DriveFile, DriveHttpClient,
+    DriveHttpConfig, DriveItem, DriveTree, EventCoalescer, ExportFormat, FileCapabilities, FsEvent,
+    FsEventKind, GDriveError, Md5Hasher, ResumableUploadSession, RootMode, SharedDrive,
+    SharedDriveRole, ShortcutResolution, SimOp, SyncAction, SyncDb, SyncPlanConfig, SyncSimulator,
+    SyncSnapshot, TreeConfig, WorkspaceKind, WorkspacePolicy, WorkspaceStub, DEFAULT_CHUNK_SIZE,
+    MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
     MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -255,14 +258,8 @@ fn test_render_workspace_stub_is_valid_json() {
 #[test]
 fn test_shared_drives_isolation_and_same_names() {
     let sds = vec![
-        SharedDrive {
-            id: "sd_eng".into(),
-            name: "Engineering".into(),
-        },
-        SharedDrive {
-            id: "sd_fin".into(),
-            name: "Finance".into(),
-        },
+        SharedDrive::new("sd_eng", "Engineering"),
+        SharedDrive::new("sd_fin", "Finance"),
     ];
     let files = vec![
         DriveFile::regular("my1", "Budget.pdf", "m1"),
@@ -291,14 +288,8 @@ fn test_shared_drives_isolation_and_same_names() {
 #[test]
 fn test_duplicate_shared_drive_names_disambiguated() {
     let sds = vec![
-        SharedDrive {
-            id: "sd_1".into(),
-            name: "Team".into(),
-        },
-        SharedDrive {
-            id: "sd_2".into(),
-            name: "Team".into(),
-        },
+        SharedDrive::new("sd_1", "Team"),
+        SharedDrive::new("sd_2", "Team"),
     ];
     let files = vec![
         DriveFile::regular("f1", "Doc.txt", "a").with_drive("sd_1"),
@@ -317,10 +308,7 @@ fn test_duplicate_shared_drive_names_disambiguated() {
 
 #[test]
 fn test_cross_drive_parent_link_isolated_as_orphan() {
-    let sds = vec![SharedDrive {
-        id: "sd1".into(),
-        name: "Alpha".into(),
-    }];
+    let sds = vec![SharedDrive::new("sd1", "Alpha")];
     let files = vec![
         DriveFile::folder("dir_my", "Personal"),
         DriveFile::regular("f_sd", "Report.pdf", "x")
@@ -735,14 +723,8 @@ fn test_three_way_rename_and_move_tracked_by_file_id() {
 #[test]
 fn test_three_way_cross_shared_drive_move() {
     let sds = vec![
-        SharedDrive {
-            id: "sd1".into(),
-            name: "Alpha".into(),
-        },
-        SharedDrive {
-            id: "sd2".into(),
-            name: "Beta".into(),
-        },
+        SharedDrive::new("sd1", "Alpha"),
+        SharedDrive::new("sd2", "Beta"),
     ];
     let base = vec![DriveFile::regular("f1", "Asset.bin", "h1").with_drive("sd1")];
     let local = base.clone();
@@ -983,14 +965,8 @@ fn test_multiclient_crash_recovery_edit_edit_and_trash_race() {
 fn test_scale_5000_item_tree_materialization_bijective_and_deterministic() {
     let mut files = Vec::with_capacity(5000);
     let sds = vec![
-        SharedDrive {
-            id: "sd_eng".into(),
-            name: "Engineering".into(),
-        },
-        SharedDrive {
-            id: "sd_ops".into(),
-            name: "Operations".into(),
-        },
+        SharedDrive::new("sd_eng", "Engineering"),
+        SharedDrive::new("sd_ops", "Operations"),
     ];
     for d in 0..50usize {
         let drive = match d % 3 {
@@ -1177,6 +1153,7 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             shortcut_target_id: None,
             shortcut_target_mime: None,
             placeholder_mode: Some("stub".into()),
+            capabilities: None,
         };
         let sc = DbItemRecord {
             file_id: "sc_1".into(),
@@ -1192,6 +1169,7 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             shortcut_target_id: Some("f_doc_1".into()),
             shortcut_target_mime: Some(MIME_GOOGLE_DOC.into()),
             placeholder_mode: None,
+            capabilities: None,
         };
         db.upsert_items_tx(&[item.clone(), sc.clone()]).unwrap();
 
@@ -1313,4 +1291,438 @@ fn test_http_helpers_range_retry_backoff_and_config_validation() {
         DriveHttpClient::new(bad_cfg),
         Err(GDriveError::InvalidChunkSize(1000))
     ));
+}
+
+#[test]
+fn test_watch_event_coalescer_atomic_editor_saves_and_ephemeral_cancel() {
+    let cfg = CoalescerConfig {
+        debounce_ms: 200,
+        max_batch_wait_ms: 1000,
+        db_file_name: Some(".gdrive-sync.db".to_string()),
+    };
+    let events = vec![
+        // Vim / VSCode atomic save sequence: write swap & tmp, then rename tmp -> Report.md
+        FsEvent {
+            timestamp_ms: 10,
+            rel_path: ".Report.md.swp".into(),
+            kind: FsEventKind::Create,
+        },
+        FsEvent {
+            timestamp_ms: 20,
+            rel_path: "Report.md.tmp".into(),
+            kind: FsEventKind::Create,
+        },
+        FsEvent {
+            timestamp_ms: 30,
+            rel_path: "Report.md.tmp".into(),
+            kind: FsEventKind::Modify,
+        },
+        FsEvent {
+            timestamp_ms: 40,
+            rel_path: "Report.md".into(),
+            kind: FsEventKind::Rename {
+                from: "Report.md.tmp".into(),
+                to: "Report.md".into(),
+            },
+        },
+        // Internal DB WAL write must be completely ignored
+        FsEvent {
+            timestamp_ms: 45,
+            rel_path: ".gdrive-sync.db-wal".into(),
+            kind: FsEventKind::Modify,
+        },
+        // Ephemeral file created and deleted inside the same burst -> cancelled!
+        FsEvent {
+            timestamp_ms: 50,
+            rel_path: "scratch.txt".into(),
+            kind: FsEventKind::Create,
+        },
+        FsEvent {
+            timestamp_ms: 80,
+            rel_path: "scratch.txt".into(),
+            kind: FsEventKind::Remove,
+        },
+    ];
+
+    let batches = EventCoalescer::replay_events(cfg, &events);
+    assert_eq!(batches.len(), 1);
+    let b = &batches[0];
+    assert_eq!(b.ops.len(), 1);
+    assert_eq!(b.ops.get("Report.md"), Some(&CoalescedOp::Upsert));
+    assert_eq!(b.transient_ignored, 4);
+    assert_eq!(b.ephemeral_cancelled, 1);
+}
+
+#[test]
+fn test_watch_coalescer_max_batch_wait_prevents_starvation() {
+    let cfg = CoalescerConfig {
+        debounce_ms: 200,
+        max_batch_wait_ms: 500,
+        db_file_name: None,
+    };
+    // Continuous writes every 100ms (always < 200ms debounce): max_batch_wait=500ms forces flush!
+    let mut events = Vec::new();
+    for step in 0..8u64 {
+        events.push(FsEvent {
+            timestamp_ms: step * 100,
+            rel_path: "stream.log".into(),
+            kind: FsEventKind::Modify,
+        });
+    }
+    let batches = EventCoalescer::replay_events(cfg, &events);
+    assert!(
+        batches.len() >= 2,
+        "continuous burst must split via max_batch_wait_ms, got {} batch(es)",
+        batches.len()
+    );
+    assert!(batches
+        .iter()
+        .all(|b| b.ops.get("stream.log") == Some(&CoalescedOp::Upsert)));
+}
+
+#[test]
+fn test_transient_editor_filename_patterns() {
+    assert!(is_transient_editor_filename(".notes.md.swp"));
+    assert!(is_transient_editor_filename("doc.txt~"));
+    assert!(is_transient_editor_filename("4913"));
+    assert!(is_transient_editor_filename(".#main.rs"));
+    assert!(is_transient_editor_filename("#autosave.txt#"));
+    assert!(is_transient_editor_filename("~$Budget.xlsx"));
+    assert!(is_transient_editor_filename(".~lock.Spec.odt#"));
+    assert!(is_transient_editor_filename("app.rs___jb_tmp___"));
+    assert!(is_transient_editor_filename(".goutputstream-XYZ123"));
+    assert!(is_transient_editor_filename("download.crdownload"));
+    assert!(!is_transient_editor_filename("Report.pdf"));
+    assert!(!is_transient_editor_filename(".gitignore"));
+}
+
+#[test]
+fn test_shared_drive_role_capabilities_matrix() {
+    let reader = SharedDriveRole::Reader.capabilities();
+    assert!(!reader.can_edit && !reader.can_delete && !reader.can_trash && !reader.can_rename);
+    assert!(!reader.can_add_children && !reader.can_move_item_within_drive);
+
+    let commenter = SharedDriveRole::Commenter.capabilities();
+    assert_eq!(commenter, FileCapabilities::read_only());
+
+    let writer = SharedDriveRole::Writer.capabilities();
+    assert!(writer.can_edit && writer.can_rename && writer.can_add_children);
+    assert!(!writer.can_trash && !writer.can_delete && !writer.can_move_item_within_drive);
+
+    let content_mgr = SharedDriveRole::FileOrganizer.capabilities();
+    assert!(
+        content_mgr.can_edit
+            && content_mgr.can_rename
+            && content_mgr.can_add_children
+            && content_mgr.can_trash
+            && content_mgr.can_move_item_within_drive
+    );
+    assert!(!content_mgr.can_delete);
+
+    let organizer = SharedDriveRole::Organizer.capabilities();
+    assert_eq!(organizer, FileCapabilities::full_access());
+}
+
+#[test]
+fn test_plan_sync_v3_enforces_reader_and_writer_shared_drive_capabilities() {
+    let sds = vec![
+        SharedDrive::new("sd_ro", "Policies").with_role(SharedDriveRole::Reader),
+        SharedDrive::new("sd_wr", "Contributions").with_role(SharedDriveRole::Writer),
+    ];
+    let f_ro_edit = DriveFile::regular("f_ro_edit", "Handbook.pdf", "h1")
+        .with_drive("sd_ro")
+        .with_parent("sd_ro");
+    let f_ro_del = DriveFile::regular("f_ro_del", "Rules.pdf", "h2")
+        .with_drive("sd_ro")
+        .with_parent("sd_ro");
+    let f_wr_trash = DriveFile::regular("f_wr_trash", "Draft.pdf", "h3")
+        .with_drive("sd_wr")
+        .with_parent("sd_wr");
+    let f_wr_edit = DriveFile::regular("f_wr_edit", "Notes.txt", "h4")
+        .with_drive("sd_wr")
+        .with_parent("sd_wr");
+
+    let baseline = vec![
+        f_ro_edit.clone(),
+        f_ro_del.clone(),
+        f_wr_trash.clone(),
+        f_wr_edit.clone(),
+    ];
+    let remote = baseline.clone();
+
+    // Local user: edits read-only Handbook.pdf, deletes read-only Rules.pdf,
+    // tries to delete writer Draft.pdf (canTrash=false!), edits writer Notes.txt (allowed!),
+    // and creates a brand-new file inside read-only Policies (canAddChildren=false!).
+    let mut local_ro_edited = f_ro_edit;
+    local_ro_edited.md5_checksum = Some("h1_local_edit".into());
+    let mut local_wr_edited = f_wr_edit;
+    local_wr_edited.md5_checksum = Some("h4_writer_edit".into());
+    let local_ro_new = DriveFile::regular("loc_new", "Unauthorized.txt", "h_new")
+        .with_drive("sd_ro")
+        .with_parent("sd_ro");
+
+    let snapshot = SyncSnapshot {
+        baseline,
+        local: vec![local_ro_edited, local_wr_edited, local_ro_new],
+        remote,
+        shared_drives: sds,
+        config: SyncPlanConfig::default(),
+    };
+    let plan = plan_sync_v3(&snapshot).unwrap();
+
+    // 1. Reader edit -> PreserveConflictCopy(ReadOnlyLocalEdit) + AuditReadOnly + UpdateLocal (NO UpdateRemote!)
+    assert!(!plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, SyncAction::UpdateRemote { file_id, .. } if file_id == "f_ro_edit")));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::PreserveConflictCopy {
+            file_id,
+            reason: ConflictReason::ReadOnlyLocalEdit,
+            ..
+        } if file_id == "f_ro_edit"
+    )));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::UpdateLocal { file_id, .. } if file_id == "f_ro_edit"
+    )));
+
+    // 2. Reader delete & Writer delete -> AuditReadOnly + Download restore (NO TrashRemote!)
+    assert!(!plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, SyncAction::TrashRemote { .. })));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::Download { file_id, .. } if file_id == "f_ro_del"
+    )));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::Download { file_id, .. } if file_id == "f_wr_trash"
+    )));
+
+    // 3. Reader create -> PreserveConflictCopy(ReadOnlyLocalCreate) + AuditReadOnly (NO Upload!)
+    assert!(!plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, SyncAction::Upload { file_id, .. } if file_id == "loc_new")));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::PreserveConflictCopy {
+            file_id,
+            reason: ConflictReason::ReadOnlyLocalCreate,
+            ..
+        } if file_id == "loc_new"
+    )));
+
+    // 4. Writer edit -> ALLOWED (UpdateRemote!)
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SyncAction::UpdateRemote { file_id, .. } if file_id == "f_wr_edit"
+    )));
+}
+
+#[test]
+fn test_effective_capabilities_file_override_beats_shared_drive_role() {
+    let mut sds = BTreeMap::new();
+    sds.insert(
+        "sd1".to_string(),
+        SharedDrive::new("sd1", "Docs").with_role(SharedDriveRole::Organizer),
+    );
+    let locked_file = DriveFile::regular("f1", "Locked.pdf", "h1")
+        .with_drive("sd1")
+        .with_capabilities(FileCapabilities::read_only());
+    assert_eq!(
+        effective_capabilities(&locked_file, &sds),
+        FileCapabilities::read_only()
+    );
+}
+
+#[test]
+fn test_expired_page_token_error_classification() {
+    assert!(is_expired_page_token_error(410, ""));
+    assert!(is_expired_page_token_error(
+        400,
+        r#"{"error":{"code":400,"errors":[{"reason":"invalidPageToken"}]}}"#
+    ));
+    assert!(is_expired_page_token_error(
+        400,
+        r#"{"error":{"message":"Invalid Value for pageToken"}}"#
+    ));
+    assert!(!is_expired_page_token_error(
+        403,
+        "insufficientFilePermissions"
+    ));
+    assert!(!is_expired_page_token_error(404, "not found"));
+    assert!(!is_retryable_status(410, "gone"));
+    assert!(!is_retryable_status(400, "invalidPageToken"));
+}
+
+#[test]
+fn test_security_path_confinement_rejects_traversal_reserved_and_symlinks() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("sync_root");
+    let outside = tmp.path().join("secret.txt");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&outside, b"TOP_SECRET").unwrap();
+
+    for malicious in [
+        "../../etc/passwd",
+        "/etc/passwd",
+        "foo/../bar",
+        "sub\\win\\path",
+        "bad\0name.txt",
+        "CON",
+        "sub/NUL.txt",
+        "sub/COM1 .pdf",
+        "trailing.",
+        "trailing ",
+        "",
+    ] {
+        assert!(
+            !is_safe_relative_posix_path(malicious),
+            "should reject {malicious:?}"
+        );
+        assert!(matches!(
+            confine_relative_path(&root, malicious),
+            Err(GDriveError::PathTraversal { .. })
+        ));
+    }
+
+    assert!(confine_relative_path(&root, "My Drive/Reports/Q1.pdf").is_ok());
+
+    #[cfg(unix)]
+    {
+        let link_path = root.join("escape_link");
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        assert!(matches!(
+            confine_relative_path(&root, "escape_link"),
+            Err(GDriveError::PathTraversal { .. })
+        ));
+    }
+}
+
+#[test]
+fn test_security_safe_walk_skips_symlinks_and_unix_fifos_without_hanging() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("walk_root");
+    let outside = tmp.path().join("outside.txt");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&outside, b"outside-secret").unwrap();
+    std::fs::write(root.join("Normal.txt"), b"safe-content").unwrap();
+
+    #[cfg(unix)]
+    {
+        // Escaping file symlink + cyclic dir symlink!
+        std::os::unix::fs::symlink(&outside, root.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("dir_loop")).unwrap();
+
+        // Create a real POSIX named pipe (FIFO) via `mkfifo` to prove scanner never hangs!
+        let fifo_path = root.join("hang_pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let scanned = safe_walk_disk_entries(&root, None, &[]).unwrap();
+                assert!(scanned.files.contains("Normal.txt"));
+                assert!(!scanned.files.contains("leak.txt"));
+                assert!(!scanned.files.contains("hang_pipe"));
+                assert!(scanned.skipped_special.contains("leak.txt"));
+                assert!(scanned.skipped_special.contains("dir_loop"));
+                assert!(scanned.skipped_special.contains("hang_pipe"));
+                return;
+            }
+        }
+    }
+
+    let scanned = safe_walk_disk_entries(&root, None, &[]).unwrap();
+    assert!(scanned.files.contains("Normal.txt"));
+}
+
+#[test]
+fn test_security_sanitize_adversarial_traversal_dots_bidi_and_long_names() {
+    assert_eq!(sanitize_filename("../../etc/passwd"), ".._.._etc_passwd");
+    assert_eq!(sanitize_filename("..."), "_");
+    assert_eq!(sanitize_filename("   "), "_");
+    assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");
+    assert_eq!(sanitize_filename("safe\u{202E}gpj.exe"), "safe_gpj.exe");
+
+    let huge = format!("{}.pdf", "a".repeat(350));
+    let safe_huge = sanitize_filename(&huge);
+    assert!(safe_huge.len() <= 200);
+    assert!(safe_huge.ends_with(".pdf"));
+    assert!(is_safe_relative_posix_path(&safe_huge));
+}
+
+#[test]
+fn test_multiparent_fallback_and_four_node_folder_cycle() {
+    let files = vec![
+        DriveFile::folder("p_trashed", "TrashDir").with_trashed(true),
+        DriveFile::folder("p_live", "LiveDir"),
+        // Multi-parent file: first parent is trashed, second parent is live -> stays visible under LiveDir!
+        DriveFile {
+            parents: vec!["p_trashed".into(), "p_live".into()],
+            ..DriveFile::regular("f_multi", "MultiParent.txt", "m1")
+        },
+        // 4-node circular folder graph: c1 -> c2 -> c3 -> c4 -> c1
+        DriveFile::folder("c1", "Cycle1").with_parent("c2"),
+        DriveFile::folder("c2", "Cycle2").with_parent("c3"),
+        DriveFile::folder("c3", "Cycle3").with_parent("c4"),
+        DriveFile::folder("c4", "Cycle4").with_parent("c1"),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.entries["f_multi"].local_path, "LiveDir/MultiParent.txt");
+    assert_eq!(mat.parent_cycles.len(), 1);
+    assert_eq!(mat.parent_cycles[0].len(), 5);
+    for path in mat.sorted_paths() {
+        assert!(is_safe_relative_posix_path(&path));
+    }
+}
+
+#[test]
+fn test_sqlite_wal_persists_shared_drive_roles_capabilities_and_audit_log() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("roles_audit.db");
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        let sd = SharedDrive::new("sd_ro", "Legal").with_role(SharedDriveRole::Reader);
+        let file = DriveFile::regular("f_legal", "NDA.pdf", "abc")
+            .with_drive("sd_ro")
+            .with_capabilities(FileCapabilities::read_only());
+        let rec = DbItemRecord::from_drive_file(
+            &file,
+            Some("Shared Drives/Legal/NDA.pdf".into()),
+            42,
+            None,
+        );
+        let mut tokens = BTreeMap::new();
+        tokens.insert(MY_DRIVE_TOKEN_KEY.to_string(), "10".to_string());
+        db.commit_sync_state_tx(&[rec], &[sd], &tokens).unwrap();
+        db.append_audit_event(
+            "read_only_enforced",
+            Some("f_legal"),
+            Some("Shared Drives/Legal/NDA.pdf"),
+            "preserved edit locally",
+        )
+        .unwrap();
+    }
+
+    let reopened = SyncDb::open(&db_path).unwrap();
+    let sds = reopened.list_shared_drives().unwrap();
+    assert_eq!(sds.len(), 1);
+    assert_eq!(sds[0].role, Some(SharedDriveRole::Reader));
+    assert_eq!(sds[0].capabilities, Some(FileCapabilities::read_only()));
+
+    let item = reopened.get_item("f_legal").unwrap().unwrap();
+    assert_eq!(item.capabilities, Some(FileCapabilities::read_only()));
+
+    let audits = reopened.list_audit_events().unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].event_kind, "read_only_enforced");
+    assert_eq!(audits[0].file_id.as_deref(), Some("f_legal"));
 }

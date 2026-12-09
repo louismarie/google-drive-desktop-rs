@@ -1,0 +1,4 @@
+{
+  "kind": "live_http_readonly_shared_drive",
+  "test_dynamic_403_downgrade": true
+}

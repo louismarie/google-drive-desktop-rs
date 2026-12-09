@@ -1,0 +1,6 @@
+{
+  "kind": "http_expired_token_resync",
+  "status": 400,
+  "scope": "sd_ops",
+  "protect_dirty_local_edit": true
+}

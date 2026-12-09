@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MIME_FOLDER: &str = "application/vnd.google-apps.folder";
 pub const MIME_SHORTCUT: &str = "application/vnd.google-apps.shortcut";
@@ -37,11 +38,167 @@ pub struct ShortcutDetails {
     pub target_mime_type: Option<String>,
 }
 
+/// Google Drive API v3 Shared Drive membership roles.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum SharedDriveRole {
+    /// Viewer: read-only access to files in the Shared Drive.
+    Reader,
+    /// Commenter: read + comment only; cannot mutate file content or structure.
+    Commenter,
+    /// Contributor (`writer`): can create/add, edit, and rename files, but cannot move or trash/delete.
+    Writer,
+    /// Content manager (`fileOrganizer`): can create, edit, rename, move within drive, and trash.
+    FileOrganizer,
+    /// Manager (`organizer`): full permissions including permanent delete and drive management.
+    Organizer,
+}
+
+impl SharedDriveRole {
+    /// Returns the exact Google Drive API v3 `capabilities` matrix for this Shared Drive role.
+    pub fn capabilities(self) -> FileCapabilities {
+        FileCapabilities::from_role(self)
+    }
+
+    /// Returns the Drive API v3 canonical string identifier for this role.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::Commenter => "commenter",
+            Self::Writer => "writer",
+            Self::FileOrganizer => "fileOrganizer",
+            Self::Organizer => "organizer",
+        }
+    }
+}
+
+/// Google Drive API v3 `File.capabilities` / `Drive.capabilities` permission flags.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileCapabilities {
+    #[serde(rename = "canEdit", alias = "can_edit", default)]
+    pub can_edit: bool,
+    #[serde(rename = "canDelete", alias = "can_delete", default)]
+    pub can_delete: bool,
+    #[serde(rename = "canTrash", alias = "can_trash", default)]
+    pub can_trash: bool,
+    #[serde(rename = "canRename", alias = "can_rename", default)]
+    pub can_rename: bool,
+    #[serde(rename = "canAddChildren", alias = "can_add_children", default)]
+    pub can_add_children: bool,
+    #[serde(
+        rename = "canMoveItemWithinDrive",
+        alias = "can_move_item_within_drive",
+        default
+    )]
+    pub can_move_item_within_drive: bool,
+}
+
+impl FileCapabilities {
+    /// Full owner/organizer capabilities (default for My Drive owned items).
+    pub const fn full_access() -> Self {
+        Self {
+            can_edit: true,
+            can_delete: true,
+            can_trash: true,
+            can_rename: true,
+            can_add_children: true,
+            can_move_item_within_drive: true,
+        }
+    }
+
+    /// Strict read-only capabilities (viewer/commenter).
+    pub const fn read_only() -> Self {
+        Self {
+            can_edit: false,
+            can_delete: false,
+            can_trash: false,
+            can_rename: false,
+            can_add_children: false,
+            can_move_item_within_drive: false,
+        }
+    }
+
+    /// Maps a Google Drive v3 [`SharedDriveRole`] to its official `capabilities` flags.
+    pub const fn from_role(role: SharedDriveRole) -> Self {
+        match role {
+            SharedDriveRole::Reader | SharedDriveRole::Commenter => Self::read_only(),
+            SharedDriveRole::Writer => Self {
+                can_edit: true,
+                can_delete: false,
+                can_trash: false,
+                can_rename: true,
+                can_add_children: true,
+                can_move_item_within_drive: false,
+            },
+            SharedDriveRole::FileOrganizer => Self {
+                can_edit: true,
+                can_delete: false,
+                can_trash: true,
+                can_rename: true,
+                can_add_children: true,
+                can_move_item_within_drive: true,
+            },
+            SharedDriveRole::Organizer => Self::full_access(),
+        }
+    }
+
+    /// Returns `true` if the user is allowed to trash OR permanently delete the item.
+    pub const fn can_trash_or_delete(&self) -> bool {
+        self.can_trash || self.can_delete
+    }
+}
+
+impl Default for FileCapabilities {
+    fn default() -> Self {
+        Self::full_access()
+    }
+}
+
 /// Google Drive API v3 Shared Drive metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SharedDrive {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SharedDriveRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<FileCapabilities>,
+}
+
+impl SharedDrive {
+    /// Creates a Shared Drive record with default (unrestricted) role metadata.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            role: None,
+            capabilities: None,
+        }
+    }
+
+    /// Builder helper to assign a Shared Drive membership role and derived capabilities.
+    pub fn with_role(mut self, role: SharedDriveRole) -> Self {
+        self.role = Some(role);
+        self.capabilities = Some(role.capabilities());
+        self
+    }
+
+    /// Builder helper to assign explicit capabilities overrides.
+    pub fn with_capabilities(mut self, capabilities: FileCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Returns the effective [`FileCapabilities`] for this Shared Drive.
+    pub fn effective_capabilities(&self) -> FileCapabilities {
+        if let Some(caps) = self.capabilities {
+            caps
+        } else if let Some(role) = self.role {
+            role.capabilities()
+        } else {
+            FileCapabilities::full_access()
+        }
+    }
 }
 
 /// Google Drive API v3 `File` resource model (ID-addressed).
@@ -91,6 +248,8 @@ pub struct DriveFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub shortcut_details: Option<ShortcutDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<FileCapabilities>,
 }
 
 impl DriveFile {
@@ -107,6 +266,7 @@ impl DriveFile {
             trashed: false,
             drive_id: None,
             shortcut_details: None,
+            capabilities: None,
         }
     }
 
@@ -123,6 +283,7 @@ impl DriveFile {
             trashed: false,
             drive_id: None,
             shortcut_details: None,
+            capabilities: None,
         }
     }
 
@@ -147,6 +308,7 @@ impl DriveFile {
                 target_id: target_id.into(),
                 target_mime_type,
             }),
+            capabilities: None,
         }
     }
 
@@ -200,6 +362,55 @@ impl DriveFile {
         self.trashed = trashed;
         self
     }
+
+    /// Builder helper to attach explicit Drive v3 `capabilities`.
+    pub fn with_capabilities(mut self, capabilities: FileCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Builder helper to attach capabilities derived from a [`SharedDriveRole`].
+    pub fn with_role(mut self, role: SharedDriveRole) -> Self {
+        self.capabilities = Some(role.capabilities());
+        self
+    }
+}
+
+/// Resolves effective Drive v3 [`FileCapabilities`] for `file`, falling back to its Shared Drive
+/// capabilities/role when the file itself omits `capabilities`, or full access for My Drive files.
+pub fn effective_capabilities(
+    file: &DriveFile,
+    shared_drives: &BTreeMap<String, SharedDrive>,
+) -> FileCapabilities {
+    if let Some(caps) = file.capabilities {
+        return caps;
+    }
+    if let Some(ref drive_id) = file.drive_id {
+        if let Some(sd) = shared_drives.get(drive_id) {
+            return sd.effective_capabilities();
+        }
+    }
+    FileCapabilities::full_access()
+}
+
+/// Resolves whether a new child can be added into `parent_id` / `drive_id`.
+pub fn can_add_child_in_parent(
+    parent_id: Option<&str>,
+    drive_id: Option<&str>,
+    remote_by_id: &BTreeMap<&str, &DriveFile>,
+    shared_drives: &BTreeMap<String, SharedDrive>,
+) -> bool {
+    if let Some(pid) = parent_id {
+        if let Some(parent_file) = remote_by_id.get(pid) {
+            return effective_capabilities(parent_file, shared_drives).can_add_children;
+        }
+    }
+    if let Some(did) = drive_id {
+        if let Some(sd) = shared_drives.get(did) {
+            return sd.effective_capabilities().can_add_children;
+        }
+    }
+    true
 }
 
 impl From<&DriveItem> for DriveFile {
@@ -215,6 +426,7 @@ impl From<&DriveItem> for DriveFile {
             trashed: item.trashed,
             drive_id: None,
             shortcut_details: None,
+            capabilities: None,
         }
     }
 }

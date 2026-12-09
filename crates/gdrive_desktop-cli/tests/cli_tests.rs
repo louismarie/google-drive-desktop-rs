@@ -195,3 +195,56 @@ fn cli_sync_dry_run_and_apply_with_edit_edit_conflict() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_watch_help_exposes_debounce_poll_and_graceful_flags() {
+    let out = bin_cmd().args(["watch", "--help"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--debounce-ms"));
+    assert!(stdout.contains("--poll-interval-ms"));
+    assert!(stdout.contains("--poll-fallback"));
+    assert!(stdout.contains("--max-cycles"));
+    assert!(stdout.contains("--max-duration-ms"));
+}
+
+#[test]
+fn cli_plan_json_enforces_shared_drive_reader_capability() {
+    let dir = fresh_temp_dir("plan_ro");
+    let state_path = dir.join("ro_state.json");
+    fs::write(
+        &state_path,
+        r#"{
+          "shared_drives": [{"id": "sd_ro", "name": "Policies", "role": "reader"}],
+          "baseline": [{"id": "f1", "name": "Rules.pdf", "md5Checksum": "v1", "driveId": "sd_ro", "parents": ["sd_ro"]}],
+          "local": [{"id": "f1", "name": "Rules.pdf", "md5Checksum": "v2_edited", "driveId": "sd_ro", "parents": ["sd_ro"]}],
+          "remote": [{"id": "f1", "name": "Rules.pdf", "md5Checksum": "v1", "driveId": "sd_ro", "parents": ["sd_ro"]}]
+        }"#,
+    )
+    .unwrap();
+
+    let out = bin_cmd()
+        .args(["plan", "--state", state_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actions = parsed["actions"].as_array().unwrap();
+    assert!(actions
+        .iter()
+        .any(|a| a["action"] == "preserve_conflict_copy" && a["reason"] == "read_only_local_edit"));
+    assert!(actions
+        .iter()
+        .any(|a| a["action"] == "audit_read_only" && a["required_capability"] == "canEdit"));
+    assert!(!actions.iter().any(|a| a["action"] == "update_remote"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

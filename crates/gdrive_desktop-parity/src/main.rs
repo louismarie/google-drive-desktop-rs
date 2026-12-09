@@ -2,20 +2,25 @@
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
-    disambiguate_local_names, md5_hex, plan_drive_sync, plan_resumable_upload, plan_sync_v3,
-    ChangeListPage, DbItemRecord, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig,
-    DriveItem, DriveTree, FileMetadataPatch, GDriveError, ResumableUploadSession, RootMode,
-    SharedDrive, ShortcutResolution, SimOp, SyncAction, SyncDb, SyncPlanConfig, SyncSimulator,
-    SyncSnapshot, TreeConfig, UploadChunk, UploadInitRequest, WorkspacePolicy, WorkspaceStub,
-    MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM,
-    MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
+    disambiguate_local_names, is_safe_relative_posix_path, md5_hex, plan_drive_sync,
+    plan_resumable_upload, plan_sync_v3, ChangeListPage, CoalescedOp, CoalescerConfig,
+    DbItemRecord, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, DriveItem,
+    DriveTree, EventCoalescer, FileCapabilities, FileMetadataPatch, FsEvent, GDriveError,
+    ResumableUploadSession, RootMode, SharedDrive, SharedDriveRole, ShortcutResolution, SimOp,
+    SyncAction, SyncDb, SyncPlanConfig, SyncSimulator, SyncSnapshot, TreeConfig, UploadChunk,
+    UploadInitRequest, WatchConfig, WatchDaemon, WorkspacePolicy, WorkspaceStub,
+    LOCAL_COPIES_DIR_NAME, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    MIME_OCTET_STREAM, MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
 };
 use gdrive_desktop_parity::LiveMockDriveServer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[derive(Debug, Parser)]
@@ -227,16 +232,69 @@ struct LiveTwoClientDiskFixture {
     scenario: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ExpectedBatchSpec {
+    ops: BTreeMap<String, CoalescedOp>,
+    transient_ignored: usize,
+    ephemeral_cancelled: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct WatchCoalescerFixture {
+    config: CoalescerConfig,
+    events: Vec<FsEvent>,
+    expected_batches: Vec<ExpectedBatchSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveWatchDaemonFixture {
+    scenario: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RoleMatrixEntry {
+    role: SharedDriveRole,
+    can_edit: bool,
+    can_delete: bool,
+    can_trash: bool,
+    can_rename: bool,
+    can_add_children: bool,
+    can_move_item_within_drive: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SharedDriveRoleMatrixFixture {
+    roles: Vec<RoleMatrixEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveHttpReadOnlySharedDriveFixture {
+    test_dynamic_403_downgrade: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpExpiredTokenResyncFixture {
+    status: u16,
+    scope: String,
+    protect_dirty_local_edit: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MaliciousFileEntry {
+    id: String,
+    name: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SecurityMaliciousApiFixture {
+    malicious_files: Vec<MaliciousFileEntry>,
+}
+
 fn build_scale_tree(folder_count: usize, file_count: usize) -> DriveTree {
     let sds = vec![
-        SharedDrive {
-            id: "sd_eng".into(),
-            name: "Engineering".into(),
-        },
-        SharedDrive {
-            id: "sd_ops".into(),
-            name: "Operations".into(),
-        },
+        SharedDrive::new("sd_eng", "Engineering"),
+        SharedDrive::new("sd_ops", "Operations"),
     ];
     let mut files = Vec::with_capacity(folder_count + file_count);
     for d in 0..folder_count {
@@ -321,6 +379,14 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
             "http_workspace_export" => eval_http_workspace_export(fixture),
             "http_patch_ops" => eval_http_patch_ops(fixture),
             "live_two_client_disk" => eval_live_two_client_disk(fixture),
+            "watch_coalescer" => eval_watch_coalescer(fixture),
+            "live_watch_daemon" => eval_live_watch_daemon(fixture),
+            "shared_drive_role_matrix" => eval_shared_drive_role_matrix(fixture),
+            "live_http_readonly_shared_drive" => eval_live_http_readonly_shared_drive(fixture),
+            "http_expired_token_resync" => eval_http_expired_token_resync(fixture),
+            "security_malicious_api_confinement" => eval_security_malicious_api(fixture),
+            "security_local_symlink_fifo" => eval_security_local_symlink_fifo(),
+            "scale_tree_and_sqlite" => eval_scale_tree_and_sqlite(fixture),
             other => Err(format!("unknown fixture kind: {other}").into()),
         };
     }
@@ -444,6 +510,11 @@ fn short_action_label(a: &SyncAction) -> String {
             file_id, reason, ..
         } => format!("conflict:{file_id}:{reason:?}"),
         SyncAction::ResolveShortcut { file_id, .. } => format!("shortcut:{file_id}"),
+        SyncAction::AuditReadOnly {
+            file_id,
+            attempted_operation,
+            ..
+        } => format!("audit_readonly:{file_id}:{attempted_operation}"),
     }
 }
 
@@ -618,6 +689,7 @@ fn eval_sqlite_wal(
                 shortcut_target_id: None,
                 shortcut_target_mime: None,
                 placeholder_mode: None,
+                capabilities: None,
             };
             let err = db.commit_sync_state_tx(&[bad_item], &[], &bad_tokens);
             matches!(err, Err(GDriveError::InvalidFileId(_)))
@@ -1000,10 +1072,7 @@ fn eval_live_two_client_disk(
             ))
         }
         "shared_drives_and_shortcut_cycles" => {
-            server.register_shared_drive(SharedDrive {
-                id: "sd_eng".into(),
-                name: "Engineering".into(),
-            });
+            server.register_shared_drive(SharedDrive::new("sd_eng", "Engineering"));
             server.seed_file(
                 DriveFile::regular("ws1", "Runbook", "")
                     .with_mime_type(MIME_GOOGLE_DOC)
@@ -1054,6 +1123,582 @@ fn eval_live_two_client_disk(
         }
         other => Err(format!("unknown live_two_client_disk scenario: {other}").into()),
     }
+}
+
+fn eval_watch_coalescer(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: WatchCoalescerFixture = serde_json::from_value(fixture)?;
+    let batches = EventCoalescer::replay_events(f.config, &f.events);
+    let mut ok = batches.len() == f.expected_batches.len();
+    for (actual, exp) in batches.iter().zip(f.expected_batches.iter()) {
+        if actual.ops != exp.ops
+            || actual.transient_ignored != exp.transient_ignored
+            || actual.ephemeral_cancelled != exp.ephemeral_cancelled
+        {
+            ok = false;
+        }
+    }
+    Ok((
+        ok,
+        format!(
+            "batches={}, total_ops={}",
+            batches.len(),
+            batches.iter().map(|b| b.ops.len()).sum::<usize>()
+        ),
+    ))
+}
+
+fn eval_live_watch_daemon(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: LiveWatchDaemonFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let dir_a = tmp.path().join("watched_a");
+    let db_a = tmp.path().join("watched_a.db");
+    let dir_b = tmp.path().join("client_b");
+    let db_b = tmp.path().join("client_b.db");
+
+    match f.scenario.as_str() {
+        "atomic_editor_save" => {
+            let client_a = DiskSyncClient::open(
+                &dir_a,
+                &db_a,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let cfg = WatchConfig {
+                debounce_ms: 60,
+                max_batch_wait_ms: 300,
+                remote_poll_interval_ms: 4_000,
+                poll_fallback_interval_ms: 50,
+                use_poll_fallback: false,
+                sync_on_start: true,
+                flush_on_shutdown: true,
+                max_sync_cycles: None,
+                max_duration_ms: Some(4_000),
+            };
+            let handle = thread::spawn(move || {
+                let mut d = WatchDaemon::new(client_a, cfg);
+                d.run_until(stop_bg)
+            });
+
+            thread::sleep(Duration::from_millis(90));
+            fs::write(dir_a.join(".Article.md.swp"), b"swap-temp")?;
+            fs::write(dir_a.join("Article.md.tmp"), b"atomic-body-v1")?;
+            fs::rename(dir_a.join("Article.md.tmp"), dir_a.join("Article.md"))?;
+
+            let mut uploaded = false;
+            for _ in 0..50 {
+                if server
+                    .snapshot_files()
+                    .values()
+                    .any(|file| file.name == "Article.md")
+                {
+                    uploaded = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            stop.store(true, Ordering::SeqCst);
+            let rep = handle.join().map_err(|_| "watch thread panic")??;
+
+            let mut client_b = DiskSyncClient::open(
+                &dir_b,
+                &db_b,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            client_b.sync_once()?;
+
+            let srv_names: Vec<String> = server
+                .snapshot_files()
+                .values()
+                .map(|file| file.name.clone())
+                .collect();
+            let ok = uploaded
+                && srv_names == vec!["Article.md".to_string()]
+                && fs::read_to_string(dir_b.join("Article.md"))? == "atomic-body-v1"
+                && rep.shutdown_reason == "graceful_signal";
+            Ok((
+                ok,
+                format!(
+                    "backend={}, uploads={}, reason={}",
+                    rep.watcher_backend, rep.total_uploads, rep.shutdown_reason
+                ),
+            ))
+        }
+        "remote_poll_graceful_shutdown" | "poll_fallback_e2e" => {
+            let use_poll = f.scenario == "poll_fallback_e2e";
+            let client_a = DiskSyncClient::open(
+                &dir_a,
+                &db_a,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let cfg = WatchConfig {
+                debounce_ms: 60,
+                max_batch_wait_ms: 250,
+                remote_poll_interval_ms: 80,
+                poll_fallback_interval_ms: 50,
+                use_poll_fallback: use_poll,
+                sync_on_start: true,
+                flush_on_shutdown: true,
+                max_sync_cycles: None,
+                max_duration_ms: Some(4_000),
+            };
+            let handle = thread::spawn(move || {
+                let mut d = WatchDaemon::new(client_a, cfg);
+                d.run_until(stop_bg)
+            });
+
+            thread::sleep(Duration::from_millis(80));
+            server.seed_file(
+                DriveFile::regular("f_cloud", "CloudNote.txt", ""),
+                b"from-remote-poll".to_vec(),
+            );
+            if use_poll {
+                fs::write(dir_a.join("LocalPoll.txt"), b"from-local-poll")?;
+            }
+
+            let target = dir_a.join("CloudNote.txt");
+            let mut ready = false;
+            for _ in 0..50 {
+                let dl_ok = target.is_file();
+                let ul_ok = !use_poll
+                    || server
+                        .snapshot_files()
+                        .values()
+                        .any(|file| file.name == "LocalPoll.txt");
+                if dl_ok && ul_ok {
+                    ready = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            stop.store(true, Ordering::SeqCst);
+            let rep = handle.join().map_err(|_| "watch thread panic")??;
+            let expected_ul = usize::from(use_poll);
+            let ok = ready
+                && fs::read_to_string(&target)? == "from-remote-poll"
+                && rep.total_downloads == 1
+                && rep.total_uploads == expected_ul
+                && (!use_poll || rep.watcher_backend == "poll_fallback")
+                && rep.shutdown_reason == "graceful_signal";
+            Ok((
+                ok,
+                format!(
+                    "backend={}, downloads={}, uploads={}, polls={}",
+                    rep.watcher_backend,
+                    rep.total_downloads,
+                    rep.total_uploads,
+                    rep.remote_polls_processed
+                ),
+            ))
+        }
+        other => Err(format!("unknown live_watch_daemon scenario: {other}").into()),
+    }
+}
+
+fn eval_shared_drive_role_matrix(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SharedDriveRoleMatrixFixture = serde_json::from_value(fixture)?;
+    let mut ok = true;
+    for entry in &f.roles {
+        let caps = entry.role.capabilities();
+        let expected = FileCapabilities {
+            can_edit: entry.can_edit,
+            can_delete: entry.can_delete,
+            can_trash: entry.can_trash,
+            can_rename: entry.can_rename,
+            can_add_children: entry.can_add_children,
+            can_move_item_within_drive: entry.can_move_item_within_drive,
+        };
+        if caps != expected {
+            ok = false;
+        }
+        // Verify planner respects every single flag of this role!
+        let sd = SharedDrive::new("sd_m", "Matrix").with_role(entry.role);
+        let dir_a = DriveFile::folder("da", "A")
+            .with_drive("sd_m")
+            .with_parent("sd_m");
+        let dir_b = DriveFile::folder("db", "B")
+            .with_drive("sd_m")
+            .with_parent("sd_m");
+        let f_edit = DriveFile::regular("fe", "Edit.txt", "v1")
+            .with_drive("sd_m")
+            .with_parent("da");
+        let f_del = DriveFile::regular("fd", "Del.txt", "v1")
+            .with_drive("sd_m")
+            .with_parent("da");
+        let f_mov = DriveFile::regular("fm", "Move.txt", "v1")
+            .with_drive("sd_m")
+            .with_parent("da");
+        let baseline = vec![
+            dir_a.clone(),
+            dir_b.clone(),
+            f_edit.clone(),
+            f_del.clone(),
+            f_mov.clone(),
+        ];
+        let mut l_edit = f_edit;
+        l_edit.md5_checksum = Some("v2".into());
+        let mut l_mov = f_mov;
+        l_mov.parents = vec!["db".into()];
+        let l_new = DriveFile::regular("fn", "New.txt", "vn")
+            .with_drive("sd_m")
+            .with_parent("da");
+        let plan = plan_sync_v3(&SyncSnapshot {
+            baseline: baseline.clone(),
+            local: vec![dir_a, dir_b, l_edit, l_mov, l_new],
+            remote: baseline,
+            shared_drives: vec![sd],
+            config: SyncPlanConfig::default(),
+        })?;
+        let did_edit = plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::UpdateRemote { file_id, .. } if file_id == "fe"));
+        let did_trash = plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::TrashRemote { file_id, .. } if file_id == "fd"));
+        let did_move = plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::MoveRemote { file_id, .. } if file_id == "fm"));
+        let did_add = plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::Upload { file_id, .. } if file_id == "fn"));
+
+        if did_edit != entry.can_edit
+            || did_trash != (entry.can_trash || entry.can_delete)
+            || did_move != (entry.can_move_item_within_drive && entry.can_add_children)
+            || did_add != entry.can_add_children
+        {
+            ok = false;
+        }
+    }
+    Ok((ok, format!("roles_verified={}", f.roles.len())))
+}
+
+fn eval_live_http_readonly_shared_drive(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: LiveHttpReadOnlySharedDriveFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    server.register_shared_drive(
+        SharedDrive::new("sd_ro", "Policies").with_role(SharedDriveRole::Reader),
+    );
+    server.seed_file(
+        DriveFile::regular("f_pol", "Policy.txt", "")
+            .with_drive("sd_ro")
+            .with_parent("sd_ro")
+            .with_role(SharedDriveRole::Reader),
+        b"canonical-policy".to_vec(),
+    );
+    server.register_shared_drive(
+        SharedDrive::new("sd_dyn", "Dynamic").with_role(SharedDriveRole::Writer),
+    );
+    server.seed_file(
+        DriveFile::regular("f_dyn", "Spec.txt", "")
+            .with_drive("sd_dyn")
+            .with_parent("sd_dyn")
+            .with_role(SharedDriveRole::Writer),
+        b"canonical-spec".to_vec(),
+    );
+
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join("client");
+    let db = tmp.path().join("client.db");
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        SyncPlanConfig::default(),
+    )?;
+    client.sync_once()?;
+
+    // 1. Proactive Reader edit protection (0 HTTP 403s!).
+    let pol_path = dir.join("Shared Drives/Policies/Policy.txt");
+    fs::write(&pol_path, b"user-local-edit")?;
+    let rep1 = client.sync_once()?;
+
+    let preserved_pol = dir.join(format!(
+        "{LOCAL_COPIES_DIR_NAME}/Shared Drives/Policies/Policy (conflict copy f_pol).txt"
+    ));
+    let mut ok = server.permission_denied_count() == 0
+        && rep1.readonly_violations == 1
+        && fs::read_to_string(&pol_path)? == "canonical-policy"
+        && fs::read_to_string(&preserved_pol)? == "user-local-edit"
+        && client.sync_once()?.actions_planned == 0;
+
+    // 2. Dynamic server-side 403 downgrade recovery (1 HTTP 403, 0 retries, 0 data loss!).
+    if f.test_dynamic_403_downgrade {
+        server.set_shared_drive_role("sd_dyn", SharedDriveRole::Reader);
+        server.set_file_capabilities("f_dyn", FileCapabilities::read_only());
+        let spec_path = dir.join("Shared Drives/Dynamic/Spec.txt");
+        fs::write(&spec_path, b"downgraded-edit")?;
+        let rep2 = client.sync_once()?;
+        let preserved_spec = dir.join(format!(
+            "{LOCAL_COPIES_DIR_NAME}/Shared Drives/Dynamic/Spec (conflict copy f_dyn).txt"
+        ));
+        if server.permission_denied_count() != 1
+            || client.http().retries_performed() != 0
+            || rep2.readonly_violations != 1
+            || fs::read_to_string(&spec_path)? != "canonical-spec"
+            || fs::read_to_string(&preserved_spec)? != "downgraded-edit"
+            || client.sync_once()?.actions_planned != 0
+        {
+            ok = false;
+        }
+    }
+
+    let audit_count = client.db().list_audit_events()?.len();
+    Ok((
+        ok && audit_count >= 2,
+        format!(
+            "http_403s={}, retries={}, audits={audit_count}",
+            server.permission_denied_count(),
+            client.http().retries_performed()
+        ),
+    ))
+}
+
+fn eval_http_expired_token_resync(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpExpiredTokenResyncFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    server.register_shared_drive(SharedDrive::new("sd_ops", "Ops"));
+    server.seed_file(
+        DriveFile::regular("f_doc", "Work.txt", ""),
+        b"v1-baseline".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_ops", "Ops.txt", "")
+            .with_drive("sd_ops")
+            .with_parent("sd_ops"),
+        b"ops-v1".to_vec(),
+    );
+
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join("client");
+    let db = tmp.path().join("client.db");
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        SyncPlanConfig::default(),
+    )?;
+    client.sync_once()?;
+
+    // Mutate remote + expire token for configured scope (`my_drive` or `sd_ops`).
+    server.seed_file(
+        DriveFile::regular("f_added", "Fresh.txt", "")
+            .with_drive("sd_ops")
+            .with_parent("sd_ops"),
+        b"added-during-expiry".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_doc", "Work.txt", ""),
+        b"v2-remote".to_vec(),
+    );
+    let head = server.current_head_token();
+    let scope_opt = if f.scope == MY_DRIVE_TOKEN_KEY {
+        None
+    } else {
+        Some(f.scope.as_str())
+    };
+    server.expire_tokens_before(scope_opt, head, f.status);
+
+    if f.protect_dirty_local_edit {
+        fs::write(dir.join("My Drive/Work.txt"), b"v2-local-dirty")?;
+    }
+
+    let rep = client.sync_once()?;
+    let next_rep = client.sync_once()?;
+    let dirty_preserved = !f.protect_dirty_local_edit
+        || fs::read_to_string(dir.join("My Drive/Work (conflict copy f_doc).txt"))?
+            == "v2-local-dirty";
+
+    let ok = rep.full_resync_triggered
+        && server.expired_token_rejections() == 1
+        && fs::read_to_string(dir.join("Shared Drives/Ops/Fresh.txt"))? == "added-during-expiry"
+        && fs::read_to_string(dir.join("My Drive/Work.txt"))? == "v2-remote"
+        && dirty_preserved
+        && !next_rep.full_resync_triggered
+        && next_rep.actions_planned == 0;
+    Ok((
+        ok,
+        format!(
+            "status={}, scope={}, resync={}, next_actions={}",
+            f.status, f.scope, rep.full_resync_triggered, next_rep.actions_planned
+        ),
+    ))
+}
+
+fn eval_security_malicious_api(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SecurityMaliciousApiFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    for item in &f.malicious_files {
+        server.seed_file(
+            DriveFile::regular(&item.id, &item.name, ""),
+            item.content.as_bytes().to_vec(),
+        );
+    }
+
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join("confined_root");
+    let db = tmp.path().join("confined.db");
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        SyncPlanConfig::default(),
+    )?;
+    let rep = client.sync_once()?;
+
+    let canon_root = fs::canonicalize(&dir)?;
+    let mut all_confined = rep.downloads == f.malicious_files.len();
+    for (id, rel) in &rep.materialized_paths {
+        if !is_safe_relative_posix_path(rel) {
+            all_confined = false;
+        }
+        let full = dir.join(rel);
+        let canon = fs::canonicalize(&full)?;
+        if !canon.starts_with(&canon_root) {
+            all_confined = false;
+        }
+        if let Some(spec) = f.malicious_files.iter().find(|m| &m.id == id) {
+            if fs::read_to_string(&full)? != spec.content {
+                all_confined = false;
+            }
+        }
+    }
+    Ok((
+        all_confined,
+        format!(
+            "malicious_files={}, all_confined={all_confined}",
+            f.malicious_files.len()
+        ),
+    ))
+}
+
+fn eval_security_local_symlink_fifo() -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join("sync_root");
+    let db = tmp.path().join("sync.db");
+    let outside = tmp.path().join("secret_outside.txt");
+    fs::create_dir_all(&dir)?;
+    fs::write(&outside, b"TOP_SECRET_OUTSIDE")?;
+    fs::write(dir.join("Safe.txt"), b"safe-local-file")?;
+
+    let mut special_created = 0usize;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, dir.join("escape_link.txt"))?;
+        special_created += 1;
+        std::os::unix::fs::symlink(&dir, dir.join("loop_dir"))?;
+        special_created += 1;
+        if let Ok(st) = std::process::Command::new("mkfifo")
+            .arg(dir.join("test_fifo"))
+            .status()
+        {
+            if st.success() {
+                special_created += 1;
+            }
+        }
+    }
+
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        SyncPlanConfig::default(),
+    )?;
+    let rep = client.sync_once()?;
+
+    let srv_names: Vec<String> = server
+        .snapshot_files()
+        .values()
+        .map(|file| file.name.clone())
+        .collect();
+    let ok = rep.uploads == 1
+        && srv_names == vec!["Safe.txt".to_string()]
+        && rep.skipped_special_entries.len() == special_created;
+    Ok((
+        ok,
+        format!(
+            "uploads={}, skipped_special={}",
+            rep.uploads,
+            rep.skipped_special_entries.len()
+        ),
+    ))
+}
+
+fn eval_scale_tree_and_sqlite(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: ScaleTreeFixture = serde_json::from_value(fixture)?;
+    let tree = build_scale_tree(f.folder_count, f.file_count);
+    let cfg = TreeConfig {
+        root_mode: RootMode::Auto,
+        ..TreeConfig::default()
+    };
+
+    let t0 = Instant::now();
+    let mat1 = tree.materialize(&cfg)?;
+    let mat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mat2 = tree.materialize(&cfg)?;
+
+    let records: Vec<DbItemRecord> = tree
+        .files
+        .values()
+        .map(|file| {
+            let rel = mat1.entries.get(&file.id).map(|e| e.local_path.clone());
+            DbItemRecord::from_drive_file(file, rel, 1_700_000_000, None)
+        })
+        .collect();
+    let sds: Vec<SharedDrive> = tree.shared_drives.values().cloned().collect();
+    let mut tokens = BTreeMap::new();
+    tokens.insert(MY_DRIVE_TOKEN_KEY.to_string(), "10001".to_string());
+
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("scale_10k.db");
+    let t_db = Instant::now();
+    {
+        let mut db = SyncDb::open(&db_path)?;
+        db.commit_sync_state_tx(&records, &sds, &tokens)?;
+    }
+    let db_commit_ms = t_db.elapsed().as_secs_f64() * 1000.0;
+
+    let t_read = Instant::now();
+    let reopened = SyncDb::open(&db_path)?;
+    let loaded_items = reopened.list_items()?;
+    let db_read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+
+    let ok = mat1.entries.len() == f.expected_total_entries
+        && mat1.is_bijective()
+        && mat1 == mat2
+        && loaded_items.len() == f.expected_total_entries;
+    Ok((
+        ok,
+        format!(
+            "items={}, materialize={mat_ms:.2} ms, sqlite_commit={db_commit_ms:.2} ms, sqlite_read={db_read_ms:.2} ms",
+            mat1.entries.len()
+        ),
+    ))
 }
 
 fn run_verify(strict: bool, live_oracle: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1138,29 +1783,82 @@ fn read_peak_rss_mb() -> Option<f64> {
 }
 
 fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Dedicated 5,000-item Drive tree materialization benchmark (10 iterations).
-    let scale_tree = build_scale_tree(50, 4950);
     let cfg = TreeConfig {
         root_mode: RootMode::Auto,
         ..TreeConfig::default()
     };
-    let mut scale_total_ms = 0.0f64;
+
+    // 1. Dedicated 5,000-item Drive tree materialization benchmark (10 iterations).
+    let scale_tree_5k = build_scale_tree(50, 4950);
+    let mut scale_5k_total_ms = 0.0f64;
     let iters = 10usize;
     for _ in 0..iters {
         let t0 = Instant::now();
-        let mat = scale_tree.materialize(&cfg)?;
+        let mat = scale_tree_5k.materialize(&cfg)?;
         assert_eq!(mat.entries.len(), 5000);
         assert!(mat.is_bijective());
-        scale_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        scale_5k_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
     }
-    let scale_avg_ms = scale_total_ms / (iters as f64);
-    let items_per_sec = 5000.0 / (scale_avg_ms / 1000.0);
+    let scale_5k_avg_ms = scale_5k_total_ms / (iters as f64);
+    let items_5k_per_sec = 5000.0 / (scale_5k_avg_ms / 1000.0);
     println!(
         "5,000-item Drive tree materialization: avg {:.2} ms/run ({:.0} items/sec over {} runs)",
-        scale_avg_ms, items_per_sec, iters
+        scale_5k_avg_ms, items_5k_per_sec, iters
     );
 
-    // 2. Full parity corpus benchmark (20 full iterations across all 17 fixtures including 5k tree).
+    // 2. Dedicated 10,000-item Drive tree materialization + SQLite WAL commit/read benchmark!
+    let scale_tree_10k = build_scale_tree(100, 9900);
+    let mut scale_10k_total_ms = 0.0f64;
+    let mut last_mat = None;
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let mat = scale_tree_10k.materialize(&cfg)?;
+        assert_eq!(mat.entries.len(), 10_000);
+        assert!(mat.is_bijective());
+        scale_10k_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        last_mat = Some(mat);
+    }
+    let scale_10k_avg_ms = scale_10k_total_ms / (iters as f64);
+    let items_10k_per_sec = 10_000.0 / (scale_10k_avg_ms / 1000.0);
+    println!(
+        "10,000-item Drive tree materialization: avg {:.2} ms/run ({:.0} items/sec over {} runs)",
+        scale_10k_avg_ms, items_10k_per_sec, iters
+    );
+
+    if let Some(mat_10k) = last_mat {
+        let records: Vec<DbItemRecord> = scale_tree_10k
+            .files
+            .values()
+            .map(|file| {
+                let rel = mat_10k.entries.get(&file.id).map(|e| e.local_path.clone());
+                DbItemRecord::from_drive_file(file, rel, 1_700_000_000, None)
+            })
+            .collect();
+        let sds: Vec<SharedDrive> = scale_tree_10k.shared_drives.values().cloned().collect();
+        let mut tokens = BTreeMap::new();
+        tokens.insert(MY_DRIVE_TOKEN_KEY.to_string(), "10001".to_string());
+
+        let tmp = TempDir::new()?;
+        let db_path = tmp.path().join("bench_10k.db");
+        let t_commit = Instant::now();
+        {
+            let mut db = SyncDb::open(&db_path)?;
+            db.commit_sync_state_tx(&records, &sds, &tokens)?;
+        }
+        let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
+
+        let t_read = Instant::now();
+        let reopened = SyncDb::open(&db_path)?;
+        let loaded = reopened.list_items()?;
+        assert_eq!(loaded.len(), 10_000);
+        let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10,000-row SQLite WAL bulk commit: {:.2} ms | full reload: {:.2} ms",
+            commit_ms, read_ms
+        );
+    }
+
+    // 3. Full parity corpus benchmark across all recorded fixtures!
     let manifest: Manifest = serde_json::from_str(&fs::read_to_string("parity/manifest.json")?)?;
     let loaded: Vec<serde_json::Value> = manifest
         .cases
@@ -1172,7 +1870,7 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<_, _>>()?;
 
     let t0 = Instant::now();
-    let corpus_iters = 20usize;
+    let corpus_iters = 5usize;
     for _ in 0..corpus_iters {
         for fixture in &loaded {
             let (ok, detail) = eval_fixture(fixture.clone())?;

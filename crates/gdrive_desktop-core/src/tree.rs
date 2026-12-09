@@ -1,5 +1,7 @@
+use crate::checksum::md5_hex;
 use crate::error::GDriveError;
 use crate::model::{ChangeListPage, DriveFile, SharedDrive, MIME_SHORTCUT};
+use crate::security::is_windows_reserved_device_name;
 use crate::workspace::{
     apply_workspace_extension, build_workspace_placeholder, WorkspacePlaceholder, WorkspacePolicy,
 };
@@ -263,26 +265,38 @@ impl DriveTree {
             .collect();
 
         for (&id, &file) in &active_files {
-            let Some(parent_id) = file.primary_parent() else {
-                resolved_parent.insert(id, None);
-                continue;
-            };
-            if parent_id == "root" || file.drive_id.as_deref() == Some(parent_id) {
+            if file.parents.is_empty() {
                 resolved_parent.insert(id, None);
                 continue;
             }
-            if parent_id == id {
-                raw_cycles.insert(vec![id.to_string(), id.to_string()]);
-                resolved_parent.insert(id, None);
-                continue;
-            }
-            match active_files.get(parent_id) {
-                Some(parent_file)
-                    if parent_file.is_folder() && parent_file.drive_id == file.drive_id =>
-                {
-                    resolved_parent.insert(id, Some(parent_id));
+            let mut chosen: Option<Option<&str>> = None;
+            let mut saw_self_cycle = false;
+            for candidate_parent in &file.parents {
+                let parent_id = candidate_parent.as_str();
+                if parent_id == "root" || file.drive_id.as_deref() == Some(parent_id) {
+                    chosen = Some(None);
+                    break;
                 }
-                _ => {
+                if parent_id == id {
+                    saw_self_cycle = true;
+                    continue;
+                }
+                if let Some(parent_file) = active_files.get(parent_id) {
+                    if parent_file.is_folder() && parent_file.drive_id == file.drive_id {
+                        chosen = Some(Some(parent_id));
+                        break;
+                    }
+                }
+            }
+            match chosen {
+                Some(parent_opt) => {
+                    resolved_parent.insert(id, parent_opt);
+                }
+                None if saw_self_cycle => {
+                    raw_cycles.insert(vec![id.to_string(), id.to_string()]);
+                    resolved_parent.insert(id, None);
+                }
+                None => {
                     // Missing parent, non-folder parent, or cross-drive parent -> isolate at drive root.
                     orphaned_ids.insert(id.to_string());
                     resolved_parent.insert(id, None);
@@ -490,7 +504,7 @@ impl DriveTree {
 }
 
 /// Sanitizes a Google Drive filename for cross-platform OS safety (POSIX + Windows + macOS)
-/// while keeping the mapping deterministic and non-empty.
+/// while keeping the mapping deterministic, non-empty, confined, and within OS `NAME_MAX`.
 pub fn sanitize_filename(raw: &str) -> String {
     if raw == "." {
         return "_".to_string();
@@ -501,11 +515,13 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
+        let is_bidi = matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
         let illegal = matches!(
             ch,
             '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
         ) || (ch as u32) < 0x20
-            || ch == '\u{7f}';
+            || ch == '\u{7f}'
+            || is_bidi;
         if illegal {
             cleaned.push('_');
         } else {
@@ -515,61 +531,65 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     // Trim trailing spaces and dots (illegal on Windows NTFS/FAT).
     let trimmed = cleaned.trim_end_matches([' ', '.']);
-    let base = if trimmed.is_empty() {
-        if raw.is_empty() {
-            "_"
-        } else {
-            cleaned.as_str()
-        }
-    } else {
-        trimmed
-    };
-
-    let mut out = if base.is_empty() || base == "." {
+    let mut out = if trimmed.is_empty() || trimmed == "." {
         "_".to_string()
-    } else if base == ".." {
+    } else if trimmed == ".." {
         "__".to_string()
     } else {
-        base.to_string()
+        trimmed.to_string()
     };
 
     // Guard Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9),
-    // whether bare or followed by an extension (e.g., `CON.txt`).
+    // whether bare or followed by spaces/extension (e.g., `CON.txt`, `CON .txt`).
     let stem = out.split('.').next().unwrap_or("");
     if is_windows_reserved_device_name(stem) {
         out.insert(0, '_');
     }
 
+    // Enforce safe OS filename byte budget (leaving room for disambiguation/conflict suffixes
+    // under POSIX/macOS/Windows 255-byte `NAME_MAX`).
+    const MAX_SANITIZED_BYTES: usize = 200;
+    if out.len() > MAX_SANITIZED_BYTES {
+        let hash = md5_hex(raw.as_bytes());
+        let short_hash = hash.get(..8).unwrap_or(hash.as_str());
+        if let Some((stem_part, ext_part)) = split_stem_ext(&out) {
+            if ext_part.len() <= 20 {
+                let budget =
+                    MAX_SANITIZED_BYTES.saturating_sub(ext_part.len() + short_hash.len() + 2);
+                let trunc_stem =
+                    truncate_utf8_prefix(stem_part, budget).trim_end_matches([' ', '.']);
+                let safe_stem = if trunc_stem.is_empty() {
+                    "_"
+                } else {
+                    trunc_stem
+                };
+                out = format!("{safe_stem}_{short_hash}.{ext_part}");
+            } else {
+                let budget = MAX_SANITIZED_BYTES.saturating_sub(short_hash.len() + 1);
+                let trunc = truncate_utf8_prefix(&out, budget).trim_end_matches([' ', '.']);
+                let safe_prefix = if trunc.is_empty() { "_" } else { trunc };
+                out = format!("{safe_prefix}_{short_hash}");
+            }
+        } else {
+            let budget = MAX_SANITIZED_BYTES.saturating_sub(short_hash.len() + 1);
+            let trunc = truncate_utf8_prefix(&out, budget).trim_end_matches([' ', '.']);
+            let safe_prefix = if trunc.is_empty() { "_" } else { trunc };
+            out = format!("{safe_prefix}_{short_hash}");
+        }
+    }
+
     out
 }
 
-fn is_windows_reserved_device_name(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
 }
 
 /// Formats a disambiguated filename inserting `(<file_id>)` before the extension (if any).
@@ -648,48 +668,64 @@ fn is_ancestor_trashed<'a>(
     all_files: &'a BTreeMap<String, DriveFile>,
     memo: &mut BTreeMap<&'a str, bool>,
 ) -> bool {
+    let mut visiting: BTreeSet<&'a str> = BTreeSet::new();
+    is_ancestor_trashed_rec(id, all_files, &mut visiting, memo)
+}
+
+fn is_ancestor_trashed_rec<'a>(
+    id: &'a str,
+    all_files: &'a BTreeMap<String, DriveFile>,
+    visiting: &mut BTreeSet<&'a str>,
+    memo: &mut BTreeMap<&'a str, bool>,
+) -> bool {
     if let Some(&cached) = memo.get(id) {
         return cached;
     }
+    let Some((key, file)) = all_files.get_key_value(id) else {
+        return false;
+    };
+    let cur_key = key.as_str();
+    if file.trashed {
+        memo.insert(cur_key, true);
+        return true;
+    }
+    if !visiting.insert(cur_key) {
+        // Cycle of non-trashed nodes -> not trashed.
+        return false;
+    }
 
-    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
-    let mut chain: Vec<&'a str> = Vec::new();
-    let mut cur = id;
-    let mut result = false;
-
-    while let Some((key, file)) = all_files.get_key_value(cur) {
-        let cur_key = key.as_str();
-        if let Some(&cached) = memo.get(cur_key) {
-            result = cached;
-            break;
-        }
-        if file.trashed {
-            result = true;
-            break;
-        }
-        if !visited.insert(cur_key) {
-            // Cycle of non-trashed nodes -> not trashed.
-            result = false;
-            break;
-        }
-        chain.push(cur_key);
-        let Some(parent) = file.primary_parent() else {
-            break;
-        };
-        if parent == "root" || file.drive_id.as_deref() == Some(parent) {
-            break;
-        }
-        match all_files.get_key_value(parent) {
-            Some((pk, pf)) if pf.drive_id == file.drive_id => {
-                cur = pk.as_str();
+    let result = if file.parents.is_empty() {
+        false
+    } else {
+        // A multi-parent item is only hidden if EVERY declared parent leads to a trashed ancestor.
+        let mut any_live_parent = false;
+        let mut saw_in_drive_parent = false;
+        for parent in &file.parents {
+            let p = parent.as_str();
+            if p == "root" || file.drive_id.as_deref() == Some(p) {
+                any_live_parent = true;
+                break;
             }
-            _ => break,
+            match all_files.get_key_value(p) {
+                Some((pk, pf)) if pf.drive_id == file.drive_id => {
+                    saw_in_drive_parent = true;
+                    if !is_ancestor_trashed_rec(pk.as_str(), all_files, visiting, memo) {
+                        any_live_parent = true;
+                        break;
+                    }
+                }
+                _ => {
+                    // Missing or cross-drive parent -> orphaned at root (not trashed).
+                    any_live_parent = true;
+                    break;
+                }
+            }
         }
-    }
+        saw_in_drive_parent && !any_live_parent
+    };
 
-    for node in chain {
-        memo.insert(node, result);
-    }
+    visiting.remove(cur_key);
+    memo.insert(cur_key, result);
     result
 }
 

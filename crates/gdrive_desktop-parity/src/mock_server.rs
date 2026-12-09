@@ -1,5 +1,6 @@
 use gdrive_desktop_core::{
-    md5_hex, ChangeListPage, DriveChange, DriveFile, SharedDrive, MIME_OCTET_STREAM,
+    effective_capabilities, md5_hex, ChangeListPage, DriveChange, DriveFile, FileCapabilities,
+    SharedDrive, SharedDriveRole, MIME_OCTET_STREAM,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -41,9 +42,13 @@ struct MockServerState {
     forced_page_size: Option<usize>,
     corrupt_download_id: Option<String>,
     fault_queue: VecDeque<InjectedFault>,
+    /// Per-scope `(drive_key -> (min_valid_token_1based, http_status))` for expired token simulation.
+    min_valid_tokens: BTreeMap<String, (usize, u16)>,
     status_probe_count: usize,
     resumable_308_count: usize,
     faults_served_count: usize,
+    permission_denied_count: usize,
+    expired_token_rejections: usize,
 }
 
 impl MockServerState {
@@ -164,6 +169,64 @@ impl LiveMockDriveServer {
         if let Ok(mut st) = self.state.lock() {
             st.shared_drives.insert(drive.id.clone(), drive);
         }
+    }
+
+    /// Updates the membership role (and derived capabilities) of a Shared Drive dynamically.
+    pub fn set_shared_drive_role(&self, drive_id: &str, role: SharedDriveRole) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(sd) = st.shared_drives.get_mut(drive_id) {
+                sd.role = Some(role);
+                sd.capabilities = Some(role.capabilities());
+            }
+        }
+    }
+
+    /// Overrides explicit Drive v3 `capabilities` on a specific file dynamically.
+    pub fn set_file_capabilities(&self, file_id: &str, caps: FileCapabilities) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(f) = st.files.get_mut(file_id) {
+                f.capabilities = Some(caps);
+            }
+        }
+    }
+
+    /// Invalidates all `changes.list` page tokens strictly smaller than `min_valid_token`
+    /// for My Drive (`None`) or a specific Shared Drive (`Some(drive_id)`), returning `status`
+    /// (`410` Gone or `400` invalidPageToken).
+    pub fn expire_tokens_before(
+        &self,
+        drive_id: Option<&str>,
+        min_valid_token: usize,
+        status: u16,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            let key = drive_id.unwrap_or("my_drive").to_string();
+            st.min_valid_tokens.insert(key, (min_valid_token, status));
+        }
+    }
+
+    /// Returns the next `startPageToken` integer that would be issued right now.
+    pub fn current_head_token(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.change_log.len() + 1)
+            .unwrap_or(1)
+    }
+
+    /// Returns how many `403 insufficientFilePermissions` rejections the server emitted.
+    pub fn permission_denied_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.permission_denied_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many expired/invalid `pageToken` rejections (`410`/`400`) the server emitted.
+    pub fn expired_token_rejections(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.expired_token_rejections)
+            .unwrap_or(0)
     }
 
     /// Seeds a file (metadata + optional content bytes) and appends a `DriveChange`.
@@ -495,7 +558,7 @@ fn route_request(
             let token = (st.change_log.len() + 1).to_string();
             HttpResponse::json(200, &serde_json::json!({ "startPageToken": token }))
         }
-        ("GET", "/drive/v3/changes") => handle_changes_list(req, &st),
+        ("GET", "/drive/v3/changes") => handle_changes_list(req, &mut st),
         ("GET", "/drive/v3/files") => handle_files_list(req, &st),
         ("POST", "/upload/drive/v3/files") => handle_upload_init(req, None, &mut st, base_url),
         _ => {
@@ -528,15 +591,49 @@ fn route_request(
     }
 }
 
-fn handle_changes_list(req: &HttpRequest, st: &MockServerState) -> HttpResponse {
+fn handle_changes_list(req: &HttpRequest, st: &mut MockServerState) -> HttpResponse {
     let Some(token_str) = req.query.get("pageToken") else {
         return HttpResponse::json(400, &serde_json::json!({ "error": "missing pageToken" }));
     };
     let Ok(token_1based) = token_str.parse::<usize>() else {
-        return HttpResponse::json(400, &serde_json::json!({ "error": "invalid pageToken" }));
+        st.expired_token_rejections += 1;
+        return HttpResponse::json(
+            400,
+            &serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "message": "Invalid Value",
+                    "errors": [{ "reason": "invalidPageToken", "message": "Invalid pageToken" }]
+                }
+            }),
+        );
     };
-    let start_idx = token_1based.saturating_sub(1);
     let drive_filter = req.query.get("driveId").map(String::as_str);
+    let scope_key = drive_filter.unwrap_or("my_drive");
+    if let Some(&(min_valid, status)) = st.min_valid_tokens.get(scope_key) {
+        if token_1based < min_valid {
+            st.expired_token_rejections += 1;
+            let body = if status == 410 {
+                serde_json::json!({
+                    "error": {
+                        "code": 410,
+                        "message": "Change token expired; full resync required",
+                        "errors": [{ "reason": "gone", "message": "pageToken expired" }]
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "error": {
+                        "code": 400,
+                        "message": "Invalid Value",
+                        "errors": [{ "reason": "invalidPageToken", "message": "Invalid pageToken" }]
+                    }
+                })
+            };
+            return HttpResponse::json(status, &body);
+        }
+    }
+    let start_idx = token_1based.saturating_sub(1);
 
     let req_page_size = req
         .query
@@ -704,6 +801,53 @@ fn handle_upload_init(
         .as_deref()
         .and_then(|id| st.files.get(id).cloned());
 
+    let drive_id = parsed
+        .drive_id
+        .or_else(|| existing.as_ref().and_then(|f| f.drive_id.clone()));
+    let parents = parsed
+        .parents
+        .or_else(|| existing.as_ref().map(|f| f.parents.clone()))
+        .unwrap_or_default();
+
+    // Enforce Drive API v3 capabilities on update (`canEdit`) and creation (`canAddChildren`).
+    if let Some(ref existing_file) = existing {
+        let caps = effective_capabilities(existing_file, &st.shared_drives);
+        if !caps.can_edit {
+            st.permission_denied_count += 1;
+            return permission_denied_response(
+                "User does not have canEdit capability on this file",
+            );
+        }
+    } else {
+        let can_add = if let Some(first_parent) = parents.first() {
+            if let Some(pf) = st.files.get(first_parent) {
+                effective_capabilities(pf, &st.shared_drives).can_add_children
+            } else if let Some(ref did) = drive_id {
+                st.shared_drives
+                    .get(did)
+                    .map(SharedDrive::effective_capabilities)
+                    .map(|c| c.can_add_children)
+                    .unwrap_or(true)
+            } else {
+                true
+            }
+        } else if let Some(ref did) = drive_id {
+            st.shared_drives
+                .get(did)
+                .map(SharedDrive::effective_capabilities)
+                .map(|c| c.can_add_children)
+                .unwrap_or(true)
+        } else {
+            true
+        };
+        if !can_add {
+            st.permission_denied_count += 1;
+            return permission_denied_response(
+                "User does not have canAddChildren capability in target folder or Shared Drive",
+            );
+        }
+    }
+
     let name = parsed
         .name
         .or_else(|| existing.as_ref().map(|f| f.name.clone()))
@@ -713,13 +857,6 @@ fn handle_upload_init(
         .or_else(|| req.headers.get("x-upload-content-type").cloned())
         .or_else(|| existing.as_ref().map(|f| f.mime_type.clone()))
         .unwrap_or_else(|| MIME_OCTET_STREAM.to_string());
-    let parents = parsed
-        .parents
-        .or_else(|| existing.as_ref().map(|f| f.parents.clone()))
-        .unwrap_or_default();
-    let drive_id = parsed
-        .drive_id
-        .or_else(|| existing.as_ref().and_then(|f| f.drive_id.clone()));
     let expected_size = req
         .headers
         .get("x-upload-content-length")
@@ -871,6 +1008,20 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
         }
     };
 
+    let inherited_caps = st
+        .files
+        .get(&file_id)
+        .and_then(|f| f.capabilities)
+        .or_else(|| {
+            sess.drive_id
+                .as_deref()
+                .and_then(|did| st.shared_drives.get(did))
+                .and_then(|sd| {
+                    sd.capabilities
+                        .or_else(|| sd.role.map(|r| r.capabilities()))
+                })
+        });
+
     let file = DriveFile {
         id: file_id,
         name: sess.name,
@@ -882,6 +1033,7 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
         trashed: false,
         drive_id: sess.drive_id,
         shortcut_details: None,
+        capabilities: inherited_caps,
     };
 
     let saved = st.upsert_file_and_content(file, sess.buffer);
@@ -914,6 +1066,22 @@ fn handle_file_patch(req: &HttpRequest, file_id: &str, st: &mut MockServerState)
         serde_json::from_slice(&req.body).unwrap_or_default()
     };
 
+    let caps = effective_capabilities(&file, &st.shared_drives);
+    if body.name.is_some() && !caps.can_rename {
+        st.permission_denied_count += 1;
+        return permission_denied_response("User does not have canRename capability");
+    }
+    if body.trashed == Some(true) && !caps.can_trash_or_delete() {
+        st.permission_denied_count += 1;
+        return permission_denied_response("User does not have canTrash/canDelete capability");
+    }
+    if (req.query.contains_key("addParents") || req.query.contains_key("removeParents"))
+        && !caps.can_move_item_within_drive
+    {
+        st.permission_denied_count += 1;
+        return permission_denied_response("User does not have canMoveItemWithinDrive capability");
+    }
+
     if let Some(name) = body.name {
         file.name = name;
     }
@@ -940,6 +1108,23 @@ fn handle_file_patch(req: &HttpRequest, file_id: &str, st: &mut MockServerState)
     let saved = st.upsert_file_and_content(file, content);
     let val = serde_json::to_value(&saved).unwrap_or_default();
     HttpResponse::json(200, &val)
+}
+
+fn permission_denied_response(message: &str) -> HttpResponse {
+    HttpResponse::json(
+        403,
+        &serde_json::json!({
+            "error": {
+                "code": 403,
+                "message": message,
+                "errors": [{
+                    "domain": "global",
+                    "reason": "insufficientFilePermissions",
+                    "message": message
+                }]
+            }
+        }),
+    )
 }
 
 fn percent_decode(input: &str) -> String {

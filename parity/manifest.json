@@ -142,6 +142,71 @@
       "id": "28_live_two_client_shared_drives_and_shortcut_cycles",
       "description": "Two real on-disk clients syncing Shared Drives isolation, Workspace stub/export modes, and circular shortcut cycle termination over live HTTP",
       "fixture": "fixtures/28_live_two_client_shared_drives_and_shortcut_cycles.json"
+    },
+    {
+      "id": "29_watch_coalescer_debounce_and_atomic_saves",
+      "description": "Watch event coalescer burst debouncing, atomic editor-save rename coalescing, transient swap/tmp suppression, and ephemeral cancellation",
+      "fixture": "fixtures/29_watch_coalescer_debounce_and_atomic_saves.json"
+    },
+    {
+      "id": "30_live_watch_daemon_atomic_editor_save",
+      "description": "Live WatchDaemon monitoring real disk directory during Vim/VSCode atomic temp-rename save and syncing cleanly to second client",
+      "fixture": "fixtures/30_live_watch_daemon_atomic_editor_save.json"
+    },
+    {
+      "id": "31_live_watch_daemon_remote_poll_and_graceful_shutdown",
+      "description": "Live WatchDaemon detecting remote Drive v3 changes on poll interval with zero echo uploads and graceful shutdown",
+      "fixture": "fixtures/31_live_watch_daemon_remote_poll_and_graceful_shutdown.json"
+    },
+    {
+      "id": "32_shared_drive_roles_reader_commenter_readonly",
+      "description": "Shared Drive reader and commenter role enforcement protecting read-only files from unauthorized edits/trashes with zero data loss",
+      "fixture": "fixtures/32_shared_drive_roles_reader_commenter_readonly.json"
+    },
+    {
+      "id": "33_shared_drive_roles_writer_vs_file_organizer_vs_organizer",
+      "description": "Complete 5-role Drive v3 capability matrix (reader, commenter, writer, fileOrganizer, organizer) verified against planner mutations",
+      "fixture": "fixtures/33_shared_drive_roles_writer_vs_file_organizer_vs_organizer.json"
+    },
+    {
+      "id": "34_live_http_readonly_shared_drive_zero_403_loop",
+      "description": "Live HTTP read-only Shared Drive enforcement and dynamic server-side 403 downgrade recovery with local copy preservation and SQLite audit log",
+      "fixture": "fixtures/34_live_http_readonly_shared_drive_zero_403_loop.json"
+    },
+    {
+      "id": "35_http_expired_page_token_410_full_resync",
+      "description": "Live HTTP 410 Gone expired pageToken automatic full files.list resync protecting dirty local edits and resuming incremental changes.list",
+      "fixture": "fixtures/35_http_expired_page_token_410_full_resync.json"
+    },
+    {
+      "id": "36_http_invalid_page_token_400_shared_drive_resync",
+      "description": "Live HTTP 400 invalidPageToken on Shared Drive triggering full resync across My Drive + Shared Drives and resuming incremental polling",
+      "fixture": "fixtures/36_http_invalid_page_token_400_shared_drive_resync.json"
+    },
+    {
+      "id": "37_security_malicious_api_path_traversal_confinement",
+      "description": "Malicious Drive API filenames (../../etc/passwd, NUL/slash injection, Windows CON/PRN/AUX/COM1, all-dots) confined strictly inside local root",
+      "fixture": "fixtures/37_security_malicious_api_path_traversal_confinement.json"
+    },
+    {
+      "id": "38_security_multiparent_and_circular_folder_graph",
+      "description": "Adversarial multi-parent fallback, cross-drive parent isolation, self-loop folder, and 3-node circular folder graph deterministically broken",
+      "fixture": "fixtures/38_security_multiparent_and_circular_folder_graph.json"
+    },
+    {
+      "id": "39_security_local_symlink_escape_and_fifo_safety",
+      "description": "Local disk scanner safely skips escaping symlinks, cyclic directory symlinks, and POSIX FIFOs without escaping root or hanging",
+      "fixture": "fixtures/39_security_local_symlink_escape_and_fifo_safety.json"
+    },
+    {
+      "id": "40_scale_10000_item_tree_and_sqlite_wal",
+      "description": "10,000-item Drive tree materialization plus atomic SQLite WAL bulk commit and reload verified bijective and deterministic",
+      "fixture": "fixtures/40_scale_10000_item_tree_and_sqlite_wal.json"
+    },
+    {
+      "id": "41_live_watch_daemon_poll_fallback_e2e",
+      "description": "Live WatchDaemon running in deterministic PollWatcher fallback mode syncing local and remote changes cleanly over HTTP",
+      "fixture": "fixtures/41_live_watch_daemon_poll_fallback_e2e.json"
     }
   ]
 }

@@ -1,0 +1,13 @@
+{
+  "kind": "security_malicious_api_confinement",
+  "malicious_files": [
+    {"id": "f1", "name": "../../etc/passwd", "content": "escape-attempt-1"},
+    {"id": "f2", "name": "..\\..\\Windows\\System32\\cmd.exe", "content": "escape-attempt-2"},
+    {"id": "f3", "name": "bad\u0000slash/inject.txt", "content": "nul-slash"},
+    {"id": "f4", "name": "CON.txt", "content": "win-con"},
+    {"id": "f5", "name": "PRN", "content": "win-prn"},
+    {"id": "f6", "name": "AUX .doc", "content": "win-aux"},
+    {"id": "f7", "name": "COM1.pdf", "content": "win-com1"},
+    {"id": "f8", "name": "...", "content": "all-dots"}
+  ]
+}

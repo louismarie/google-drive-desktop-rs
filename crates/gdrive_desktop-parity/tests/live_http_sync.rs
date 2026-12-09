@@ -1,11 +1,16 @@
 use gdrive_desktop_core::{
-    md5_hex, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, FileMetadataPatch,
-    GDriveError, SharedDrive, ShortcutResolution, SyncPlanConfig, TreeConfig, WorkspacePolicy,
-    WorkspaceStub, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIN_CHUNK_GRANULARITY,
-    MY_DRIVE_TOKEN_KEY,
+    md5_hex, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, FileCapabilities,
+    FileMetadataPatch, GDriveError, SharedDrive, SharedDriveRole, ShortcutResolution,
+    SyncPlanConfig, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy, WorkspaceStub,
+    LOCAL_COPIES_DIR_NAME, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
 };
 use gdrive_desktop_parity::LiveMockDriveServer;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn fast_http_client(base_url: &str, chunk_size: u64) -> DriveHttpClient {
@@ -275,14 +280,8 @@ fn two_client_workspace_stub_vs_export_shared_drives_and_circular_shortcuts() {
     let server = LiveMockDriveServer::start().expect("start mock server");
     server.set_forced_page_size(Some(2)); // Exercise multi-page changes.list pagination!
 
-    server.register_shared_drive(SharedDrive {
-        id: "sd_eng".into(),
-        name: "Engineering".into(),
-    });
-    server.register_shared_drive(SharedDrive {
-        id: "sd_fin".into(),
-        name: "Finance".into(),
-    });
+    server.register_shared_drive(SharedDrive::new("sd_eng", "Engineering"));
+    server.register_shared_drive(SharedDrive::new("sd_fin", "Finance"));
 
     // My Drive Workspace Docs + Circular Shortcuts
     server.seed_file(
@@ -505,4 +504,461 @@ fn http_patch_rename_move_and_trash_roundtrip() {
     let fetched = http.list_all_changes(&start_tok, None, Some(1)).unwrap();
     assert_eq!(fetched.changes.len(), 2);
     assert_eq!(fetched.pages_fetched, 2);
+}
+
+#[test]
+fn live_watch_daemon_atomic_editor_save_uploads_cleanly_to_second_client() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    let tmp_a = TempDir::new().unwrap();
+    let tmp_b = TempDir::new().unwrap();
+    let dir_a = tmp_a.path().join("client_a");
+    let dir_b = tmp_b.path().join("client_b");
+    let db_a = tmp_a.path().join("client_a.db");
+    let db_b = tmp_b.path().join("client_b.db");
+
+    let client_a = DiskSyncClient::open(
+        &dir_a,
+        &db_a,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let watch_cfg = WatchConfig {
+        debounce_ms: 80,
+        max_batch_wait_ms: 400,
+        remote_poll_interval_ms: 5_000,
+        poll_fallback_interval_ms: 60,
+        use_poll_fallback: false,
+        sync_on_start: true,
+        flush_on_shutdown: true,
+        max_sync_cycles: None,
+        max_duration_ms: Some(5_000),
+    };
+
+    let dir_a_writer = dir_a.clone();
+    let daemon_thread = thread::spawn(move || {
+        let mut daemon = WatchDaemon::new(client_a, watch_cfg);
+        daemon.run_until(stop_bg)
+    });
+
+    // Give the watcher thread a moment to initialize and complete startup sync.
+    thread::sleep(Duration::from_millis(120));
+
+    // Simulate an atomic editor save (Vim/VSCode/JetBrains style):
+    // 1. Write transient swap + temp files (must NOT be uploaded!)
+    fs::write(dir_a_writer.join(".Design.md.swp"), b"vim-swap-junk").unwrap();
+    fs::write(dir_a_writer.join("Design.md.tmp"), b"draft v1").unwrap();
+    fs::write(dir_a_writer.join("Design.md.tmp"), b"final atomic save v2").unwrap();
+    // 2. Atomically rename temp file into final target filename.
+    fs::rename(
+        dir_a_writer.join("Design.md.tmp"),
+        dir_a_writer.join("Design.md"),
+    )
+    .unwrap();
+
+    // Wait for debounce window + upload, then signal graceful shutdown.
+    let mut synced = false;
+    for _ in 0..40 {
+        if server
+            .snapshot_files()
+            .values()
+            .any(|f| f.name == "Design.md")
+        {
+            synced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::SeqCst);
+
+    let report = daemon_thread
+        .join()
+        .unwrap()
+        .expect("daemon exited cleanly");
+    assert!(synced, "watch daemon must upload atomic save Design.md");
+    assert_eq!(report.shutdown_reason, "graceful_signal");
+    assert!(report.total_uploads >= 1);
+
+    // Transient .swp / .tmp files must NEVER have been uploaded to Drive!
+    let srv_names: Vec<String> = server
+        .snapshot_files()
+        .values()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(srv_names, vec!["Design.md".to_string()]);
+
+    // Client B pulls and receives the exact final atomic save bytes!
+    let mut client_b = DiskSyncClient::open(
+        &dir_b,
+        &db_b,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client_b.sync_once().unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_b.join("Design.md")).unwrap(),
+        "final atomic save v2"
+    );
+}
+
+#[test]
+fn live_watch_daemon_poll_fallback_detects_remote_changes_with_zero_echo() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("watched");
+    let db = tmp.path().join("watched.db");
+
+    let client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let watch_cfg = WatchConfig {
+        debounce_ms: 60,
+        max_batch_wait_ms: 250,
+        remote_poll_interval_ms: 100,
+        poll_fallback_interval_ms: 60,
+        use_poll_fallback: true,
+        sync_on_start: true,
+        flush_on_shutdown: true,
+        max_sync_cycles: None,
+        max_duration_ms: Some(4_000),
+    };
+
+    let daemon_thread = thread::spawn(move || {
+        let mut daemon = WatchDaemon::new(client, watch_cfg);
+        daemon.run_until(stop_bg)
+    });
+
+    thread::sleep(Duration::from_millis(80));
+    // Remote peer uploads a new file directly to the Drive server.
+    server.seed_file(
+        DriveFile::regular("f_rem", "RemotePush.txt", ""),
+        b"pushed from cloud".to_vec(),
+    );
+
+    let target = dir.join("RemotePush.txt");
+    let mut downloaded = false;
+    for _ in 0..40 {
+        if target.is_file() {
+            downloaded = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::SeqCst);
+
+    let report = daemon_thread
+        .join()
+        .unwrap()
+        .expect("poll fallback daemon ok");
+    assert!(downloaded, "watch daemon must download remote file on poll");
+    assert_eq!(report.watcher_backend, "poll_fallback");
+    assert_eq!(report.total_downloads, 1);
+    assert_eq!(
+        report.total_uploads, 0,
+        "download must not echo back as upload"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "pushed from cloud");
+}
+
+#[test]
+fn live_readonly_shared_drive_preserves_edits_and_avoids_403_loop() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.register_shared_drive(
+        SharedDrive::new("sd_ro", "CompanyPolicies").with_role(SharedDriveRole::Reader),
+    );
+    server.seed_file(
+        DriveFile::regular("f_policy", "Policy.txt", "")
+            .with_drive("sd_ro")
+            .with_parent("sd_ro")
+            .with_role(SharedDriveRole::Reader),
+        b"official canonical policy v1".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_sec", "Security.txt", "")
+            .with_drive("sd_ro")
+            .with_parent("sd_ro")
+            .with_role(SharedDriveRole::Reader),
+        b"official security rules".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("client");
+    let db = tmp.path().join("client.db");
+
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    let policy_path = dir.join("Shared Drives/CompanyPolicies/Policy.txt");
+    let sec_path = dir.join("Shared Drives/CompanyPolicies/Security.txt");
+    let extra_path = dir.join("Shared Drives/CompanyPolicies/UnauthorizedNote.txt");
+
+    // Local user edits read-only Policy.txt, deletes read-only Security.txt, and creates a new file.
+    fs::write(&policy_path, b"my local annotations on policy").unwrap();
+    fs::remove_file(&sec_path).unwrap();
+    fs::write(&extra_path, b"local draft inside readonly drive").unwrap();
+
+    let rep = client.sync_once().unwrap();
+    // Proactive capability enforcement: ZERO 403 HTTP errors sent to server!
+    assert_eq!(server.permission_denied_count(), 0);
+    assert_eq!(rep.uploads, 0);
+    assert_eq!(rep.readonly_violations, 3);
+    assert_eq!(rep.conflicts_preserved, 2);
+
+    // Canonical read-only files are restored cleanly on disk!
+    assert_eq!(
+        fs::read_to_string(&policy_path).unwrap(),
+        "official canonical policy v1"
+    );
+    assert_eq!(
+        fs::read_to_string(&sec_path).unwrap(),
+        "official security rules"
+    );
+    assert!(!extra_path.exists());
+
+    // User's local edits are safely preserved inside `.gdrive-local-copies/` (zero data loss!).
+    let preserved_edit = dir.join(format!(
+        "{LOCAL_COPIES_DIR_NAME}/Shared Drives/CompanyPolicies/Policy (conflict copy f_policy).txt"
+    ));
+    assert_eq!(
+        fs::read_to_string(&preserved_edit).unwrap(),
+        "my local annotations on policy"
+    );
+
+    // SQLite audit_log recorded all read-only enforcements!
+    let audits = client.db().list_audit_events().unwrap();
+    assert!(audits.iter().any(|e| e.event_kind == "read_only_enforced"));
+
+    // Next sync is a clean 0-action no-op (zero retry loop!).
+    let rep2 = client.sync_once().unwrap();
+    assert_eq!(rep2.actions_planned, 0);
+    assert_eq!(server.permission_denied_count(), 0);
+}
+
+#[test]
+fn live_dynamic_server_403_permission_downgrade_recovers_without_data_loss() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.register_shared_drive(
+        SharedDrive::new("sd_dyn", "TeamDocs").with_role(SharedDriveRole::Writer),
+    );
+    server.seed_file(
+        DriveFile::regular("f_doc", "Plan.txt", "")
+            .with_drive("sd_dyn")
+            .with_parent("sd_dyn")
+            .with_role(SharedDriveRole::Writer),
+        b"v1-writable".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("client");
+    let db = tmp.path().join("client.db");
+
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // Admin downgrades the user to Reader on the server WITHOUT pushing a change event first!
+    server.set_shared_drive_role("sd_dyn", SharedDriveRole::Reader);
+    server.set_file_capabilities("f_doc", FileCapabilities::read_only());
+
+    // Client thinks it still has Writer permissions and edits Plan.txt locally.
+    let plan_path = dir.join("Shared Drives/TeamDocs/Plan.txt");
+    fs::write(&plan_path, b"offline edit after downgrade").unwrap();
+
+    // Sync encounters real HTTP 403 insufficientFilePermissions ONCE (no retry loop!),
+    // preserves the user's edit safely, restores canonical file, and updates cached capabilities!
+    let rep = client.sync_once().unwrap();
+    assert_eq!(server.permission_denied_count(), 1);
+    assert_eq!(client.http().retries_performed(), 0);
+    assert_eq!(rep.readonly_violations, 1);
+    assert_eq!(rep.conflicts_preserved, 1);
+    assert_eq!(fs::read_to_string(&plan_path).unwrap(), "v1-writable");
+
+    let preserved = dir.join(format!(
+        "{LOCAL_COPIES_DIR_NAME}/Shared Drives/TeamDocs/Plan (conflict copy f_doc).txt"
+    ));
+    assert_eq!(
+        fs::read_to_string(&preserved).unwrap(),
+        "offline edit after downgrade"
+    );
+
+    // Follow-up sync is 0 actions and 0 extra 403s!
+    assert_eq!(client.sync_once().unwrap().actions_planned, 0);
+    assert_eq!(server.permission_denied_count(), 1);
+}
+
+#[test]
+fn live_expired_page_token_410_and_400_full_resync_protects_dirty_edits() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.register_shared_drive(SharedDrive::new("sd_ops", "Ops"));
+    server.seed_file(
+        DriveFile::regular("f_dirty", "WorkInProgress.txt", ""),
+        b"baseline-v1".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_sd", "Runbook.txt", "")
+            .with_drive("sd_ops")
+            .with_parent("sd_ops"),
+        b"ops-v1".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("client");
+    let db = tmp.path().join("client.db");
+
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // Remote adds a brand-new file AND updates WorkInProgress.txt while client is offline,
+    // then expires My Drive's old pageToken with HTTP 410 Gone!
+    server.seed_file(
+        DriveFile::regular("f_new_remote", "Announcement.txt", ""),
+        b"added while offline".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_dirty", "WorkInProgress.txt", ""),
+        b"remote-v2-conflict".to_vec(),
+    );
+    let head_now = server.current_head_token();
+    server.expire_tokens_before(None, head_now, 410);
+
+    // Local user also has an unsynced dirty edit on WorkInProgress.txt!
+    let wip_path = dir.join("My Drive/WorkInProgress.txt");
+    fs::write(&wip_path, b"local-dirty-edit-must-survive-410").unwrap();
+
+    let rep_410 = client.sync_once().unwrap();
+    assert!(rep_410.full_resync_triggered);
+    assert_eq!(server.expired_token_rejections(), 1);
+    assert_eq!(rep_410.conflicts_preserved, 1);
+
+    // Dirty local edit was preserved in conflict copy AND remote v2 + Announcement.txt downloaded!
+    assert_eq!(fs::read_to_string(&wip_path).unwrap(), "remote-v2-conflict");
+    assert_eq!(
+        fs::read_to_string(dir.join("My Drive/WorkInProgress (conflict copy f_dirty).txt"))
+            .unwrap(),
+        "local-dirty-edit-must-survive-410"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("My Drive/Announcement.txt")).unwrap(),
+        "added while offline"
+    );
+
+    // Next sync resumes normal incremental `changes.list` with ZERO resync!
+    let rep_inc = client.sync_once().unwrap();
+    assert!(!rep_inc.full_resync_triggered);
+    assert_eq!(rep_inc.actions_planned, 0);
+
+    // Now expire the Shared Drive token with HTTP 400 invalidPageToken and add a Shared Drive file!
+    server.seed_file(
+        DriveFile::regular("f_sd2", "Postmortem.txt", "")
+            .with_drive("sd_ops")
+            .with_parent("sd_ops"),
+        b"ops-v2".to_vec(),
+    );
+    let head_sd = server.current_head_token();
+    server.expire_tokens_before(Some("sd_ops"), head_sd, 400);
+
+    let rep_400 = client.sync_once().unwrap();
+    assert!(rep_400.full_resync_triggered);
+    assert_eq!(server.expired_token_rejections(), 2);
+    assert_eq!(
+        fs::read_to_string(dir.join("Shared Drives/Ops/Postmortem.txt")).unwrap(),
+        "ops-v2"
+    );
+    assert!(!client.sync_once().unwrap().full_resync_triggered);
+}
+
+#[test]
+fn live_malicious_api_filenames_and_local_symlinks_fifo_confined_safely() {
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.seed_file(
+        DriveFile::regular("f_trav", "../../etc/passwd", ""),
+        b"harmless-remote-bytes".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_res", "CON.txt", ""),
+        b"reserved-name-bytes".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_nul", "bad\0slash/name.txt", ""),
+        b"nul-slash-bytes".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("sync_root");
+    let db = tmp.path().join("sync.db");
+    let outside_secret = tmp.path().join("outside_secret.txt");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&outside_secret, b"MUST_NEVER_BE_UPLOADED").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, dir.join("escape_symlink.txt")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("cyclic_dir_symlink")).unwrap();
+        let _ = std::process::Command::new("mkfifo")
+            .arg(dir.join("blocking_fifo"))
+            .status();
+    }
+
+    let mut client = DiskSyncClient::open(
+        &dir,
+        &db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    let rep = client.sync_once().unwrap();
+    assert_eq!(rep.downloads, 3);
+    assert_eq!(rep.uploads, 0, "symlinks and FIFOs must NEVER be uploaded");
+
+    // All three malicious remote files were sanitized and confined strictly inside `dir`!
+    assert_eq!(
+        fs::read_to_string(dir.join(".._.._etc_passwd")).unwrap(),
+        "harmless-remote-bytes"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("_CON.txt")).unwrap(),
+        "reserved-name-bytes"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("bad_slash_name.txt")).unwrap(),
+        "nul-slash-bytes"
+    );
+
+    #[cfg(unix)]
+    {
+        assert!(rep
+            .skipped_special_entries
+            .contains(&"escape_symlink.txt".to_string()));
+        assert!(rep
+            .skipped_special_entries
+            .contains(&"cyclic_dir_symlink".to_string()));
+    }
 }

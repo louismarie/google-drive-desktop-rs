@@ -1,5 +1,8 @@
 use crate::error::GDriveError;
-use crate::model::{DriveFile, DriveItem, SharedDrive, MIME_SHORTCUT};
+use crate::model::{
+    can_add_child_in_parent, effective_capabilities, DriveFile, DriveItem, SharedDrive,
+    MIME_SHORTCUT,
+};
 use crate::tree::{
     disambiguate_with_id, sanitize_filename, split_stem_ext, DriveTree, MaterializedTree,
     ShortcutResolution, TreeConfig,
@@ -76,6 +79,11 @@ pub enum ConflictReason {
     EditEdit,
     RenameRename,
     MoveMove,
+    ReadOnlyLocalEdit,
+    ReadOnlyLocalRename,
+    ReadOnlyLocalMove,
+    ReadOnlyLocalTrash,
+    ReadOnlyLocalCreate,
 }
 
 /// Configuration for the three-way sync planner.
@@ -205,6 +213,15 @@ pub enum SyncAction {
         local_path: String,
         resolution: ShortcutResolution,
     },
+    AuditReadOnly {
+        file_id: String,
+        local_path: String,
+        attempted_operation: String,
+        required_capability: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preserved_copy_name: Option<String>,
+        detail: String,
+    },
 }
 
 /// Full output of the three-way sync planner.
@@ -243,6 +260,12 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
     let local_drive_tree = DriveTree::from_files(&snapshot.local, &snapshot.shared_drives);
     let remote_tree = remote_drive_tree.materialize(&snapshot.config.tree_config)?;
     let local_tree = local_drive_tree.materialize(&snapshot.config.tree_config)?;
+
+    let shared_drive_map: BTreeMap<String, SharedDrive> = snapshot
+        .shared_drives
+        .iter()
+        .map(|sd| (sd.id.clone(), sd.clone()))
+        .collect();
 
     let bmap: BTreeMap<&str, &DriveFile> = snapshot
         .baseline
@@ -297,20 +320,44 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
             // New local item not yet on remote.
             (None, Some(l), None) if !l.trashed => {
                 let local_path = materialized_path_for(&local_tree, id, &l.name);
-                let chunks = if l.is_folder() {
-                    Vec::new()
+                if !can_add_child_in_parent(
+                    l.primary_parent(),
+                    l.drive_id.as_deref(),
+                    &rmap,
+                    &shared_drive_map,
+                ) {
+                    let copy_name = conflict_copy_name(&l.name, id);
+                    actions.push(SyncAction::PreserveConflictCopy {
+                        file_id: id.to_string(),
+                        original_name: l.name.clone(),
+                        conflict_copy_name: copy_name.clone(),
+                        reason: ConflictReason::ReadOnlyLocalCreate,
+                    });
+                    actions.push(SyncAction::AuditReadOnly {
+                        file_id: id.to_string(),
+                        local_path,
+                        attempted_operation: "create".to_string(),
+                        required_capability: "canAddChildren".to_string(),
+                        preserved_copy_name: Some(copy_name),
+                        detail: "cannot create file in read-only parent; preserved locally"
+                            .to_string(),
+                    });
                 } else {
-                    plan_resumable_upload(l.size, chunk_size)?
-                };
-                actions.push(SyncAction::Upload {
-                    file_id: id.to_string(),
-                    local_path,
-                    name: l.name.clone(),
-                    parent_id: l.primary_parent().map(str::to_string),
-                    drive_id: l.drive_id.clone(),
-                    size: l.size,
-                    chunks,
-                });
+                    let chunks = if l.is_folder() {
+                        Vec::new()
+                    } else {
+                        plan_resumable_upload(l.size, chunk_size)?
+                    };
+                    actions.push(SyncAction::Upload {
+                        file_id: id.to_string(),
+                        local_path,
+                        name: l.name.clone(),
+                        parent_id: l.primary_parent().map(str::to_string),
+                        drive_id: l.drive_id.clone(),
+                        size: l.size,
+                        chunks,
+                    });
+                }
             }
 
             // Both sides have an entry for the same fileId without a prior baseline.
@@ -402,6 +449,7 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
             // Previously synced item removed locally (missing from local scan).
             (Some(b), None, Some(r)) => {
                 if !r.trashed {
+                    let caps = effective_capabilities(r, &shared_drive_map);
                     if content_differs(r, b) {
                         let local_path = materialized_path_for(&remote_tree, id, &r.name);
                         let workspace = build_workspace_placeholder(
@@ -414,6 +462,29 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
                             original_name: r.name.clone(),
                             conflict_copy_name: conflict_copy_name(&r.name, id),
                             reason: ConflictReason::LocalTrashedVsRemoteEdit,
+                        });
+                        actions.push(SyncAction::Download {
+                            file_id: id.to_string(),
+                            local_path,
+                            remote_name: r.name.clone(),
+                            mime_type: r.mime_type.clone(),
+                            workspace,
+                        });
+                    } else if !caps.can_trash_or_delete() {
+                        let local_path = materialized_path_for(&remote_tree, id, &r.name);
+                        let workspace = build_workspace_placeholder(
+                            id,
+                            &r.mime_type,
+                            &snapshot.config.tree_config.workspace_policy,
+                        )?;
+                        actions.push(SyncAction::AuditReadOnly {
+                            file_id: id.to_string(),
+                            local_path: local_path.clone(),
+                            attempted_operation: "trash".to_string(),
+                            required_capability: "canTrash".to_string(),
+                            preserved_copy_name: None,
+                            detail: "cannot trash read-only item; restored canonical file"
+                                .to_string(),
                         });
                         actions.push(SyncAction::Download {
                             file_id: id.to_string(),
@@ -440,6 +511,8 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
                     r,
                     &local_tree,
                     &remote_tree,
+                    &rmap,
+                    &shared_drive_map,
                     snapshot,
                     chunk_size,
                     &mut actions,
@@ -465,10 +538,13 @@ fn plan_three_way_item(
     remote: &DriveFile,
     local_tree: &MaterializedTree,
     remote_tree: &MaterializedTree,
+    remote_by_id: &BTreeMap<&str, &DriveFile>,
+    shared_drives: &BTreeMap<String, SharedDrive>,
     snapshot: &SyncSnapshot,
     chunk_size: u64,
     actions: &mut Vec<SyncAction>,
 ) -> Result<(), GDriveError> {
+    let caps = effective_capabilities(remote, shared_drives);
     let local_edited = content_differs(local, base);
     let remote_edited = content_differs(remote, base);
     let local_renamed = local.name != base.name;
@@ -519,6 +595,28 @@ fn plan_three_way_item(
                 mime_type: remote.mime_type.clone(),
                 workspace,
             });
+        } else if !caps.can_trash_or_delete() {
+            let local_path = materialized_path_for(remote_tree, id, &remote.name);
+            let workspace = build_workspace_placeholder(
+                id,
+                &remote.mime_type,
+                &snapshot.config.tree_config.workspace_policy,
+            )?;
+            actions.push(SyncAction::AuditReadOnly {
+                file_id: id.to_string(),
+                local_path: local_path.clone(),
+                attempted_operation: "trash".to_string(),
+                required_capability: "canTrash".to_string(),
+                preserved_copy_name: None,
+                detail: "cannot trash read-only item; restored canonical file".to_string(),
+            });
+            actions.push(SyncAction::Download {
+                file_id: id.to_string(),
+                local_path,
+                remote_name: remote.name.clone(),
+                mime_type: remote.mime_type.clone(),
+                workspace,
+            });
         } else {
             actions.push(SyncAction::TrashRemote {
                 file_id: id.to_string(),
@@ -558,13 +656,45 @@ fn plan_three_way_item(
             });
         }
         (true, false) => {
-            actions.push(SyncAction::MoveRemote {
-                file_id: id.to_string(),
-                from_parent: remote.primary_parent().map(str::to_string),
-                to_parent: local.primary_parent().map(str::to_string),
-                from_drive: remote.drive_id.clone(),
-                to_drive: local.drive_id.clone(),
-            });
+            let target_writable = can_add_child_in_parent(
+                local.primary_parent(),
+                local.drive_id.as_deref(),
+                remote_by_id,
+                shared_drives,
+            );
+            if !caps.can_move_item_within_drive || !target_writable {
+                let local_path = materialized_path_for(remote_tree, id, &remote.name);
+                let req_cap = if !caps.can_move_item_within_drive {
+                    "canMoveItemWithinDrive"
+                } else {
+                    "canAddChildren"
+                };
+                actions.push(SyncAction::AuditReadOnly {
+                    file_id: id.to_string(),
+                    local_path: local_path.clone(),
+                    attempted_operation: "move".to_string(),
+                    required_capability: req_cap.to_string(),
+                    preserved_copy_name: None,
+                    detail: "cannot move item without permission; restored canonical location"
+                        .to_string(),
+                });
+                actions.push(SyncAction::MoveLocal {
+                    file_id: id.to_string(),
+                    from_parent: local.primary_parent().map(str::to_string),
+                    to_parent: remote.primary_parent().map(str::to_string),
+                    from_drive: local.drive_id.clone(),
+                    to_drive: remote.drive_id.clone(),
+                    local_path,
+                });
+            } else {
+                actions.push(SyncAction::MoveRemote {
+                    file_id: id.to_string(),
+                    from_parent: remote.primary_parent().map(str::to_string),
+                    to_parent: local.primary_parent().map(str::to_string),
+                    from_drive: remote.drive_id.clone(),
+                    to_drive: local.drive_id.clone(),
+                });
+            }
         }
         (true, true)
             if local.primary_parent() != remote.primary_parent()
@@ -601,11 +731,29 @@ fn plan_three_way_item(
             });
         }
         (true, false) => {
-            actions.push(SyncAction::RenameRemote {
-                file_id: id.to_string(),
-                from_name: remote.name.clone(),
-                to_name: local.name.clone(),
-            });
+            if !caps.can_rename {
+                let local_path = materialized_path_for(remote_tree, id, &remote.name);
+                actions.push(SyncAction::AuditReadOnly {
+                    file_id: id.to_string(),
+                    local_path: local_path.clone(),
+                    attempted_operation: "rename".to_string(),
+                    required_capability: "canRename".to_string(),
+                    preserved_copy_name: None,
+                    detail: "cannot rename read-only item; restored canonical name".to_string(),
+                });
+                actions.push(SyncAction::RenameLocal {
+                    file_id: id.to_string(),
+                    from_name: local.name.clone(),
+                    to_name: remote.name.clone(),
+                    local_path,
+                });
+            } else {
+                actions.push(SyncAction::RenameRemote {
+                    file_id: id.to_string(),
+                    from_name: remote.name.clone(),
+                    to_name: local.name.clone(),
+                });
+            }
         }
         (true, true) if local.name != remote.name => {
             let local_path = materialized_path_for(remote_tree, id, &remote.name);
@@ -625,17 +773,48 @@ fn plan_three_way_item(
         _ => {}
     }
 
-    // 5. Content changes (with edit-edit conflict copy preservation).
+    // 5. Content changes (with edit-edit conflict copy preservation and capability enforcement).
     match (local_edited, remote_edited) {
         (true, false) => {
-            let local_path = materialized_path_for(local_tree, id, &local.name);
-            let chunks = plan_resumable_upload(local.size, chunk_size)?;
-            actions.push(SyncAction::UpdateRemote {
-                file_id: id.to_string(),
-                local_path,
-                size: local.size,
-                chunks,
-            });
+            if !caps.can_edit {
+                let local_path = materialized_path_for(remote_tree, id, &remote.name);
+                let copy_name = conflict_copy_name(&local.name, id);
+                let workspace = build_workspace_placeholder(
+                    id,
+                    &remote.mime_type,
+                    &snapshot.config.tree_config.workspace_policy,
+                )?;
+                actions.push(SyncAction::PreserveConflictCopy {
+                    file_id: id.to_string(),
+                    original_name: local.name.clone(),
+                    conflict_copy_name: copy_name.clone(),
+                    reason: ConflictReason::ReadOnlyLocalEdit,
+                });
+                actions.push(SyncAction::AuditReadOnly {
+                    file_id: id.to_string(),
+                    local_path: local_path.clone(),
+                    attempted_operation: "edit".to_string(),
+                    required_capability: "canEdit".to_string(),
+                    preserved_copy_name: Some(copy_name),
+                    detail: "cannot edit read-only item; preserved local copy and restored canonical file"
+                        .to_string(),
+                });
+                actions.push(SyncAction::UpdateLocal {
+                    file_id: id.to_string(),
+                    local_path,
+                    remote_name: remote.name.clone(),
+                    workspace,
+                });
+            } else {
+                let local_path = materialized_path_for(local_tree, id, &local.name);
+                let chunks = plan_resumable_upload(local.size, chunk_size)?;
+                actions.push(SyncAction::UpdateRemote {
+                    file_id: id.to_string(),
+                    local_path,
+                    size: local.size,
+                    chunks,
+                });
+            }
         }
         (false, true) => {
             let local_path = materialized_path_for(remote_tree, id, &remote.name);
@@ -658,12 +837,29 @@ fn plan_three_way_item(
                 &remote.mime_type,
                 &snapshot.config.tree_config.workspace_policy,
             )?;
+            let reason = if !caps.can_edit {
+                ConflictReason::ReadOnlyLocalEdit
+            } else {
+                ConflictReason::EditEdit
+            };
+            let copy_name = conflict_copy_name(&local.name, id);
             actions.push(SyncAction::PreserveConflictCopy {
                 file_id: id.to_string(),
                 original_name: local.name.clone(),
-                conflict_copy_name: conflict_copy_name(&local.name, id),
-                reason: ConflictReason::EditEdit,
+                conflict_copy_name: copy_name.clone(),
+                reason,
             });
+            if !caps.can_edit {
+                actions.push(SyncAction::AuditReadOnly {
+                    file_id: id.to_string(),
+                    local_path: local_path.clone(),
+                    attempted_operation: "edit".to_string(),
+                    required_capability: "canEdit".to_string(),
+                    preserved_copy_name: Some(copy_name),
+                    detail: "cannot edit read-only item during remote update; preserved local copy"
+                        .to_string(),
+                });
+            }
             actions.push(SyncAction::UpdateLocal {
                 file_id: id.to_string(),
                 local_path,
