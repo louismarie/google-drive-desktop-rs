@@ -74,6 +74,18 @@ pub enum GDriveError {
     #[error("simulated mid-upload crash after {chunks_uploaded} chunk(s)")]
     SimulatedCrash { chunks_uploaded: usize },
 
+    #[error("simulated mid-download crash after {bytes_downloaded} byte(s)")]
+    SimulatedDownloadCrash { bytes_downloaded: u64 },
+
+    #[error("authentication error (status={status:?}): {message}")]
+    Auth {
+        status: Option<u16>,
+        message: String,
+    },
+
+    #[error("item not found: {0}")]
+    NotFound(String),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 

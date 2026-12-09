@@ -1,6 +1,6 @@
 use gdrive_desktop_core::{
-    effective_capabilities, md5_hex, ChangeListPage, DriveChange, DriveFile, FileCapabilities,
-    SharedDrive, SharedDriveRole, MIME_OCTET_STREAM,
+    effective_capabilities, md5_hex, sha256_hex, ChangeListPage, DriveChange, DriveFile,
+    FileCapabilities, SharedDrive, SharedDriveRole, MIME_OCTET_STREAM,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -49,16 +49,33 @@ struct MockServerState {
     faults_served_count: usize,
     permission_denied_count: usize,
     expired_token_rejections: usize,
+    range_requests_served: usize,
+    convert_uploads_served: usize,
+    oauth_refreshes_served: usize,
+    unauthorized_401_count: usize,
+    /// When `Some(tok)`, all `/drive/v3/*` and `/upload/*` endpoints require `Authorization: Bearer <tok>`.
+    required_bearer_token: Option<String>,
+    /// Optional OAuth2 refresh rule: `(expected_refresh_token, new_access_token, rotated_refresh_token)`.
+    oauth_refresh_rule: Option<(String, String, Option<String>)>,
 }
 
 impl MockServerState {
     fn upsert_file_and_content(&mut self, mut file: DriveFile, content: Vec<u8>) -> DriveFile {
+        let prev_version = self
+            .files
+            .get(&file.id)
+            .and_then(|f| f.version)
+            .unwrap_or(0);
+        if file.version.is_none() {
+            file.version = Some(prev_version.saturating_add(1));
+        }
         if !file.is_folder()
             && !file.is_shortcut()
             && !file.mime_type.starts_with("application/vnd.google-apps.")
         {
             file.size = content.len() as u64;
             file.md5_checksum = Some(md5_hex(&content));
+            file.sha256_checksum = Some(sha256_hex(&content));
             self.contents.insert(file.id.clone(), content);
         } else if !content.is_empty() {
             self.contents.insert(file.id.clone(), content);
@@ -329,6 +346,51 @@ impl LiveMockDriveServer {
             .map(|st| st.faults_served_count)
             .unwrap_or(0)
     }
+
+    /// Configures Bearer token enforcement on all Drive API endpoints and an OAuth2 refresh rule
+    /// for `POST /oauth2/v4/token` (and `POST /token`).
+    pub fn configure_oauth(
+        &self,
+        required_bearer_token: Option<String>,
+        refresh_rule: Option<(String, String, Option<String>)>,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            st.required_bearer_token = required_bearer_token;
+            st.oauth_refresh_rule = refresh_rule;
+        }
+    }
+
+    /// Returns how many HTTP `Range:` download requests (`206 Partial Content`) were served.
+    pub fn range_requests_served(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.range_requests_served)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many `convert=true` Workspace conversion uploads were served.
+    pub fn convert_uploads_served(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.convert_uploads_served)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many OAuth2 token refreshes were served.
+    pub fn oauth_refreshes_served(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.oauth_refreshes_served)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many `401 Unauthorized` rejections were emitted.
+    pub fn unauthorized_401_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.unauthorized_401_count)
+            .unwrap_or(0)
+    }
 }
 
 impl Drop for LiveMockDriveServer {
@@ -395,11 +457,14 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         201 => "Created",
+        206 => "Partial Content",
         308 => "Resume Incomplete",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         410 => "Gone",
+        416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -539,6 +604,30 @@ fn route_request(
         return HttpResponse::empty(500);
     };
 
+    // OAuth2 token refresh endpoint (never gated by existing Bearer token).
+    if req.method == "POST" && (req.path == "/oauth2/v4/token" || req.path == "/token") {
+        return handle_oauth_token_refresh(req, &mut st);
+    }
+
+    // Optional Bearer token authentication check for Drive API endpoints.
+    if let Some(ref required) = st.required_bearer_token {
+        let expected_hdr = format!("Bearer {required}");
+        let actual_hdr = req.headers.get("authorization").map(String::as_str);
+        if actual_hdr != Some(expected_hdr.as_str()) {
+            st.unauthorized_401_count += 1;
+            return HttpResponse::json(
+                401,
+                &serde_json::json!({
+                    "error": {
+                        "code": 401,
+                        "message": "Invalid Credentials",
+                        "errors": [{ "reason": "authError", "message": "Invalid Credentials" }]
+                    }
+                }),
+            );
+        }
+    }
+
     if let Some(fault) = st.fault_queue.pop_front() {
         st.faults_served_count += 1;
         let mut resp =
@@ -578,7 +667,7 @@ fn route_request(
                         return handle_export(req, file_id, &st);
                     }
                 } else if req.method == "GET" {
-                    return handle_file_get(req, rest, &st);
+                    return handle_file_get(req, rest, &mut st);
                 } else if req.method == "PATCH" {
                     return handle_file_patch(req, rest, &mut st);
                 }
@@ -722,8 +811,46 @@ fn handle_files_list(req: &HttpRequest, st: &MockServerState) -> HttpResponse {
     HttpResponse::json(200, &serde_json::Value::Object(map))
 }
 
-fn handle_file_get(req: &HttpRequest, file_id: &str, st: &MockServerState) -> HttpResponse {
-    let Some(file) = st.files.get(file_id) else {
+fn handle_oauth_token_refresh(req: &HttpRequest, st: &mut MockServerState) -> HttpResponse {
+    let body_str = String::from_utf8_lossy(&req.body);
+    let mut form = BTreeMap::new();
+    for pair in body_str.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            form.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    if form.get("grant_type").map(String::as_str) != Some("refresh_token") {
+        return HttpResponse::json(
+            400,
+            &serde_json::json!({ "error": "unsupported_grant_type" }),
+        );
+    }
+    let supplied_rt = form.get("refresh_token").cloned().unwrap_or_default();
+    let Some((expected_rt, next_access, rotated_rt)) = st.oauth_refresh_rule.clone() else {
+        return HttpResponse::json(400, &serde_json::json!({ "error": "invalid_grant" }));
+    };
+    if supplied_rt != expected_rt {
+        return HttpResponse::json(401, &serde_json::json!({ "error": "invalid_grant" }));
+    }
+
+    st.required_bearer_token = Some(next_access.clone());
+    st.oauth_refreshes_served += 1;
+    let mut out = serde_json::json!({
+        "access_token": next_access,
+        "expires_in": 3600,
+        "token_type": "Bearer",
+        "scope": "https://www.googleapis.com/auth/drive"
+    });
+    if let Some(rot) = rotated_rt {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("refresh_token".to_string(), serde_json::Value::String(rot));
+        }
+    }
+    HttpResponse::json(200, &out)
+}
+
+fn handle_file_get(req: &HttpRequest, file_id: &str, st: &mut MockServerState) -> HttpResponse {
+    let Some(file) = st.files.get(file_id).cloned() else {
         return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
     };
 
@@ -732,10 +859,53 @@ fn handle_file_get(req: &HttpRequest, file_id: &str, st: &MockServerState) -> Ht
         if st.corrupt_download_id.as_deref() == Some(file_id) {
             bytes.extend_from_slice(b"__CORRUPTED__");
         }
-        return HttpResponse::bytes(200, &file.mime_type, bytes);
+        let total = bytes.len();
+        let version_hdr = file.version.map(|v| v.to_string());
+
+        if let Some(range_raw) = req.headers.get("range") {
+            if let Some(spec) = range_raw.trim().strip_prefix("bytes=") {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    if let Ok(start) = start_s.trim().parse::<usize>() {
+                        if start >= total {
+                            return HttpResponse::empty(416)
+                                .with_header("Content-Range", format!("bytes */{total}"));
+                        }
+                        let end = if end_s.trim().is_empty() {
+                            total - 1
+                        } else {
+                            end_s
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1)
+                        };
+                        if end < start {
+                            return HttpResponse::empty(416)
+                                .with_header("Content-Range", format!("bytes */{total}"));
+                        }
+                        st.range_requests_served += 1;
+                        let slice = bytes[start..=end].to_vec();
+                        let mut resp = HttpResponse::bytes(206, &file.mime_type, slice)
+                            .with_header("Accept-Ranges", "bytes")
+                            .with_header("Content-Range", format!("bytes {start}-{end}/{total}"));
+                        if let Some(ver) = version_hdr {
+                            resp = resp.with_header("X-Drive-Version", ver);
+                        }
+                        return resp;
+                    }
+                }
+            }
+        }
+
+        let mut resp =
+            HttpResponse::bytes(200, &file.mime_type, bytes).with_header("Accept-Ranges", "bytes");
+        if let Some(ver) = version_hdr {
+            resp = resp.with_header("X-Drive-Version", ver);
+        }
+        return resp;
     }
 
-    let val = serde_json::to_value(file).unwrap_or_default();
+    let val = serde_json::to_value(&file).unwrap_or_default();
     HttpResponse::json(200, &val)
 }
 
@@ -861,6 +1031,10 @@ fn handle_upload_init(
         .headers
         .get("x-upload-content-length")
         .and_then(|s| s.parse::<u64>().ok());
+
+    if req.query.get("convert").map(String::as_str) == Some("true") {
+        st.convert_uploads_served += 1;
+    }
 
     st.next_session_seq += 1;
     let sess_id = format!("sess_{}", st.next_session_seq);
@@ -1028,8 +1202,10 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
         mime_type: sess.mime_type,
         parents: sess.parents,
         md5_checksum: Some(md5_hex(&sess.buffer)),
+        sha256_checksum: Some(sha256_hex(&sess.buffer)),
         size: sess.buffer.len() as u64,
         modified_time: String::new(),
+        version: None,
         trashed: false,
         drive_id: sess.drive_id,
         shortcut_details: None,

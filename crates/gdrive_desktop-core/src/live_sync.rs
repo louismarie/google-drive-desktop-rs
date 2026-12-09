@@ -1,12 +1,17 @@
+use crate::cache::{
+    parse_cloud_stub, plan_lru_eviction, render_cloud_stub, CacheEvictionReport, HydrationReport,
+};
 use crate::checksum::md5_hex;
 use crate::db::{drive_token_key, AuditLogEntry, DbItemRecord, SyncDb, MY_DRIVE_TOKEN_KEY};
 use crate::error::GDriveError;
 use crate::http_drive::{
-    hash_file_streaming, is_permission_denied_error, write_bytes_atomically, DriveHttpClient,
-    FileMetadataPatch, UploadInitRequest,
+    hash_file_md5_and_sha256, hash_file_streaming, is_permission_denied_error,
+    write_bytes_atomically, DownloadResumeRequest, DriveHttpClient, FileMetadataPatch,
+    UploadInitRequest,
 };
 use crate::model::{
-    DriveChange, DriveFile, SharedDrive, MIME_FOLDER, MIME_OCTET_STREAM, MIME_SHORTCUT,
+    DriveChange, DriveFile, FileResidency, SharedDrive, SyncMode, MIME_FOLDER, MIME_OCTET_STREAM,
+    MIME_SHORTCUT,
 };
 use crate::security::{confine_relative_path, safe_walk_disk_entries};
 use crate::sync::{plan_sync_v3, ConflictReason, SyncAction, SyncPlanConfig, SyncSnapshot};
@@ -16,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TRASH_DIR_NAME: &str = ".gdrive-trash";
 pub const LOCAL_COPIES_DIR_NAME: &str = ".gdrive-local-copies";
@@ -100,6 +105,237 @@ impl DiskSyncClient {
     /// Returns a reference to the live Drive v3 HTTP client.
     pub fn http(&self) -> &DriveHttpClient {
         &self.http
+    }
+
+    /// Hydrates a `CloudStub` (or refreshes a cached file) by `fileId` or `local_rel_path` using
+    /// crash-safe HTTP `Range` download resume, MD5 + SHA-256 verification, and atomic swap.
+    pub fn hydrate(
+        &mut self,
+        id_or_path: &str,
+        crash_after_bytes: Option<u64>,
+    ) -> Result<HydrationReport, GDriveError> {
+        let item = self
+            .db
+            .resolve_item_by_id_or_path(id_or_path)?
+            .ok_or_else(|| GDriveError::NotFound(id_or_path.to_string()))?;
+        let rel = item
+            .local_rel_path
+            .clone()
+            .ok_or_else(|| GDriveError::NotFound(format!("{} has no local path", item.file_id)))?;
+        let dest = confine_relative_path(&self.local_root, &rel)?;
+
+        // Fetch fresh remote metadata so `version`, `md5Checksum`, and `sha256Checksum` are current.
+        let remote_meta = self
+            .http
+            .get_file_metadata(&item.file_id)
+            .unwrap_or_else(|_| item.to_drive_file());
+
+        // Fast-path: if already hydrated cleanly on disk matching remote MD5, just touch LRU clock.
+        if item.residency != FileResidency::CloudStub
+            && dest.is_file()
+            && crash_after_bytes.is_none()
+        {
+            if let Ok((disk_size, disk_md5, disk_sha)) = hash_file_md5_and_sha256(&dest) {
+                let md5_matches = remote_meta
+                    .md5_checksum
+                    .as_deref()
+                    .is_some_and(|exp| exp.eq_ignore_ascii_case(&disk_md5));
+                if md5_matches {
+                    let now = current_wall_ns();
+                    self.db.update_item_residency(
+                        &item.file_id,
+                        item.residency,
+                        disk_size,
+                        now,
+                        false,
+                    )?;
+                    return Ok(HydrationReport {
+                        file_id: item.file_id,
+                        local_rel_path: rel,
+                        bytes_written: disk_size,
+                        md5_hex: disk_md5,
+                        sha256_hex: disk_sha,
+                        residency: item.residency,
+                        resumed_from_offset: 0,
+                        restarted_due_to_version_change: false,
+                        already_hydrated: true,
+                    });
+                }
+            }
+        }
+
+        let req = DownloadResumeRequest {
+            file_id: item.file_id.clone(),
+            dest_path: dest.clone(),
+            part_path: None,
+            expected_size: Some(remote_meta.size),
+            expected_version: remote_meta.version,
+            expected_md5: remote_meta.md5_checksum.clone(),
+            expected_sha256: remote_meta.sha256_checksum.clone(),
+            crash_after_bytes,
+        };
+        let dl = self
+            .http
+            .download_file_resumable(Some(&mut self.db), &req)?;
+
+        let next_residency = if item.residency == FileResidency::PinnedOffline {
+            FileResidency::PinnedOffline
+        } else {
+            FileResidency::Cached
+        };
+        let now = current_wall_ns();
+        let mut updated = item;
+        updated.md5_checksum = Some(dl.md5_hex.clone());
+        updated.sha256_checksum = Some(dl.sha256_hex.clone());
+        updated.size = dl.bytes_written;
+        updated.version = remote_meta.version.or(updated.version);
+        updated.modified_time = if remote_meta.modified_time.is_empty() {
+            updated.modified_time
+        } else {
+            remote_meta.modified_time
+        };
+        updated.mtime_ns = read_mtime_ns(&dest);
+        updated.residency = next_residency;
+        updated.cached_bytes = dl.bytes_written;
+        updated.last_accessed_ns = now;
+        updated.locally_dirty = false;
+        self.db.upsert_item(&updated)?;
+        self.db.append_audit_event(
+            "stream_file_hydrated",
+            Some(&updated.file_id),
+            Some(&rel),
+            &format!(
+                "hydrated {} bytes (resumed_from={}, restarted={}, residency={})",
+                dl.bytes_written,
+                dl.resumed_from_offset,
+                dl.restarted_due_to_version_change,
+                next_residency.as_str()
+            ),
+        )?;
+
+        Ok(HydrationReport {
+            file_id: updated.file_id,
+            local_rel_path: rel,
+            bytes_written: dl.bytes_written,
+            md5_hex: dl.md5_hex,
+            sha256_hex: dl.sha256_hex,
+            residency: next_residency,
+            resumed_from_offset: dl.resumed_from_offset,
+            restarted_due_to_version_change: dl.restarted_due_to_version_change,
+            already_hydrated: false,
+        })
+    }
+
+    /// Pins a file offline (`PinnedOffline`), hydrating it first if currently a `CloudStub`.
+    /// Pinned files are strictly exempt from LRU cache eviction.
+    pub fn pin_offline(&mut self, id_or_path: &str) -> Result<HydrationReport, GDriveError> {
+        let mut report = self.hydrate(id_or_path, None)?;
+        let now = current_wall_ns();
+        self.db.update_item_residency(
+            &report.file_id,
+            FileResidency::PinnedOffline,
+            report.bytes_written,
+            now,
+            false,
+        )?;
+        report.residency = FileResidency::PinnedOffline;
+        self.db.append_audit_event(
+            "stream_file_pinned",
+            Some(&report.file_id),
+            Some(&report.local_rel_path),
+            "pinned file offline (protected from LRU cache eviction)",
+        )?;
+        Ok(report)
+    }
+
+    /// Unpins an offline-pinned file back to `Cached` so it may participate in future LRU eviction.
+    pub fn unpin_offline(&mut self, id_or_path: &str) -> Result<bool, GDriveError> {
+        let Some(item) = self.db.resolve_item_by_id_or_path(id_or_path)? else {
+            return Err(GDriveError::NotFound(id_or_path.to_string()));
+        };
+        if item.residency != FileResidency::PinnedOffline {
+            return Ok(false);
+        }
+        let now = current_wall_ns();
+        self.db.update_item_residency(
+            &item.file_id,
+            FileResidency::Cached,
+            item.cached_bytes,
+            now,
+            item.locally_dirty,
+        )?;
+        Ok(true)
+    }
+
+    /// Evicts oldest-accessed clean `Cached` files back to `CloudStub` placeholders until resident
+    /// cache usage is at or below `limit_bytes`.
+    ///
+    /// **Zero-data-loss guarantee:**
+    /// - `PinnedOffline` files are NEVER evicted.
+    /// - `locally_dirty` files AND any cached file whose on-disk MD5 differs from SQLite baseline
+    ///   (un-synced local edit!) are marked dirty and NEVER evicted.
+    pub fn evict_cache(&mut self, limit_bytes: u64) -> Result<CacheEvictionReport, GDriveError> {
+        let mut items = self.db.list_items()?;
+
+        // Live on-disk dirty check before computing the eviction plan!
+        for item in &mut items {
+            if item.trashed
+                || item.residency == FileResidency::CloudStub
+                || item.mime_type == MIME_FOLDER
+                || item.mime_type == MIME_SHORTCUT
+                || WorkspaceKind::from_mime(&item.mime_type).is_some()
+            {
+                continue;
+            }
+            if let Some(ref rel) = item.local_rel_path {
+                if let Ok(full_path) = confine_relative_path(&self.local_root, rel) {
+                    if full_path.is_file() {
+                        if let Ok((disk_size, disk_md5)) = hash_file_streaming(&full_path) {
+                            item.cached_bytes = disk_size;
+                            if let Some(ref expected_md5) = item.md5_checksum {
+                                if !expected_md5.eq_ignore_ascii_case(&disk_md5) {
+                                    item.locally_dirty = true;
+                                    self.db.set_item_locally_dirty(&item.file_id, true)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let report = plan_lru_eviction(&items, limit_bytes);
+        let items_by_id: BTreeMap<String, DbItemRecord> =
+            items.into_iter().map(|r| (r.file_id.clone(), r)).collect();
+
+        for file_id in &report.evicted_file_ids {
+            if let Some(item) = items_by_id.get(file_id) {
+                if let Some(ref rel) = item.local_rel_path {
+                    let dest = confine_relative_path(&self.local_root, rel)?;
+                    let stub_json = render_cloud_stub(&item.to_drive_file())?;
+                    write_bytes_atomically(&dest, stub_json.as_bytes())?;
+                    self.db.update_item_residency(
+                        file_id,
+                        FileResidency::CloudStub,
+                        0,
+                        item.last_accessed_ns,
+                        false,
+                    )?;
+                    self.db.append_audit_event(
+                        "stream_cache_evicted",
+                        Some(file_id),
+                        Some(rel),
+                        &format!(
+                            "dehydrated clean cached file ({} bytes freed) under budget {}",
+                            item.cached_bytes.max(item.size),
+                            limit_bytes
+                        ),
+                    )?;
+                }
+            }
+        }
+
+        Ok(report)
     }
 
     /// Runs a full three-way sync cycle against the live Drive v3 HTTP server.
@@ -252,6 +488,19 @@ impl DiskSyncClient {
         let mut conflicts_preserved = 0usize;
         let mut readonly_violations = 0usize;
         let mut uploaded_disk_paths: BTreeMap<String, String> = BTreeMap::new();
+        let mut next_residency_map: BTreeMap<String, (FileResidency, u64, i64, bool)> =
+            BTreeMap::new();
+        for (fid, rec) in &baseline_by_id {
+            next_residency_map.insert(
+                fid.clone(),
+                (
+                    rec.residency,
+                    rec.cached_bytes,
+                    rec.last_accessed_ns,
+                    rec.locally_dirty,
+                ),
+            );
+        }
 
         // 4a. First pass: PreserveConflictCopy actions BEFORE any UpdateLocal / TrashLocal.
         for action in &plan.actions {
@@ -322,6 +571,7 @@ impl DiskSyncClient {
                             parent_id: base_meta.and_then(|b| b.parent_id.clone()),
                             drive_id: base_meta.and_then(|b| b.drive_id.clone()),
                             total_size: bytes.len() as u64,
+                            convert: false,
                         };
                         match self.http.upload_file_resumable(
                             &mut self.db,
@@ -428,18 +678,65 @@ impl DiskSyncClient {
                 } => {
                     let dest = confine_relative_path(&self.local_root, local_path)?;
                     if let Some(ws) = workspace {
-                        self.http.export_workspace_file_to_path(
+                        let dl = self.http.export_workspace_file_to_path(
                             file_id,
                             mime_type,
                             ws.export_mime_type.as_deref(),
                             &dest,
                         )?;
+                        next_residency_map.insert(
+                            file_id.clone(),
+                            (
+                                FileResidency::Cached,
+                                dl.bytes_written,
+                                current_wall_ns(),
+                                false,
+                            ),
+                        );
+                    } else if self.config.sync_mode == SyncMode::StreamFiles {
+                        let existing_pinned = baseline_by_id
+                            .get(file_id)
+                            .is_some_and(|b| b.residency == FileResidency::PinnedOffline);
+                        if existing_pinned {
+                            let expected_md5 = remote_files_map
+                                .get(file_id)
+                                .and_then(|f| f.md5_checksum.as_deref());
+                            let dl =
+                                self.http
+                                    .download_file_to_path(file_id, &dest, expected_md5)?;
+                            next_residency_map.insert(
+                                file_id.clone(),
+                                (
+                                    FileResidency::PinnedOffline,
+                                    dl.bytes_written,
+                                    current_wall_ns(),
+                                    false,
+                                ),
+                            );
+                        } else if let Some(rf) = remote_files_map.get(file_id) {
+                            let stub_json = render_cloud_stub(rf)?;
+                            write_bytes_atomically(&dest, stub_json.as_bytes())?;
+                            next_residency_map.insert(
+                                file_id.clone(),
+                                (FileResidency::CloudStub, 0, current_wall_ns(), false),
+                            );
+                        }
                     } else {
                         let expected_md5 = remote_files_map
                             .get(file_id)
                             .and_then(|f| f.md5_checksum.as_deref());
-                        self.http
+                        let dl = self
+                            .http
                             .download_file_to_path(file_id, &dest, expected_md5)?;
+                        next_residency_map.insert(
+                            file_id.clone(),
+                            (
+                                FileResidency::Cached,
+                                dl.bytes_written,
+                                current_wall_ns(),
+                                false,
+                            ),
+                        );
                     }
                     downloads += 1;
                     actions_executed += 1;
@@ -458,19 +755,57 @@ impl DiskSyncClient {
                     if mime_type == MIME_FOLDER {
                         fs::create_dir_all(&dest)?;
                     } else if let Some(ws) = workspace {
-                        self.http.export_workspace_file_to_path(
+                        let dl = self.http.export_workspace_file_to_path(
                             file_id,
                             mime_type,
                             ws.export_mime_type.as_deref(),
                             &dest,
                         )?;
+                        next_residency_map.insert(
+                            file_id.clone(),
+                            (
+                                FileResidency::Cached,
+                                dl.bytes_written,
+                                current_wall_ns(),
+                                false,
+                            ),
+                        );
+                        downloads += 1;
+                    } else if self.config.sync_mode == SyncMode::StreamFiles
+                        && baseline_by_id
+                            .get(file_id)
+                            .is_some_and(|b| b.residency == FileResidency::CloudStub)
+                    {
+                        if let Some(rf) = remote_files_map.get(file_id) {
+                            let stub_json = render_cloud_stub(rf)?;
+                            write_bytes_atomically(&dest, stub_json.as_bytes())?;
+                            next_residency_map.insert(
+                                file_id.clone(),
+                                (FileResidency::CloudStub, 0, current_wall_ns(), false),
+                            );
+                        }
                         downloads += 1;
                     } else {
                         let expected_md5 = remote_files_map
                             .get(file_id)
                             .and_then(|f| f.md5_checksum.as_deref());
-                        self.http
+                        let dl = self
+                            .http
                             .download_file_to_path(file_id, &dest, expected_md5)?;
+                        let keep_residency = baseline_by_id
+                            .get(file_id)
+                            .map(|b| {
+                                if b.residency == FileResidency::PinnedOffline {
+                                    FileResidency::PinnedOffline
+                                } else {
+                                    FileResidency::Cached
+                                }
+                            })
+                            .unwrap_or(FileResidency::Cached);
+                        next_residency_map.insert(
+                            file_id.clone(),
+                            (keep_residency, dl.bytes_written, current_wall_ns(), false),
+                        );
                         downloads += 1;
                     }
                     actions_executed += 1;
@@ -550,6 +885,7 @@ impl DiskSyncClient {
                         parent_id: parent_id.clone(),
                         drive_id: drive_id.clone(),
                         total_size: *size,
+                        convert: false,
                     };
                     match self.http.upload_file_resumable(
                         &mut self.db,
@@ -614,6 +950,7 @@ impl DiskSyncClient {
                             .and_then(|f| f.primary_parent().map(str::to_string)),
                         drive_id: remote_meta.as_ref().and_then(|f| f.drive_id.clone()),
                         total_size: *size,
+                        convert: false,
                     };
                     match self.http.upload_file_resumable(
                         &mut self.db,
@@ -825,12 +1162,21 @@ impl DiskSyncClient {
                     None => "stub".to_string(),
                 })
             });
-            records.push(DbItemRecord::from_drive_file(
-                file,
-                local_rel_path,
-                mtime_ns,
-                placeholder_mode,
-            ));
+            let mut rec =
+                DbItemRecord::from_drive_file(file, local_rel_path, mtime_ns, placeholder_mode);
+            if let Some(&(residency, cached_bytes, last_accessed_ns, locally_dirty)) =
+                next_residency_map.get(&file.id)
+            {
+                rec.residency = residency;
+                rec.cached_bytes = cached_bytes;
+                rec.last_accessed_ns = last_accessed_ns;
+                rec.locally_dirty = locally_dirty;
+            } else if !file.is_folder() && !file.is_shortcut() {
+                rec.residency = FileResidency::Cached;
+                rec.cached_bytes = file.size;
+                rec.last_accessed_ns = mtime_ns;
+            }
+            records.push(rec);
         }
 
         self.db
@@ -971,6 +1317,17 @@ impl DiskSyncClient {
                 local_files.push(item.to_drive_file());
             } else {
                 let full_path = confine_relative_path(&self.local_root, rel)?;
+                if item.residency == FileResidency::CloudStub {
+                    // Check whether the file is still an unmodified Stream Files cloud stub.
+                    let is_unchanged_stub = fs::read(&full_path)
+                        .ok()
+                        .and_then(|b| parse_cloud_stub(&b))
+                        .is_some_and(|m| m.file_id == item.file_id);
+                    if is_unchanged_stub {
+                        local_files.push(item.to_drive_file());
+                        continue;
+                    }
+                }
                 let (disk_size, disk_md5) = hash_file_streaming(&full_path)?;
                 let mut df = item.to_drive_file();
                 df.md5_checksum = Some(disk_md5);
@@ -1004,8 +1361,10 @@ impl DiskSyncClient {
                 mime_type: MIME_OCTET_STREAM.to_string(),
                 parents: parent_id.into_iter().collect(),
                 md5_checksum: Some(disk_md5),
+                sha256_checksum: None,
                 size: disk_size,
                 modified_time: String::new(),
+                version: None,
                 trashed: false,
                 drive_id,
                 shortcut_details: None,
@@ -1090,6 +1449,13 @@ fn read_mtime_ns(path: &Path) -> i64 {
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn current_wall_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }

@@ -1,0 +1,7 @@
+{
+  "kind": "multi_account_isolation",
+  "account_a": "alice@example.com",
+  "account_b": "bob@example.com",
+  "shared_drive_name": "Finance",
+  "overlapping_file_name": "Q4_Budget.xlsx"
+}

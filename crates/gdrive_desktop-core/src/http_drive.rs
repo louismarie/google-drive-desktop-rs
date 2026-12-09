@@ -1,27 +1,46 @@
-use crate::checksum::Md5Hasher;
-use crate::db::{ResumableUploadSession, SyncDb};
+use crate::auth::{
+    now_epoch_secs, redact_secrets, OAuthRefreshConfig, OAuthTokenSet, TokenStore, REDACTED_SECRET,
+};
+use crate::checksum::{Md5Hasher, Sha256Hasher};
+use crate::db::{ResumableDownloadSession, ResumableUploadSession, SyncDb};
 use crate::error::GDriveError;
 use crate::model::{ChangeListPage, DriveChange, DriveFile, SharedDrive};
 use crate::sync::{DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY};
-use crate::workspace::{render_workspace_stub, WorkspaceKind};
+use crate::transfer::{
+    compute_backoff_duration_with_jitter, BoundedTransferPool, PoolExecutionReport, TokenBucket,
+};
+use crate::workspace::{render_workspace_stub, resolve_upload_conversion, WorkspaceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Configuration for [`DriveHttpClient`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn default_max_concurrent_transfers() -> usize {
+    4
+}
+
+fn default_jitter_seed() -> u64 {
+    0x5eed_cafe_1234_5678
+}
+
+/// Configuration for [`DriveHttpClient`] with strict secret redaction in `Debug`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriveHttpConfig {
     /// Base URL for Google Drive API v3 (default: `https://www.googleapis.com`).
     pub drive_base_url: String,
     /// Optional OAuth2 Bearer access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Optional OAuth2 token refresh lifecycle configuration (`401` auto-refresh + `0600` persistence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_refresh: Option<OAuthRefreshConfig>,
     /// Resumable upload chunk size in bytes (must be a positive multiple of 256 KiB).
     pub chunk_size: u64,
     /// Maximum retry attempts for `403 userRateLimitExceeded`, `429`, and `5xx` responses.
@@ -32,6 +51,40 @@ pub struct DriveHttpConfig {
     pub max_backoff_ms: u64,
     /// HTTP request timeout in seconds.
     pub timeout_secs: u64,
+    /// Optional token-bucket upload bandwidth cap in bytes/sec (`--max-upload-bps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_bps: Option<u64>,
+    /// Optional token-bucket download bandwidth cap in bytes/sec (`--max-download-bps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_download_bps: Option<u64>,
+    /// Maximum concurrent workers in the bounded transfer pool.
+    #[serde(default = "default_max_concurrent_transfers")]
+    pub max_concurrent_transfers: usize,
+    /// Deterministic jitter seed for exponential backoff.
+    #[serde(default = "default_jitter_seed")]
+    pub jitter_seed: u64,
+}
+
+impl fmt::Debug for DriveHttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriveHttpConfig")
+            .field("drive_base_url", &self.drive_base_url)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| REDACTED_SECRET),
+            )
+            .field("oauth_refresh", &self.oauth_refresh)
+            .field("chunk_size", &self.chunk_size)
+            .field("max_retries", &self.max_retries)
+            .field("initial_backoff_ms", &self.initial_backoff_ms)
+            .field("max_backoff_ms", &self.max_backoff_ms)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_upload_bps", &self.max_upload_bps)
+            .field("max_download_bps", &self.max_download_bps)
+            .field("max_concurrent_transfers", &self.max_concurrent_transfers)
+            .field("jitter_seed", &self.jitter_seed)
+            .finish()
+    }
 }
 
 impl Default for DriveHttpConfig {
@@ -39,11 +92,16 @@ impl Default for DriveHttpConfig {
         Self {
             drive_base_url: "https://www.googleapis.com".to_string(),
             access_token: None,
+            oauth_refresh: None,
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_retries: 5,
             initial_backoff_ms: 100,
             max_backoff_ms: 4_000,
             timeout_secs: 60,
+            max_upload_bps: None,
+            max_download_bps: None,
+            max_concurrent_transfers: default_max_concurrent_transfers(),
+            jitter_seed: default_jitter_seed(),
         }
     }
 }
@@ -72,6 +130,42 @@ pub struct DownloadedFile {
     pub path: PathBuf,
     pub bytes_written: u64,
     pub md5_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256_hex: String,
+    #[serde(default)]
+    pub resumed_from_offset: u64,
+    #[serde(default)]
+    pub restarted_due_to_version_change: bool,
+}
+
+/// Parameters for a crash-safe resumable `.part` download via HTTP `Range: bytes=<offset>-`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadResumeRequest {
+    pub file_id: String,
+    pub dest_path: PathBuf,
+    pub part_path: Option<PathBuf>,
+    pub expected_size: Option<u64>,
+    pub expected_version: Option<u64>,
+    pub expected_md5: Option<String>,
+    pub expected_sha256: Option<String>,
+    /// Optional test hook simulating a hard mid-download crash after `N` bytes are written to `.part`.
+    pub crash_after_bytes: Option<u64>,
+}
+
+impl DownloadResumeRequest {
+    /// Creates a resumable download request for `file_id` targeting `dest_path`.
+    pub fn new(file_id: impl Into<String>, dest_path: impl Into<PathBuf>) -> Self {
+        Self {
+            file_id: file_id.into(),
+            dest_path: dest_path.into(),
+            part_path: None,
+            expected_size: None,
+            expected_version: None,
+            expected_md5: None,
+            expected_sha256: None,
+            crash_after_bytes: None,
+        }
+    }
 }
 
 /// Request payload for initiating a Drive v3 resumable upload session.
@@ -87,6 +181,9 @@ pub struct UploadInitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_id: Option<String>,
     pub total_size: u64,
+    /// When `true`, maps Office/Markdown/CSV/SVG uploads to native Google Workspace MIME types.
+    #[serde(default)]
+    pub convert: bool,
 }
 
 /// Parsed response from a Drive v3 resumable upload `PUT` or status probe (`308` vs `200/201`).
@@ -133,11 +230,29 @@ struct FilesListResponse {
     next_page_token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
 /// Real Google Drive API v3 HTTP client (zero `unsafe`, zero panics).
 pub struct DriveHttpClient {
     config: DriveHttpConfig,
     agent: ureq::Agent,
+    active_access_token: RwLock<Option<String>>,
+    oauth_refresh: Mutex<Option<OAuthRefreshConfig>>,
+    upload_bucket: TokenBucket,
+    download_bucket: TokenBucket,
     retries_performed: AtomicUsize,
+    token_refreshes_performed: AtomicUsize,
 }
 
 impl DriveHttpClient {
@@ -157,14 +272,24 @@ impl DriveHttpClient {
             return Err(GDriveError::InvalidChunkSize(config.chunk_size));
         }
         config.drive_base_url = trimmed;
+        config.max_concurrent_transfers = config.max_concurrent_transfers.max(1);
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
             .build();
+        let active_access_token = RwLock::new(config.access_token.clone());
+        let oauth_refresh = Mutex::new(config.oauth_refresh.clone());
+        let upload_bucket = TokenBucket::new(config.max_upload_bps);
+        let download_bucket = TokenBucket::new(config.max_download_bps);
         Ok(Self {
             config,
             agent,
+            active_access_token,
+            oauth_refresh,
+            upload_bucket,
+            download_bucket,
             retries_performed: AtomicUsize::new(0),
+            token_refreshes_performed: AtomicUsize::new(0),
         })
     }
 
@@ -176,6 +301,52 @@ impl DriveHttpClient {
     /// Returns the total number of transient HTTP retries performed by this client instance.
     pub fn retries_performed(&self) -> usize {
         self.retries_performed.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many OAuth2 `401` token refreshes this client instance has completed.
+    pub fn token_refreshes_performed(&self) -> usize {
+        self.token_refreshes_performed.load(Ordering::SeqCst)
+    }
+
+    /// Returns the active upload token-bucket bandwidth throttler.
+    pub fn upload_bucket(&self) -> &TokenBucket {
+        &self.upload_bucket
+    }
+
+    /// Returns the active download token-bucket bandwidth throttler.
+    pub fn download_bucket(&self) -> &TokenBucket {
+        &self.download_bucket
+    }
+
+    /// Returns the currently active Bearer access token (if any) without logging it.
+    pub fn current_access_token(&self) -> Option<String> {
+        self.active_access_token.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Redacts all secrets held by this client (access token, refresh token, client secret)
+    /// plus standard OAuth/Bearer token patterns from `text`.
+    pub fn redact_text(&self, text: &str) -> String {
+        let mut owned = Vec::new();
+        if let Ok(tok) = self.active_access_token.read() {
+            if let Some(ref s) = *tok {
+                owned.push(s.clone());
+            }
+        }
+        if let Some(ref s) = self.config.access_token {
+            owned.push(s.clone());
+        }
+        if let Ok(oauth) = self.oauth_refresh.lock() {
+            if let Some(ref cfg) = *oauth {
+                if let Some(ref s) = cfg.client_secret {
+                    owned.push(s.clone());
+                }
+                if let Some(ref s) = cfg.refresh_token {
+                    owned.push(s.clone());
+                }
+            }
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        redact_secrets(text, &refs)
     }
 
     /// `GET /drive/v3/changes/startPageToken` (optionally scoped to a Shared Drive `driveId`).
@@ -362,8 +533,8 @@ impl DriveHttpClient {
 
     /// `GET /drive/v3/files/{fileId}?alt=media&supportsAllDrives=true`.
     ///
-    /// Streams response bytes directly to a sibling temp file while computing RFC 1321 MD5 in O(1)
-    /// memory, verifies `expected_md5` if provided, and atomically renames into `dest_path`.
+    /// Streams response bytes directly to a sibling temp file while computing RFC 1321 MD5 and
+    /// SHA-256 in O(1) memory, verifies `expected_md5` if provided, and atomically renames into `dest_path`.
     pub fn download_file_to_path(
         &self,
         file_id: &str,
@@ -380,7 +551,313 @@ impl DriveHttpClient {
             let req = self.with_auth(self.agent.get(&url));
             req.call().map_err(Box::new)
         })?;
-        stream_response_to_atomic_file(file_id, resp, dest_path, expected_md5)
+        stream_response_to_atomic_file(
+            file_id,
+            resp,
+            dest_path,
+            expected_md5,
+            None,
+            &self.download_bucket,
+        )
+    }
+
+    /// Crash-safe resumable `.part` download via HTTP `Range: bytes=<offset>-` with remote
+    /// `version`/`md5Checksum` consistency checks, streaming MD5 + SHA-256 integrity verification,
+    /// bandwidth throttling, and atomic rename into `req.dest_path`.
+    ///
+    /// If the remote file's `version`, `md5Checksum`, or `sha256Checksum` changed since `.part` was
+    /// started (or if the server returns `416` / mismatched `X-Drive-Version`), the stale `.part`
+    /// file is cleanly discarded and the download restarts from byte `0`.
+    pub fn download_file_resumable(
+        &self,
+        mut db: Option<&mut SyncDb>,
+        req: &DownloadResumeRequest,
+    ) -> Result<DownloadedFile, GDriveError> {
+        validate_file_id(&req.file_id)?;
+        if let Some(parent) = req.dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let part_path = req
+            .part_path
+            .clone()
+            .unwrap_or_else(|| default_part_path(&req.dest_path));
+        if let Some(parent) = part_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let existing_session = match db.as_deref() {
+            Some(database) => database.get_download_session(&req.file_id)?,
+            None => None,
+        };
+
+        let mut restarted_due_to_version_change = false;
+        let mut resume_offset: u64 = 0;
+
+        if part_path.exists() {
+            let disk_len = fs::symlink_metadata(&part_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut version_mismatch = false;
+
+            if let Some(ref sess) = existing_session {
+                if sess.expected_version.is_some()
+                    && req.expected_version.is_some()
+                    && sess.expected_version != req.expected_version
+                {
+                    version_mismatch = true;
+                }
+                if let (Some(prev_md5), Some(cur_md5)) =
+                    (sess.expected_md5.as_deref(), req.expected_md5.as_deref())
+                {
+                    if !prev_md5.eq_ignore_ascii_case(cur_md5) {
+                        version_mismatch = true;
+                    }
+                }
+                if let (Some(prev_sha), Some(cur_sha)) = (
+                    sess.expected_sha256.as_deref(),
+                    req.expected_sha256.as_deref(),
+                ) {
+                    if !prev_sha.eq_ignore_ascii_case(cur_sha) {
+                        version_mismatch = true;
+                    }
+                }
+            }
+
+            if version_mismatch {
+                let _ = fs::remove_file(&part_path);
+                if let Some(database) = db.as_deref_mut() {
+                    let _ = database.delete_download_session(&req.file_id);
+                }
+                restarted_due_to_version_change = true;
+                resume_offset = 0;
+            } else if let Some(exp_size) = req.expected_size {
+                if disk_len > exp_size {
+                    let _ = fs::remove_file(&part_path);
+                    restarted_due_to_version_change = true;
+                    resume_offset = 0;
+                } else {
+                    resume_offset = disk_len;
+                }
+            } else {
+                resume_offset = disk_len;
+            }
+        }
+
+        let url = format!(
+            "{}/drive/v3/files/{}?alt=media&supportsAllDrives=true",
+            self.config.drive_base_url,
+            percent_encode(&req.file_id)
+        );
+
+        // If `.part` already holds `expected_size` bytes cleanly, skip HTTP transfer and verify hashes.
+        let need_fetch = req
+            .expected_size
+            .map(|exp| resume_offset < exp || exp == 0 && !part_path.exists())
+            .unwrap_or(true);
+
+        if need_fetch {
+            let mut attempt_offset = resume_offset;
+            for pass in 0..2usize {
+                let range_hdr = if attempt_offset > 0 {
+                    Some(format!("bytes={attempt_offset}-"))
+                } else {
+                    None
+                };
+
+                let call_res = self.send_with_retry(|| {
+                    let mut builder = self.with_auth(self.agent.get(&url));
+                    if let Some(ref rh) = range_hdr {
+                        builder = builder.set("Range", rh);
+                    }
+                    builder.call().map_err(Box::new)
+                });
+
+                let resp = match call_res {
+                    Ok(r) => r,
+                    Err(GDriveError::Http {
+                        status: Some(416), ..
+                    }) if attempt_offset > 0 && pass == 0 => {
+                        // Server rejected Range (e.g., remote shrank/changed): restart cleanly from 0.
+                        let _ = fs::remove_file(&part_path);
+                        attempt_offset = 0;
+                        resume_offset = 0;
+                        restarted_due_to_version_change = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let status = resp.status();
+                let header_version = resp
+                    .header("X-Drive-Version")
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+
+                if attempt_offset > 0 {
+                    // Check if remote version changed on the wire between `.part` creation and resume.
+                    let wire_version_mismatch = match (header_version, req.expected_version) {
+                        (Some(hv), Some(ev)) => hv != ev,
+                        _ => false,
+                    };
+                    let session_version_mismatch = match (
+                        header_version,
+                        existing_session.as_ref().and_then(|s| s.expected_version),
+                    ) {
+                        (Some(hv), Some(sv)) => hv != sv,
+                        _ => false,
+                    };
+                    if (wire_version_mismatch || session_version_mismatch) && pass == 0 {
+                        let _ = fs::remove_file(&part_path);
+                        attempt_offset = 0;
+                        resume_offset = 0;
+                        restarted_due_to_version_change = true;
+                        continue;
+                    }
+
+                    if status == 206 {
+                        if let Some(cr) = resp.header("Content-Range") {
+                            let (start, _, _) = parse_content_range_header(cr)?;
+                            if start != attempt_offset {
+                                if pass == 0 {
+                                    let _ = fs::remove_file(&part_path);
+                                    attempt_offset = 0;
+                                    resume_offset = 0;
+                                    restarted_due_to_version_change = true;
+                                    continue;
+                                }
+                                return Err(GDriveError::Protocol(format!(
+                                    "server Content-Range start {start} != requested offset {attempt_offset}"
+                                )));
+                            }
+                        }
+                    } else if status == 200 {
+                        // Server ignored Range and returned full payload from byte 0.
+                        let _ = fs::remove_file(&part_path);
+                        attempt_offset = 0;
+                        resume_offset = 0;
+                    }
+                }
+
+                let mut file = if attempt_offset > 0 && status == 206 {
+                    let mut f = OpenOptions::new().append(true).open(&part_path)?;
+                    f.seek(SeekFrom::End(0))?;
+                    f
+                } else {
+                    File::create(&part_path)?
+                };
+
+                let mut reader = resp.into_reader();
+                let mut buf = [0u8; 32 * 1024];
+                let mut written_this_pass: u64 = 0;
+                let mut total_in_part: u64 = attempt_offset;
+
+                loop {
+                    let max_read = if let Some(limit) = req.crash_after_bytes {
+                        let remaining_before_crash = limit.saturating_sub(written_this_pass);
+                        if remaining_before_crash == 0 {
+                            file.sync_all()?;
+                            if let Some(database) = db.as_deref_mut() {
+                                database.upsert_download_session(&ResumableDownloadSession {
+                                    file_id: req.file_id.clone(),
+                                    part_path: part_path.to_string_lossy().to_string(),
+                                    dest_path: req.dest_path.to_string_lossy().to_string(),
+                                    expected_size: req.expected_size.unwrap_or(total_in_part),
+                                    downloaded_bytes: total_in_part,
+                                    expected_version: header_version.or(req.expected_version),
+                                    expected_md5: req.expected_md5.clone(),
+                                    expected_sha256: req.expected_sha256.clone(),
+                                })?;
+                            }
+                            return Err(GDriveError::SimulatedDownloadCrash {
+                                bytes_downloaded: total_in_part,
+                            });
+                        }
+                        usize::try_from(remaining_before_crash)
+                            .unwrap_or(buf.len())
+                            .min(buf.len())
+                    } else {
+                        buf.len()
+                    };
+
+                    let dst = buf.get_mut(..max_read).ok_or_else(|| {
+                        GDriveError::Protocol("internal download buffer slice error".to_string())
+                    })?;
+                    let n = reader.read(dst)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(slice) = buf.get(..n) {
+                        self.download_bucket.consume(n as u64);
+                        file.write_all(slice)?;
+                    }
+                    written_this_pass = written_this_pass.saturating_add(n as u64);
+                    total_in_part = total_in_part.saturating_add(n as u64);
+                }
+                file.sync_all()?;
+                break;
+            }
+        }
+
+        // Full O(1)-RAM streaming MD5 + SHA-256 verification of the completed `.part` file.
+        let (final_size, actual_md5, actual_sha256) = hash_file_md5_and_sha256(&part_path)?;
+        if let Some(ref exp_md5) = req.expected_md5 {
+            if !actual_md5.eq_ignore_ascii_case(exp_md5) {
+                let _ = fs::remove_file(&part_path);
+                if let Some(database) = db.as_deref_mut() {
+                    let _ = database.delete_download_session(&req.file_id);
+                }
+                return Err(GDriveError::ChecksumMismatch {
+                    file_id: req.file_id.clone(),
+                    expected: exp_md5.clone(),
+                    actual: actual_md5,
+                });
+            }
+        }
+        if let Some(ref exp_sha) = req.expected_sha256 {
+            if !actual_sha256.eq_ignore_ascii_case(exp_sha) {
+                let _ = fs::remove_file(&part_path);
+                if let Some(database) = db.as_deref_mut() {
+                    let _ = database.delete_download_session(&req.file_id);
+                }
+                return Err(GDriveError::ChecksumMismatch {
+                    file_id: req.file_id.clone(),
+                    expected: exp_sha.clone(),
+                    actual: actual_sha256,
+                });
+            }
+        }
+
+        fs::rename(&part_path, &req.dest_path)?;
+        if let Some(database) = db {
+            let _ = database.delete_download_session(&req.file_id);
+        }
+
+        Ok(DownloadedFile {
+            path: req.dest_path.clone(),
+            bytes_written: final_size,
+            md5_hex: actual_md5,
+            sha256_hex: actual_sha256,
+            resumed_from_offset: resume_offset,
+            restarted_due_to_version_change,
+        })
+    }
+
+    /// Executes a batch of file downloads concurrently through the bounded transfer pool
+    /// (`config.max_concurrent_transfers`) and returns results in deterministic `fileId` order.
+    pub fn download_batch_bounded(
+        &self,
+        requests: Vec<DownloadResumeRequest>,
+    ) -> PoolExecutionReport<Result<DownloadedFile, GDriveError>> {
+        let pool = BoundedTransferPool::new(self.config.max_concurrent_transfers);
+        let keyed: Vec<(String, DownloadResumeRequest)> = requests
+            .into_iter()
+            .map(|r| (r.file_id.clone(), r))
+            .collect();
+        pool.execute_keyed(keyed, |_key, req| self.download_file_resumable(None, &req))
     }
 
     /// `GET /drive/v3/files/{fileId}/export?mimeType=...` OR deterministic `.gdoc`/`.gsheet` JSON stub.
@@ -404,7 +881,14 @@ impl DriveHttpClient {
                 let req = self.with_auth(self.agent.get(&url));
                 req.call().map_err(Box::new)
             })?;
-            return stream_response_to_atomic_file(file_id, resp, dest_path, None);
+            return stream_response_to_atomic_file(
+                file_id,
+                resp,
+                dest_path,
+                None,
+                None,
+                &self.download_bucket,
+            );
         }
 
         let kind = WorkspaceKind::from_mime(workspace_mime_type).ok_or_else(|| {
@@ -417,18 +901,30 @@ impl DriveHttpClient {
     }
 
     /// Initiates a Drive API v3 resumable upload session (`POST` for new file, `PATCH` for update).
+    /// Supports `req.convert == true` for bidirectional Office/Markdown/CSV -> Google Workspace conversion.
     pub fn initiate_resumable_upload(
         &self,
         req: &UploadInitRequest,
     ) -> Result<String, GDriveError> {
+        let conversion = resolve_upload_conversion(&req.name, req.convert);
+        let (remote_name, target_mime, upload_content_mime) = match conversion {
+            Some(hint) => (
+                hint.stripped_remote_name,
+                hint.target_mime_type,
+                hint.source_mime_type,
+            ),
+            None => (
+                req.name.clone(),
+                req.mime_type.clone(),
+                req.mime_type.clone(),
+            ),
+        };
+
         let mut meta = serde_json::Map::new();
-        meta.insert(
-            "name".to_string(),
-            serde_json::Value::String(req.name.clone()),
-        );
+        meta.insert("name".to_string(), serde_json::Value::String(remote_name));
         meta.insert(
             "mimeType".to_string(),
-            serde_json::Value::String(req.mime_type.clone()),
+            serde_json::Value::String(target_mime),
         );
         if let Some(ref pid) = req.parent_id {
             meta.insert(
@@ -444,11 +940,12 @@ impl DriveHttpClient {
         }
         let body = serde_json::to_string(&serde_json::Value::Object(meta))?;
 
+        let convert_query = if req.convert { "&convert=true" } else { "" };
         let (is_patch, url) = match &req.file_id {
             Some(fid) if !fid.trim().is_empty() => (
                 true,
                 format!(
-                    "{}/upload/drive/v3/files/{}?uploadType=resumable&supportsAllDrives=true",
+                    "{}/upload/drive/v3/files/{}?uploadType=resumable&supportsAllDrives=true{convert_query}",
                     self.config.drive_base_url,
                     percent_encode(fid)
                 ),
@@ -456,7 +953,7 @@ impl DriveHttpClient {
             _ => (
                 false,
                 format!(
-                    "{}/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true",
+                    "{}/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true{convert_query}",
                     self.config.drive_base_url
                 ),
             ),
@@ -471,7 +968,7 @@ impl DriveHttpClient {
             };
             self.with_auth(builder)
                 .set("Content-Type", "application/json; charset=UTF-8")
-                .set("X-Upload-Content-Type", &req.mime_type)
+                .set("X-Upload-Content-Type", &upload_content_mime)
                 .set("X-Upload-Content-Length", &total_len_str)
                 .send_string(&body)
                 .map_err(Box::new)
@@ -525,6 +1022,7 @@ impl DriveHttpClient {
             let end_inclusive = offset.saturating_add(len).saturating_sub(1);
             format!("bytes {offset}-{end_inclusive}/{total_size}")
         };
+        self.upload_bucket.consume(data.len() as u64);
         let resp = self.send_with_retry(|| {
             self.with_auth(self.agent.put(session_uri))
                 .set("Content-Range", &content_range)
@@ -735,22 +1233,119 @@ impl DriveHttpClient {
     }
 
     fn with_auth(&self, req: ureq::Request) -> ureq::Request {
-        if let Some(ref token) = self.config.access_token {
+        let token = self.active_access_token.read().ok().and_then(|g| g.clone());
+        if let Some(token) = token {
             req.set("Authorization", &format!("Bearer {token}"))
         } else {
             req
         }
     }
 
-    /// Executes an HTTP call with automatic exponential backoff on:
-    /// - `403` with `userRateLimitExceeded` / `rateLimitExceeded`
-    /// - `429 Too Many Requests`
-    /// - `5xx` transient server errors
+    /// Executes an OAuth2 `grant_type=refresh_token` exchange, updates the in-memory Bearer token,
+    /// and atomically persists the refreshed token bundle with `0600` permissions if a
+    /// `token_store_path` is configured.
+    pub fn refresh_access_token(&self) -> Result<OAuthTokenSet, GDriveError> {
+        let cfg = {
+            let guard = self.oauth_refresh.lock().map_err(|_| GDriveError::Auth {
+                status: None,
+                message: "oauth refresh state lock poisoned".to_string(),
+            })?;
+            guard.clone().ok_or_else(|| GDriveError::Auth {
+                status: Some(401),
+                message: "no OAuth2 refresh configuration available".to_string(),
+            })?
+        };
+
+        let refresh_token = cfg
+            .refresh_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| GDriveError::Auth {
+                status: Some(401),
+                message: "OAuth2 refresh_token is missing".to_string(),
+            })?;
+
+        let mut form = format!(
+            "grant_type=refresh_token&client_id={}&refresh_token={}",
+            percent_encode(&cfg.client_id),
+            percent_encode(&refresh_token),
+        );
+        if let Some(ref secret) = cfg.client_secret {
+            if !secret.is_empty() {
+                form.push_str("&client_secret=");
+                form.push_str(&percent_encode(secret));
+            }
+        }
+
+        let resp = self
+            .agent
+            .post(&cfg.token_endpoint)
+            .set("Content-Type", "application/x-www-form-urlencoded")
+            .send_string(&form)
+            .map_err(|err| match err {
+                ureq::Error::Status(code, r) => {
+                    let body = r.into_string().unwrap_or_default();
+                    GDriveError::Auth {
+                        status: Some(code),
+                        message: self.redact_text(&body),
+                    }
+                }
+                ureq::Error::Transport(t) => GDriveError::Auth {
+                    status: None,
+                    message: self.redact_text(&t.to_string()),
+                },
+            })?;
+
+        let parsed: OAuthTokenResponse = read_json_response(resp)?;
+        if parsed.access_token.trim().is_empty() {
+            return Err(GDriveError::Auth {
+                status: Some(401),
+                message: "OAuth2 token endpoint returned empty access_token".to_string(),
+            });
+        }
+
+        let expires_at = parsed
+            .expires_in
+            .map(|secs| now_epoch_secs().saturating_add(secs))
+            .unwrap_or(0);
+        let next_refresh = parsed.refresh_token.unwrap_or(refresh_token);
+        let token_set = OAuthTokenSet {
+            access_token: parsed.access_token.clone(),
+            refresh_token: Some(next_refresh.clone()),
+            token_type: parsed.token_type.unwrap_or_else(|| "Bearer".to_string()),
+            expires_at_epoch_secs: expires_at,
+            scope: parsed.scope,
+            account_id: cfg.account_id.clone(),
+        };
+
+        if let Ok(mut guard) = self.active_access_token.write() {
+            *guard = Some(token_set.access_token.clone());
+        }
+        if let Ok(mut guard) = self.oauth_refresh.lock() {
+            if let Some(ref mut stored_cfg) = *guard {
+                stored_cfg.refresh_token = Some(next_refresh);
+            }
+        }
+        if let Some(ref store_path) = cfg.token_store_path {
+            TokenStore::new(store_path).save(&token_set)?;
+        }
+
+        self.token_refreshes_performed
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(token_set)
+    }
+
+    /// Executes an HTTP call with:
+    /// - Automatic OAuth2 `401 Unauthorized` refresh + transparent retry (once per request)
+    /// - Automatic exponential backoff with deterministic jitter on `403 userRateLimitExceeded` /
+    ///   `rateLimitExceeded`, `429 Too Many Requests`, and `5xx` transient errors
+    /// - Strict zero-secret-leak redaction on all returned error messages
     fn send_with_retry<F>(&self, mut make_call: F) -> Result<ureq::Response, GDriveError>
     where
         F: FnMut() -> Result<ureq::Response, Box<ureq::Error>>,
     {
         let mut attempt = 0usize;
+        let mut refreshed_on_401 = false;
         loop {
             match make_call() {
                 Ok(resp) => return Ok(resp),
@@ -759,21 +1354,29 @@ impl DriveHttpClient {
                         let retry_after_secs = resp
                             .header("Retry-After")
                             .and_then(|v| v.trim().parse::<u64>().ok());
-                        let body = resp.into_string().unwrap_or_default();
+                        let raw_body = resp.into_string().unwrap_or_default();
+                        let safe_body = self.redact_text(&raw_body);
 
-                        if is_retryable_status(code, &body) {
+                        if code == 401 && !refreshed_on_401 && self.has_oauth_refresh() {
+                            refreshed_on_401 = true;
+                            self.refresh_access_token()?;
+                            continue;
+                        }
+
+                        if is_retryable_status(code, &raw_body) {
                             if attempt >= self.config.max_retries {
                                 return Err(GDriveError::RateLimited {
                                     status: code,
                                     attempts: attempt + 1,
-                                    message: body,
+                                    message: safe_body,
                                 });
                             }
-                            let delay = compute_backoff_duration(
+                            let delay = compute_backoff_duration_with_jitter(
                                 attempt,
                                 self.config.initial_backoff_ms,
                                 self.config.max_backoff_ms,
                                 retry_after_secs,
+                                self.config.jitter_seed,
                             );
                             self.retries_performed.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(delay);
@@ -783,21 +1386,22 @@ impl DriveHttpClient {
 
                         return Err(GDriveError::Http {
                             status: Some(code),
-                            message: body,
+                            message: safe_body,
                         });
                     }
                     ureq::Error::Transport(err) => {
                         if attempt >= self.config.max_retries {
                             return Err(GDriveError::Http {
                                 status: None,
-                                message: err.to_string(),
+                                message: self.redact_text(&err.to_string()),
                             });
                         }
-                        let delay = compute_backoff_duration(
+                        let delay = compute_backoff_duration_with_jitter(
                             attempt,
                             self.config.initial_backoff_ms,
                             self.config.max_backoff_ms,
                             None,
+                            self.config.jitter_seed,
                         );
                         self.retries_performed.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(delay);
@@ -806,6 +1410,14 @@ impl DriveHttpClient {
                 },
             }
         }
+    }
+
+    fn has_oauth_refresh(&self) -> bool {
+        self.oauth_refresh
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|c| c.refresh_token.clone()))
+            .is_some_and(|t| !t.trim().is_empty())
     }
 }
 
@@ -892,10 +1504,46 @@ pub fn parse_range_next_offset(range_header: Option<&str>) -> Result<u64, GDrive
     Ok(end_inclusive.saturating_add(1))
 }
 
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total>` header into `(start, end, total)`.
+pub fn parse_content_range_header(header: &str) -> Result<(u64, u64, u64), GDriveError> {
+    let trimmed = header.trim();
+    let rest = trimmed.strip_prefix("bytes ").ok_or_else(|| {
+        GDriveError::Protocol(format!("malformed Content-Range header: {trimmed:?}"))
+    })?;
+    let (range_part, total_part) = rest.split_once('/').ok_or_else(|| {
+        GDriveError::Protocol(format!("malformed Content-Range header: {trimmed:?}"))
+    })?;
+    let (start_str, end_str) = range_part.split_once('-').ok_or_else(|| {
+        GDriveError::Protocol(format!("malformed Content-Range range span: {trimmed:?}"))
+    })?;
+    let start = start_str.trim().parse::<u64>().map_err(|_| {
+        GDriveError::Protocol(format!("invalid start byte in Content-Range: {trimmed:?}"))
+    })?;
+    let end = end_str.trim().parse::<u64>().map_err(|_| {
+        GDriveError::Protocol(format!("invalid end byte in Content-Range: {trimmed:?}"))
+    })?;
+    let total = total_part.trim().parse::<u64>().map_err(|_| {
+        GDriveError::Protocol(format!("invalid total byte in Content-Range: {trimmed:?}"))
+    })?;
+    if start > end || end >= total {
+        return Err(GDriveError::Protocol(format!(
+            "inconsistent Content-Range bounds: {trimmed:?}"
+        )));
+    }
+    Ok((start, end, total))
+}
+
 /// Computes `(size, md5_hex)` of a file on disk using streaming O(1)-RAM hashing.
 pub fn hash_file_streaming(path: &Path) -> Result<(u64, String), GDriveError> {
+    let (total, md5, _) = hash_file_md5_and_sha256(path)?;
+    Ok((total, md5))
+}
+
+/// Computes `(size, md5_hex, sha256_hex)` of a file on disk in a single O(1)-RAM streaming pass.
+pub fn hash_file_md5_and_sha256(path: &Path) -> Result<(u64, String, String), GDriveError> {
     let mut file = File::open(path)?;
-    let mut hasher = Md5Hasher::new();
+    let mut md5 = Md5Hasher::new();
+    let mut sha256 = Sha256Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -904,11 +1552,24 @@ pub fn hash_file_streaming(path: &Path) -> Result<(u64, String), GDriveError> {
             break;
         }
         if let Some(slice) = buf.get(..n) {
-            hasher.update(slice);
+            md5.update(slice);
+            sha256.update(slice);
         }
         total = total.saturating_add(n as u64);
     }
-    Ok((total, hasher.finalize_hex()))
+    Ok((total, md5.finalize_hex(), sha256.finalize_hex()))
+}
+
+fn default_part_path(dest_path: &Path) -> PathBuf {
+    let file_name = dest_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    let part_name = format!(".{file_name}.gdrive.part");
+    match dest_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
+        _ => PathBuf::from(part_name),
+    }
 }
 
 fn parse_resumable_response(resp: ureq::Response) -> Result<ResumableStatus, GDriveError> {
@@ -956,6 +1617,8 @@ fn stream_response_to_atomic_file(
     resp: ureq::Response,
     dest_path: &Path,
     expected_md5: Option<&str>,
+    expected_sha256: Option<&str>,
+    download_bucket: &TokenBucket,
 ) -> Result<DownloadedFile, GDriveError> {
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -967,7 +1630,8 @@ fn stream_response_to_atomic_file(
     let mut reader = resp.into_reader();
     let result = (|| -> Result<DownloadedFile, GDriveError> {
         let mut out = File::create(&tmp_path)?;
-        let mut hasher = Md5Hasher::new();
+        let mut md5 = Md5Hasher::new();
+        let mut sha256 = Sha256Hasher::new();
         let mut buf = [0u8; 64 * 1024];
         let mut bytes_written: u64 = 0;
 
@@ -977,15 +1641,18 @@ fn stream_response_to_atomic_file(
                 break;
             }
             if let Some(slice) = buf.get(..n) {
+                download_bucket.consume(n as u64);
                 out.write_all(slice)?;
-                hasher.update(slice);
+                md5.update(slice);
+                sha256.update(slice);
             }
             bytes_written = bytes_written.saturating_add(n as u64);
         }
         out.sync_all()?;
         drop(out);
 
-        let actual_md5 = hasher.finalize_hex();
+        let actual_md5 = md5.finalize_hex();
+        let actual_sha256 = sha256.finalize_hex();
         if let Some(expected) = expected_md5 {
             if !actual_md5.eq_ignore_ascii_case(expected) {
                 return Err(GDriveError::ChecksumMismatch {
@@ -995,12 +1662,24 @@ fn stream_response_to_atomic_file(
                 });
             }
         }
+        if let Some(expected_sha) = expected_sha256 {
+            if !actual_sha256.eq_ignore_ascii_case(expected_sha) {
+                return Err(GDriveError::ChecksumMismatch {
+                    file_id: file_id.to_string(),
+                    expected: expected_sha.to_string(),
+                    actual: actual_sha256,
+                });
+            }
+        }
 
         fs::rename(&tmp_path, dest_path)?;
         Ok(DownloadedFile {
             path: dest_path.to_path_buf(),
             bytes_written,
             md5_hex: actual_md5,
+            sha256_hex: actual_sha256,
+            resumed_from_offset: 0,
+            restarted_due_to_version_change: false,
         })
     })();
 
@@ -1027,12 +1706,17 @@ pub fn write_bytes_atomically(
         out.sync_all()?;
         drop(out);
         fs::rename(&tmp_path, dest_path)?;
-        let mut hasher = Md5Hasher::new();
-        hasher.update(bytes);
+        let mut md5 = Md5Hasher::new();
+        let mut sha256 = Sha256Hasher::new();
+        md5.update(bytes);
+        sha256.update(bytes);
         Ok(DownloadedFile {
             path: dest_path.to_path_buf(),
             bytes_written: bytes.len() as u64,
-            md5_hex: hasher.finalize_hex(),
+            md5_hex: md5.finalize_hex(),
+            sha256_hex: sha256.finalize_hex(),
+            resumed_from_offset: 0,
+            restarted_due_to_version_change: false,
         })
     })();
     if res.is_err() {

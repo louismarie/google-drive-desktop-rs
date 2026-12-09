@@ -2,15 +2,19 @@
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
-    disambiguate_local_names, is_safe_relative_posix_path, md5_hex, plan_drive_sync,
-    plan_resumable_upload, plan_sync_v3, ChangeListPage, CoalescedOp, CoalescerConfig,
-    DbItemRecord, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, DriveItem,
-    DriveTree, EventCoalescer, FileCapabilities, FileMetadataPatch, FsEvent, GDriveError,
+    compute_backoff_duration_with_jitter, disambiguate_local_names, export_format_for_extension,
+    is_safe_relative_posix_path, md5_hex, parse_cloud_stub, parse_workspace_stub, plan_drive_sync,
+    plan_resumable_upload, plan_sync_v3, redact_secrets, render_workspace_stub_with_meta,
+    resolve_upload_conversion, sha256_hex, workspace_kind_from_stub_extension, ChangeListPage,
+    CoalescedOp, CoalescerConfig, DbItemRecord, DiskSyncClient, DownloadResumeRequest, DriveFile,
+    DriveHttpClient, DriveHttpConfig, DriveItem, DriveTree, EventCoalescer, FileCapabilities,
+    FileMetadataPatch, FileResidency, FsEvent, GDriveError, OAuthRefreshConfig, OAuthTokenSet,
     ResumableUploadSession, RootMode, SharedDrive, SharedDriveRole, ShortcutResolution, SimOp,
-    SyncAction, SyncDb, SyncPlanConfig, SyncSimulator, SyncSnapshot, TreeConfig, UploadChunk,
-    UploadInitRequest, WatchConfig, WatchDaemon, WorkspacePolicy, WorkspaceStub,
-    LOCAL_COPIES_DIR_NAME, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
-    MIME_OCTET_STREAM, MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
+    SyncAction, SyncDb, SyncMode, SyncPlanConfig, SyncSimulator, SyncSnapshot, TokenBucket,
+    TokenStore, TreeConfig, UploadChunk, UploadInitRequest, WatchConfig, WatchDaemon,
+    WorkspaceKind, WorkspacePolicy, WorkspaceStub, LOCAL_COPIES_DIR_NAME, MIME_GOOGLE_DOC,
+    MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIN_CHUNK_GRANULARITY,
+    MY_DRIVE_TOKEN_KEY,
 };
 use gdrive_desktop_parity::LiveMockDriveServer;
 use serde::{Deserialize, Serialize};
@@ -291,6 +295,127 @@ struct SecurityMaliciousApiFixture {
     malicious_files: Vec<MaliciousFileEntry>,
 }
 
+#[derive(Debug, Deserialize)]
+struct StreamLruEvictionFixture {
+    file_size_bytes: usize,
+    limit_bytes: u64,
+    expected_evicted: Vec<String>,
+    expected_protected_pinned: Vec<String>,
+    expected_protected_dirty: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamHydrateIntegrityFixture {
+    payload_by_id: String,
+    payload_by_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamDirtyZeroLossFixture {
+    clean_payload: String,
+    dirty_initial_payload: String,
+    dirty_edited_payload: String,
+    pinned_payload: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceMatrixRow {
+    kind: WorkspaceKind,
+    extensions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceExportMatrixFixture {
+    matrix: Vec<WorkspaceMatrixRow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceStaleResyncFixture {
+    doc_v1_body: String,
+    doc_v2_body: String,
+    sheet_v1_body: String,
+    sheet_v2_body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConvertUploadCase {
+    local_name: String,
+    expected_target_mime: String,
+    expected_remote_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceStubAndConvertFixture {
+    account_email: String,
+    convert_uploads: Vec<ConvertUploadCase>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpRangeDownloadResumeFixture {
+    payload_bytes: usize,
+    crash_after_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpRangeVersionRestartFixture {
+    v1_bytes: usize,
+    v2_bytes: usize,
+    crash_after_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferThrottleAndPoolFixture {
+    file_count: usize,
+    max_concurrency: usize,
+    file_size_bytes: usize,
+    max_download_bps: u64,
+    max_upload_bps: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpJitterBackoffFixture {
+    jitter_seed: u64,
+    faults: Vec<FaultSpec>,
+    expected_retries: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuth401RefreshFixture {
+    expired_access_token: String,
+    refresh_token: String,
+    fresh_access_token: String,
+    rotated_refresh_token: String,
+    client_id: String,
+    client_secret: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthSecretRedactionFixture {
+    access_token: String,
+    refresh_token: String,
+    client_secret: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MultiAccountIsolationFixture {
+    account_a: String,
+    account_b: String,
+    shared_drive_name: String,
+    overlapping_file_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamFilesCliE2eFixture {
+    file_count: usize,
+    file_size_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpRangeSha256GuardFixture {
+    existing_clean_content: String,
+    remote_content: String,
+}
+
 fn build_scale_tree(folder_count: usize, file_count: usize) -> DriveTree {
     let sds = vec![
         SharedDrive::new("sd_eng", "Engineering"),
@@ -387,6 +512,21 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
             "security_malicious_api_confinement" => eval_security_malicious_api(fixture),
             "security_local_symlink_fifo" => eval_security_local_symlink_fifo(),
             "scale_tree_and_sqlite" => eval_scale_tree_and_sqlite(fixture),
+            "stream_files_lru_eviction" => eval_stream_files_lru_eviction(fixture),
+            "stream_files_hydrate_integrity" => eval_stream_files_hydrate_integrity(fixture),
+            "stream_files_dirty_zero_loss" => eval_stream_files_dirty_zero_loss(fixture),
+            "workspace_export_matrix" => eval_workspace_export_matrix(fixture),
+            "workspace_stale_resync" => eval_workspace_stale_resync(fixture),
+            "workspace_stub_and_convert" => eval_workspace_stub_and_convert(fixture),
+            "http_range_download_resume" => eval_http_range_download_resume(fixture),
+            "http_range_version_restart" => eval_http_range_version_restart(fixture),
+            "transfer_throttle_and_pool" => eval_transfer_throttle_and_pool(fixture),
+            "http_jitter_backoff" => eval_http_jitter_backoff(fixture),
+            "oauth2_401_refresh" => eval_oauth2_401_refresh(fixture),
+            "oauth2_secret_redaction" => eval_oauth2_secret_redaction(fixture),
+            "multi_account_isolation" => eval_multi_account_isolation(fixture),
+            "stream_files_cli_e2e" => eval_stream_files_cli_e2e(fixture),
+            "http_range_sha256_guard" => eval_http_range_sha256_guard(fixture),
             other => Err(format!("unknown fixture kind: {other}").into()),
         };
     }
@@ -683,13 +823,20 @@ fn eval_sqlite_wal(
                 local_rel_path: None,
                 mime_type: MIME_OCTET_STREAM.into(),
                 md5_checksum: None,
+                sha256_checksum: None,
                 size: 0,
                 mtime_ns: 0,
+                modified_time: String::new(),
+                version: None,
                 trashed: false,
                 shortcut_target_id: None,
                 shortcut_target_mime: None,
                 placeholder_mode: None,
                 capabilities: None,
+                residency: gdrive_desktop_core::FileResidency::Cached,
+                last_accessed_ns: 0,
+                cached_bytes: 0,
+                locally_dirty: false,
             };
             let err = db.commit_sync_state_tx(&[bad_item], &[], &bad_tokens);
             matches!(err, Err(GDriveError::InvalidFileId(_)))
@@ -792,6 +939,7 @@ fn eval_http_resumable_crash(
         parent_id: None,
         drive_id: None,
         total_size: payload.len() as u64,
+        convert: false,
     };
 
     let http = fast_parity_http(&server.base_url(), f.chunk_size)?;
@@ -1697,6 +1845,1034 @@ fn eval_scale_tree_and_sqlite(
         format!(
             "items={}, materialize={mat_ms:.2} ms, sqlite_commit={db_commit_ms:.2} ms, sqlite_read={db_read_ms:.2} ms",
             mat1.entries.len()
+        ),
+    ))
+}
+
+fn stream_plan_config() -> SyncPlanConfig {
+    SyncPlanConfig {
+        sync_mode: SyncMode::StreamFiles,
+        ..SyncPlanConfig::default()
+    }
+}
+
+fn eval_stream_files_lru_eviction(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: StreamLruEvictionFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("stream_lru");
+    let db_path = tmp.path().join("stream_lru.db");
+
+    for (id, name, seed) in [
+        ("f_pinned", "Handbook.bin", 1u8),
+        ("f_dirty", "Draft.bin", 2u8),
+        ("f_clean_old", "Archive.bin", 3u8),
+        ("f_clean_new", "Recent.bin", 4u8),
+    ] {
+        let payload = vec![seed; f.file_size_bytes];
+        server.seed_file(DriveFile::regular(id, name, ""), payload);
+    }
+
+    let report = {
+        let mut client = DiskSyncClient::open(
+            &root,
+            &db_path,
+            fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+            stream_plan_config(),
+        )?;
+        client.sync_once()?;
+        // Hydrate all 4 files, pin f_pinned, mark f_dirty dirty, set deterministic LRU timestamps.
+        client.pin_offline("f_pinned")?;
+        client.hydrate("f_dirty", None)?;
+        client.hydrate("f_clean_old", None)?;
+        client.hydrate("f_clean_new", None)?;
+
+        client.db_mut().touch_item_access("f_pinned", Some(10))?;
+        client.db_mut().touch_item_access("f_dirty", Some(20))?;
+        client.db_mut().touch_item_access("f_clean_old", Some(30))?;
+        client.db_mut().touch_item_access("f_clean_new", Some(40))?;
+        client.db_mut().set_item_locally_dirty("f_dirty", true)?;
+
+        client.evict_cache(f.limit_bytes)?
+    };
+
+    // Reopen SQLite WAL to verify residency persisted durably.
+    let reopened = SyncDb::open(&db_path)?;
+    let r_pinned = reopened.get_item("f_pinned")?.map(|r| r.residency);
+    let r_dirty = reopened.get_item("f_dirty")?.map(|r| r.residency);
+    let r_old = reopened.get_item("f_clean_old")?.map(|r| r.residency);
+    let r_new = reopened.get_item("f_clean_new")?.map(|r| r.residency);
+
+    // Evicted file on disk must now be a valid CloudStubMarker; protected files keep exact bytes.
+    let old_is_stub = parse_cloud_stub(&fs::read(root.join("Archive.bin"))?)
+        .is_some_and(|m| m.file_id == "f_clean_old");
+    let pinned_bytes_ok = fs::read(root.join("Handbook.bin"))? == vec![1u8; f.file_size_bytes];
+    let dirty_bytes_ok = fs::read(root.join("Draft.bin"))? == vec![2u8; f.file_size_bytes];
+    let new_bytes_ok = fs::read(root.join("Recent.bin"))? == vec![4u8; f.file_size_bytes];
+
+    let ok = report.evicted_file_ids == f.expected_evicted
+        && report.protected_pinned_ids == f.expected_protected_pinned
+        && report.protected_dirty_ids == f.expected_protected_dirty
+        && r_pinned == Some(FileResidency::PinnedOffline)
+        && r_dirty == Some(FileResidency::Cached)
+        && r_old == Some(FileResidency::CloudStub)
+        && r_new == Some(FileResidency::Cached)
+        && old_is_stub
+        && pinned_bytes_ok
+        && dirty_bytes_ok
+        && new_bytes_ok;
+
+    Ok((
+        ok,
+        format!(
+            "evicted={:?}, pinned={:?}, dirty={:?}, freed={}",
+            report.evicted_file_ids,
+            report.protected_pinned_ids,
+            report.protected_dirty_ids,
+            report.bytes_freed
+        ),
+    ))
+}
+
+fn eval_stream_files_hydrate_integrity(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: StreamHydrateIntegrityFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("hydrate_root");
+    let db_path = tmp.path().join("hydrate.db");
+
+    let b1 = f.payload_by_id.as_bytes().to_vec();
+    let b2 = f.payload_by_path.as_bytes().to_vec();
+    let b3 = b"corrupt target clean payload".to_vec();
+    server.seed_file(DriveFile::regular("f_by_id", "Alpha.txt", ""), b1.clone());
+    server.seed_file(DriveFile::regular("f_by_path", "Beta.txt", ""), b2.clone());
+    server.seed_file(DriveFile::regular("f_corrupt", "Gamma.txt", ""), b3);
+
+    let (h1, h2, corrupt_rejected, gamma_still_stub) = {
+        let mut client = DiskSyncClient::open(
+            &root,
+            &db_path,
+            fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+            stream_plan_config(),
+        )?;
+        client.sync_once()?;
+
+        let h1 = client.hydrate("f_by_id", None)?;
+        let h2 = client.hydrate("Beta.txt", None)?;
+
+        server.set_corrupt_download(Some("f_corrupt".to_string()));
+        let err = client.hydrate("f_corrupt", None);
+        let corrupt_rejected = matches!(err, Err(GDriveError::ChecksumMismatch { .. }));
+        let gamma_still_stub = parse_cloud_stub(&fs::read(root.join("Gamma.txt"))?)
+            .is_some_and(|m| m.file_id == "f_corrupt");
+        (h1, h2, corrupt_rejected, gamma_still_stub)
+    };
+
+    let reopened = SyncDb::open(&db_path)?;
+    let wal_ok = reopened.get_item("f_by_id")?.map(|r| r.residency) == Some(FileResidency::Cached)
+        && reopened.get_item("f_by_path")?.map(|r| r.residency) == Some(FileResidency::Cached)
+        && reopened.get_item("f_corrupt")?.map(|r| r.residency) == Some(FileResidency::CloudStub);
+
+    let ok = h1.md5_hex == md5_hex(&b1)
+        && h1.sha256_hex == sha256_hex(&b1)
+        && h2.md5_hex == md5_hex(&b2)
+        && h2.sha256_hex == sha256_hex(&b2)
+        && fs::read(root.join("Alpha.txt"))? == b1
+        && fs::read(root.join("Beta.txt"))? == b2
+        && corrupt_rejected
+        && gamma_still_stub
+        && wal_ok;
+
+    Ok((
+        ok,
+        format!(
+            "h1_sha256_ok={}, h2_sha256_ok={}, corrupt_rejected={corrupt_rejected}, wal_ok={wal_ok}",
+            h1.sha256_hex == sha256_hex(&b1),
+            h2.sha256_hex == sha256_hex(&b2)
+        ),
+    ))
+}
+
+fn eval_stream_files_dirty_zero_loss(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: StreamDirtyZeroLossFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("dirty_zero");
+    let db_path = tmp.path().join("dirty_zero.db");
+
+    server.seed_file(
+        DriveFile::regular("f_clean", "Clean.txt", ""),
+        f.clean_payload.as_bytes().to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_dirty", "Dirty.txt", ""),
+        f.dirty_initial_payload.as_bytes().to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_pin", "Pinned.txt", ""),
+        f.pinned_payload.as_bytes().to_vec(),
+    );
+
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        stream_plan_config(),
+    )?;
+    client.sync_once()?;
+    client.hydrate("f_clean", None)?;
+    client.hydrate("f_dirty", None)?;
+    client.pin_offline("f_pin")?;
+
+    // Mutate `Dirty.txt` directly on disk WITHOUT flipping SQLite locally_dirty manually!
+    fs::write(root.join("Dirty.txt"), f.dirty_edited_payload.as_bytes())?;
+
+    // Run zero-byte budget eviction: MUST detect MD5 drift on disk and NEVER evict Dirty.txt or Pinned.txt!
+    let evict = client.evict_cache(0)?;
+    let dirty_survived = fs::read_to_string(root.join("Dirty.txt"))? == f.dirty_edited_payload;
+    let pinned_survived = fs::read_to_string(root.join("Pinned.txt"))? == f.pinned_payload;
+    let clean_dehydrated = parse_cloud_stub(&fs::read(root.join("Clean.txt"))?)
+        .is_some_and(|m| m.file_id == "f_clean");
+    let dirty_flagged_in_db = client
+        .db()
+        .get_item("f_dirty")?
+        .is_some_and(|r| r.locally_dirty);
+
+    let ok = evict.evicted_file_ids == vec!["f_clean".to_string()]
+        && evict.protected_dirty_ids == vec!["f_dirty".to_string()]
+        && evict.protected_pinned_ids == vec!["f_pin".to_string()]
+        && dirty_survived
+        && pinned_survived
+        && clean_dehydrated
+        && dirty_flagged_in_db;
+
+    Ok((
+        ok,
+        format!(
+            "evicted={:?}, dirty_survived={dirty_survived}, pinned_survived={pinned_survived}, db_flagged={dirty_flagged_in_db}",
+            evict.evicted_file_ids
+        ),
+    ))
+}
+
+fn eval_workspace_export_matrix(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: WorkspaceExportMatrixFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+
+    let mut verified_pairs = 0usize;
+    let mut ok = true;
+
+    for row in &f.matrix {
+        let fid = format!("ws_{:?}", row.kind).to_ascii_lowercase();
+        let file = DriveFile::regular(&fid, format!("Sample_{fid}"), "")
+            .with_mime_type(row.kind.mime_type())
+            .with_version(1);
+        server.seed_file(file, format!("body for {fid}").into_bytes());
+
+        for ext in &row.extensions {
+            let Some(fmt) = export_format_for_extension(row.kind, ext) else {
+                ok = false;
+                continue;
+            };
+            let dest = tmp.path().join(format!("{fid}.{ext}"));
+            let dl = http.export_workspace_file_to_path(
+                &fid,
+                row.kind.mime_type(),
+                Some(&fmt.mime_type),
+                &dest,
+            )?;
+            let content = fs::read_to_string(&dest)?;
+            if content.contains(&format!("mime={}", fmt.mime_type))
+                && content.contains(&format!("id={fid}"))
+                && dl.bytes_written > 0
+                && !dl.sha256_hex.is_empty()
+            {
+                verified_pairs += 1;
+            } else {
+                ok = false;
+            }
+        }
+    }
+
+    Ok((ok, format!("matrix_exports_verified={verified_pairs}")))
+}
+
+fn eval_workspace_stale_resync(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: WorkspaceStaleResyncFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("ws_stale");
+    let db_path = tmp.path().join("ws_stale.db");
+
+    let doc_v1 = DriveFile::regular("ws_doc", "Architecture", "")
+        .with_mime_type(MIME_GOOGLE_DOC)
+        .with_modified_time("2026-01-01T00:00:00Z")
+        .with_version(1);
+    let mut doc_v1 = doc_v1;
+    doc_v1.md5_checksum = None;
+
+    let mut sheet_v1 = DriveFile::regular("ws_sheet", "Metrics", "")
+        .with_mime_type(MIME_GOOGLE_SHEET)
+        .with_modified_time("2026-01-01T00:00:00Z")
+        .with_version(1);
+    sheet_v1.md5_checksum = None;
+
+    server.seed_file(doc_v1, f.doc_v1_body.as_bytes().to_vec());
+    server.seed_file(sheet_v1, f.sheet_v1_body.as_bytes().to_vec());
+
+    let mut plan_cfg = SyncPlanConfig::default();
+    plan_cfg.tree_config.workspace_policy = WorkspacePolicy::office_export();
+
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        plan_cfg,
+    )?;
+
+    let r1 = client.sync_once()?;
+    let doc_disk_v1 = fs::read_to_string(root.join("Architecture.docx"))?;
+    let sheet_disk_v1 = fs::read_to_string(root.join("Metrics.xlsx"))?;
+
+    // Bump Doc via `version` (1 -> 2) and Sheet via `modifiedTime` change (both with md5_checksum = None!).
+    let mut doc_v2 = DriveFile::regular("ws_doc", "Architecture", "")
+        .with_mime_type(MIME_GOOGLE_DOC)
+        .with_modified_time("2026-01-01T00:00:00Z")
+        .with_version(2);
+    doc_v2.md5_checksum = None;
+    let mut sheet_v2 = DriveFile::regular("ws_sheet", "Metrics", "")
+        .with_mime_type(MIME_GOOGLE_SHEET)
+        .with_modified_time("2026-01-02T12:30:00Z")
+        .with_version(1);
+    sheet_v2.md5_checksum = None;
+
+    server.seed_file(doc_v2, f.doc_v2_body.as_bytes().to_vec());
+    server.seed_file(sheet_v2, f.sheet_v2_body.as_bytes().to_vec());
+
+    let r2 = client.sync_once()?;
+    let doc_disk_v2 = fs::read_to_string(root.join("Architecture.docx"))?;
+    let sheet_disk_v2 = fs::read_to_string(root.join("Metrics.xlsx"))?;
+
+    // Third sync must be a clean no-op!
+    let r3 = client.sync_once()?;
+
+    let ok = r1.downloads == 2
+        && doc_disk_v1.contains(&f.doc_v1_body)
+        && sheet_disk_v1.contains(&f.sheet_v1_body)
+        && r2.downloads == 2
+        && doc_disk_v2.contains(&f.doc_v2_body)
+        && sheet_disk_v2.contains(&f.sheet_v2_body)
+        && r3.actions_planned == 0;
+
+    Ok((
+        ok,
+        format!(
+            "r1_dl={}, r2_resync_dl={}, r3_noop={}",
+            r1.downloads, r2.downloads, r3.actions_planned
+        ),
+    ))
+}
+
+fn eval_workspace_stub_and_convert(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: WorkspaceStubAndConvertFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("convert.db");
+    let mut db = SyncDb::open(&db_path)?;
+
+    // 1. Exact `.gdoc`/`.gsheet`/`.gslides` stub JSON round-trip verification.
+    let mut stubs_ok = true;
+    for (fid, kind, ext) in [
+        ("doc_rt_1", WorkspaceKind::Document, "gdoc"),
+        ("sheet_rt_1", WorkspaceKind::Spreadsheet, "gsheet"),
+        ("slides_rt_1", WorkspaceKind::Presentation, "gslides"),
+    ] {
+        let rendered = render_workspace_stub_with_meta(
+            fid,
+            kind,
+            Some(f.account_email.clone()),
+            Some("rk_abc".into()),
+        )?;
+        let parsed = parse_workspace_stub(&rendered)?;
+        if parsed.doc_id != fid
+            || parsed.mime_type != kind.mime_type()
+            || parsed.email.as_deref() != Some(f.account_email.as_str())
+            || workspace_kind_from_stub_extension(ext) != Some(kind)
+        {
+            stubs_ok = false;
+        }
+    }
+
+    // 2. Bidirectional upload conversion hints (`convert: true`) over live HTTP.
+    let mut conversions_ok = 0usize;
+    for case in &f.convert_uploads {
+        let Some(hint) = resolve_upload_conversion(&case.local_name, true) else {
+            return Ok((
+                false,
+                format!("missing conversion hint for {}", case.local_name),
+            ));
+        };
+        let local_path = tmp.path().join(&case.local_name);
+        let body = format!("source bytes for {}", case.local_name);
+        fs::write(&local_path, body.as_bytes())?;
+
+        let req = UploadInitRequest {
+            file_id: None,
+            name: case.local_name.clone(),
+            mime_type: hint.source_mime_type.clone(),
+            parent_id: None,
+            drive_id: None,
+            total_size: body.len() as u64,
+            convert: true,
+        };
+        let uploaded = http.upload_file_resumable(&mut db, &req, &local_path, None)?;
+        if uploaded.mime_type == case.expected_target_mime
+            && uploaded.name == case.expected_remote_name
+        {
+            conversions_ok += 1;
+        }
+    }
+
+    let ok = stubs_ok
+        && conversions_ok == f.convert_uploads.len()
+        && server.convert_uploads_served() == f.convert_uploads.len();
+    Ok((
+        ok,
+        format!(
+            "stubs_ok={stubs_ok}, conversions={conversions_ok}/{}, server_convert={}",
+            f.convert_uploads.len(),
+            server.convert_uploads_served()
+        ),
+    ))
+}
+
+fn eval_http_range_download_resume(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpRangeDownloadResumeFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("dl_resume.db");
+    let dest = tmp.path().join("BigArchive.bin");
+    let part = tmp.path().join(".BigArchive.bin.gdrive.part");
+
+    let payload: Vec<u8> = (0..f.payload_bytes)
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
+    let expected_md5 = md5_hex(&payload);
+    let expected_sha256 = sha256_hex(&payload);
+    let seeded = server.seed_file(
+        DriveFile::regular("f_range_1", "BigArchive.bin", "").with_version(1),
+        payload.clone(),
+    );
+
+    // 1. Crash mid-download after `crash_after_bytes`.
+    let crashed_ok = {
+        let mut db = SyncDb::open(&db_path)?;
+        let req = DownloadResumeRequest {
+            file_id: "f_range_1".into(),
+            dest_path: dest.clone(),
+            part_path: Some(part.clone()),
+            expected_size: Some(seeded.size),
+            expected_version: seeded.version,
+            expected_md5: seeded.md5_checksum.clone(),
+            expected_sha256: seeded.sha256_checksum.clone(),
+            crash_after_bytes: Some(f.crash_after_bytes),
+        };
+        let err = http.download_file_resumable(Some(&mut db), &req);
+        let sess = db.get_download_session("f_range_1")?;
+        matches!(err, Err(GDriveError::SimulatedDownloadCrash { bytes_downloaded }) if bytes_downloaded == f.crash_after_bytes)
+            && part.exists()
+            && fs::metadata(&part)?.len() == f.crash_after_bytes
+            && !dest.exists()
+            && sess.is_some_and(|s| s.downloaded_bytes == f.crash_after_bytes)
+    };
+
+    // 2. Reopen SQLite WAL and resume via `Range: bytes=<offset>-` (`206 Partial Content`).
+    let mut db2 = SyncDb::open(&db_path)?;
+    let req2 = DownloadResumeRequest {
+        file_id: "f_range_1".into(),
+        dest_path: dest.clone(),
+        part_path: Some(part.clone()),
+        expected_size: Some(seeded.size),
+        expected_version: seeded.version,
+        expected_md5: seeded.md5_checksum.clone(),
+        expected_sha256: seeded.sha256_checksum.clone(),
+        crash_after_bytes: None,
+    };
+    let dl = http.download_file_resumable(Some(&mut db2), &req2)?;
+    let final_bytes = fs::read(&dest)?;
+
+    let ok = crashed_ok
+        && dl.resumed_from_offset == f.crash_after_bytes
+        && !dl.restarted_due_to_version_change
+        && dl.md5_hex == expected_md5
+        && dl.sha256_hex == expected_sha256
+        && final_bytes == payload
+        && !part.exists()
+        && db2.get_download_session("f_range_1")?.is_none()
+        && server.range_requests_served() >= 1;
+
+    Ok((
+        ok,
+        format!(
+            "crashed_ok={crashed_ok}, resumed_from={}, range_206={}, sha256_ok={}",
+            dl.resumed_from_offset,
+            server.range_requests_served(),
+            dl.sha256_hex == expected_sha256
+        ),
+    ))
+}
+
+fn eval_http_range_version_restart(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpRangeVersionRestartFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("dl_ver.db");
+    let dest = tmp.path().join("Dataset.bin");
+    let part = tmp.path().join(".Dataset.bin.gdrive.part");
+
+    let v1_payload: Vec<u8> = (0..f.v1_bytes)
+        .map(|i| ((i * 11 + 3) % 251) as u8)
+        .collect();
+    let v2_payload: Vec<u8> = (0..f.v2_bytes)
+        .map(|i| ((i * 53 + 19) % 251) as u8)
+        .collect();
+    let v1 = server.seed_file(
+        DriveFile::regular("f_ver", "Dataset.bin", "").with_version(1),
+        v1_payload,
+    );
+
+    let mut db = SyncDb::open(&db_path)?;
+    let req1 = DownloadResumeRequest {
+        file_id: "f_ver".into(),
+        dest_path: dest.clone(),
+        part_path: Some(part.clone()),
+        expected_size: Some(v1.size),
+        expected_version: v1.version,
+        expected_md5: v1.md5_checksum.clone(),
+        expected_sha256: v1.sha256_checksum.clone(),
+        crash_after_bytes: Some(f.crash_after_bytes),
+    };
+    let crashed = matches!(
+        http.download_file_resumable(Some(&mut db), &req1),
+        Err(GDriveError::SimulatedDownloadCrash { .. })
+    );
+
+    // Mutate remote file to version 2 mid-download!
+    let v2 = server.seed_file(
+        DriveFile::regular("f_ver", "Dataset.bin", "").with_version(2),
+        v2_payload.clone(),
+    );
+
+    let req2 = DownloadResumeRequest {
+        file_id: "f_ver".into(),
+        dest_path: dest.clone(),
+        part_path: Some(part.clone()),
+        expected_size: Some(v2.size),
+        expected_version: v2.version,
+        expected_md5: v2.md5_checksum.clone(),
+        expected_sha256: v2.sha256_checksum.clone(),
+        crash_after_bytes: None,
+    };
+    let dl = http.download_file_resumable(Some(&mut db), &req2)?;
+    let final_bytes = fs::read(&dest)?;
+
+    let ok = crashed
+        && dl.restarted_due_to_version_change
+        && dl.resumed_from_offset == 0
+        && final_bytes == v2_payload
+        && dl.md5_hex == md5_hex(&v2_payload)
+        && dl.sha256_hex == sha256_hex(&v2_payload)
+        && !part.exists();
+
+    Ok((
+        ok,
+        format!(
+            "restarted_on_v2={}, resumed_from={}, bytes={}, sha256_ok={}",
+            dl.restarted_due_to_version_change,
+            dl.resumed_from_offset,
+            dl.bytes_written,
+            dl.sha256_hex == sha256_hex(&v2_payload)
+        ),
+    ))
+}
+
+fn eval_transfer_throttle_and_pool(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: TransferThrottleAndPoolFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+
+    // 1. Deterministic TokenBucket math verification (small burst triggers non-zero delay).
+    let bucket = TokenBucket::with_burst(100_000, 1024);
+    let w1 = bucket.reserve(1024);
+    let w2 = bucket.reserve(5000);
+    let bucket_ok = w1.is_zero() && w2 >= Duration::from_millis(40);
+
+    // 2. Bounded concurrent transfer pool over live HTTP with configured upload/download bps.
+    let mut cfg = DriveHttpConfig::with_base_url(server.base_url());
+    cfg.chunk_size = MIN_CHUNK_GRANULARITY;
+    cfg.max_download_bps = Some(f.max_download_bps);
+    cfg.max_upload_bps = Some(f.max_upload_bps);
+    cfg.max_concurrent_transfers = f.max_concurrency;
+    let http = DriveHttpClient::new(cfg)?;
+
+    let mut requests = Vec::new();
+    let mut expected_hashes = BTreeMap::new();
+    for i in 0..f.file_count {
+        let fid = format!("pool_f_{i:02}");
+        let payload: Vec<u8> = (0..f.file_size_bytes)
+            .map(|b| ((b + i * 17) % 251) as u8)
+            .collect();
+        let seeded = server.seed_file(
+            DriveFile::regular(&fid, format!("Item_{i}.bin"), ""),
+            payload.clone(),
+        );
+        expected_hashes.insert(fid.clone(), (md5_hex(&payload), sha256_hex(&payload)));
+        requests.push(DownloadResumeRequest {
+            file_id: fid,
+            dest_path: tmp.path().join(format!("Item_{i}.bin")),
+            part_path: None,
+            expected_size: Some(seeded.size),
+            expected_version: seeded.version,
+            expected_md5: seeded.md5_checksum,
+            expected_sha256: seeded.sha256_checksum,
+            crash_after_bytes: None,
+        });
+    }
+
+    let pool_report = http.download_batch_bounded(requests);
+    let mut all_verified = pool_report.results.len() == f.file_count;
+    for (fid, res) in &pool_report.results {
+        match (res, expected_hashes.get(fid)) {
+            (Ok(dl), Some((exp_md5, exp_sha))) => {
+                if &dl.md5_hex != exp_md5 || &dl.sha256_hex != exp_sha {
+                    all_verified = false;
+                }
+            }
+            _ => all_verified = false,
+        }
+    }
+
+    let expected_total_bytes = (f.file_count * f.file_size_bytes) as u64;
+    let ok = bucket_ok
+        && all_verified
+        && pool_report.total_tasks == f.file_count
+        && pool_report.peak_concurrency >= 1
+        && pool_report.peak_concurrency <= f.max_concurrency
+        && http.download_bucket().total_bytes_consumed() == expected_total_bytes;
+
+    Ok((
+        ok,
+        format!(
+            "bucket_ok={bucket_ok}, tasks={}, peak_concurrency={}/{}, bytes={}",
+            pool_report.total_tasks,
+            pool_report.peak_concurrency,
+            f.max_concurrency,
+            http.download_bucket().total_bytes_consumed()
+        ),
+    ))
+}
+
+fn eval_http_jitter_backoff(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpJitterBackoffFixture = serde_json::from_value(fixture)?;
+
+    // 1. Verify deterministic jitter reproducibility and [base/2, base] cap bounds.
+    let d_a = compute_backoff_duration_with_jitter(2, 100, 1000, None, f.jitter_seed);
+    let d_b = compute_backoff_duration_with_jitter(2, 100, 1000, None, f.jitter_seed);
+    let d_retry_after = compute_backoff_duration_with_jitter(0, 100, 500, Some(5), f.jitter_seed);
+    let jitter_ok = d_a == d_b
+        && d_a >= Duration::from_millis(200)
+        && d_a <= Duration::from_millis(400)
+        && d_retry_after == Duration::from_millis(500);
+
+    // 2. Live HTTP 403 userRateLimitExceeded + 429 + 503 recovery.
+    let server = LiveMockDriveServer::start()?;
+    for fault in &f.faults {
+        server.inject_fault(fault.status, fault.body.clone(), None);
+    }
+    let mut cfg = DriveHttpConfig::with_base_url(server.base_url());
+    cfg.chunk_size = MIN_CHUNK_GRANULARITY;
+    cfg.initial_backoff_ms = 1;
+    cfg.max_backoff_ms = 8;
+    cfg.max_retries = 6;
+    cfg.jitter_seed = f.jitter_seed;
+    let http = DriveHttpClient::new(cfg)?;
+    let tok = http.get_start_page_token(None)?;
+
+    let ok = jitter_ok
+        && !tok.is_empty()
+        && http.retries_performed() == f.expected_retries
+        && server.faults_served_count() == f.faults.len();
+    Ok((
+        ok,
+        format!(
+            "jitter_ok={jitter_ok}, d_a={}ms, retries={}, faults={}",
+            d_a.as_millis(),
+            http.retries_performed(),
+            server.faults_served_count()
+        ),
+    ))
+}
+
+fn eval_oauth2_401_refresh(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: OAuth401RefreshFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    server.configure_oauth(
+        Some(f.fresh_access_token.clone()),
+        Some((
+            f.refresh_token.clone(),
+            f.fresh_access_token.clone(),
+            Some(f.rotated_refresh_token.clone()),
+        )),
+    );
+    server.seed_file(
+        DriveFile::regular("f_auth_1", "SecretReport.pdf", ""),
+        b"authenticated payload".to_vec(),
+    );
+
+    let tmp = TempDir::new()?;
+    let store_path = tmp.path().join("tokens/oauth.json");
+
+    let mut cfg = DriveHttpConfig::with_base_url(server.base_url());
+    cfg.chunk_size = MIN_CHUNK_GRANULARITY;
+    cfg.access_token = Some(f.expired_access_token.clone());
+    cfg.oauth_refresh = Some(OAuthRefreshConfig {
+        token_endpoint: format!("{}/oauth2/v4/token", server.base_url()),
+        client_id: f.client_id.clone(),
+        client_secret: Some(f.client_secret.clone()),
+        refresh_token: Some(f.refresh_token.clone()),
+        token_store_path: Some(store_path.clone()),
+        account_id: Some("alice@example.com".into()),
+    });
+    let http = DriveHttpClient::new(cfg)?;
+
+    // First API call receives 401 -> refreshes token -> writes 0600 file -> retries & succeeds!
+    let files = http.list_all_files(Some(10))?;
+    let store = TokenStore::new(&store_path);
+    let persisted = store.load()?;
+
+    #[cfg(unix)]
+    let mode_0600_ok = {
+        use std::os::unix::fs::PermissionsExt;
+        let is_0600 = store.file_mode()? == 0o600;
+        // Also prove insecure 0644 token file is rejected by `TokenStore::load()`!
+        let bad_path = tmp.path().join("insecure_oauth.json");
+        let bad_store = TokenStore::new(&bad_path);
+        bad_store.save(&persisted)?;
+        fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o644))?;
+        let insecure_rejected = matches!(bad_store.load(), Err(GDriveError::Auth { .. }));
+        is_0600 && insecure_rejected
+    };
+    #[cfg(not(unix))]
+    let mode_0600_ok = true;
+
+    let ok = files.len() == 1
+        && http.token_refreshes_performed() == 1
+        && server.unauthorized_401_count() == 1
+        && server.oauth_refreshes_served() == 1
+        && http.current_access_token().as_deref() == Some(f.fresh_access_token.as_str())
+        && persisted.access_token == f.fresh_access_token
+        && persisted.refresh_token.as_deref() == Some(f.rotated_refresh_token.as_str())
+        && mode_0600_ok;
+
+    Ok((
+        ok,
+        format!(
+            "refreshes={}, 401s={}, mode_0600_ok={mode_0600_ok}, files={}",
+            http.token_refreshes_performed(),
+            server.unauthorized_401_count(),
+            files.len()
+        ),
+    ))
+}
+
+fn eval_oauth2_secret_redaction(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: OAuthSecretRedactionFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+
+    let token_set = OAuthTokenSet::new(
+        f.access_token.clone(),
+        Some(f.refresh_token.clone()),
+        1_900_000_000,
+    );
+    let refresh_cfg = OAuthRefreshConfig {
+        token_endpoint: format!("{}/oauth2/v4/token", server.base_url()),
+        client_id: "desktop-app".into(),
+        client_secret: Some(f.client_secret.clone()),
+        refresh_token: Some(f.refresh_token.clone()),
+        token_store_path: None,
+        account_id: Some("sec@example.com".into()),
+    };
+    let mut http_cfg = DriveHttpConfig::with_base_url(server.base_url());
+    http_cfg.access_token = Some(f.access_token.clone());
+    http_cfg.oauth_refresh = Some(refresh_cfg.clone());
+
+    let dbg_all = format!("{token_set:?} | {refresh_cfg:?} | {http_cfg:?}");
+    let debug_clean = !dbg_all.contains(&f.access_token)
+        && !dbg_all.contains(&f.refresh_token)
+        && !dbg_all.contains(&f.client_secret);
+
+    // Inject an HTTP error echoing all secrets; verify `DriveHttpClient` redacts them before returning Err!
+    server.inject_fault(
+        400,
+        format!(
+            "bad request Authorization: Bearer {} access_token={} refresh_token=\"{}\" client_secret={}",
+            f.access_token, f.access_token, f.refresh_token, f.client_secret
+        ),
+        None,
+    );
+    let http = DriveHttpClient::new(http_cfg)?;
+    let err_str = match http.get_start_page_token(None) {
+        Err(e) => e.to_string(),
+        Ok(_) => String::new(),
+    };
+    let err_clean = !err_str.is_empty()
+        && !err_str.contains(&f.access_token)
+        && !err_str.contains(&f.refresh_token)
+        && !err_str.contains(&f.client_secret);
+
+    // Also verify SQLite WAL audit_log redacts secrets automatically!
+    let mut db = SyncDb::open_in_memory()?;
+    let raw_audit = format!(
+        "sync failed Authorization: Bearer {} \"refresh_token\":\"{}\"",
+        f.access_token, f.refresh_token
+    );
+    db.append_audit_event("auth_failure", None, None, &raw_audit)?;
+    let stored = db.list_audit_events()?;
+    let sqlite_clean = stored.len() == 1
+        && !stored[0].detail.contains(&f.access_token)
+        && !stored[0].detail.contains(&f.refresh_token);
+
+    let redacted_direct = redact_secrets(
+        &raw_audit,
+        &[&f.access_token, &f.refresh_token, &f.client_secret],
+    );
+    let direct_clean = !redacted_direct.contains(&f.access_token)
+        && !redacted_direct.contains(&f.refresh_token)
+        && !redacted_direct.contains(&f.client_secret);
+
+    let ok = debug_clean && err_clean && sqlite_clean && direct_clean;
+    Ok((
+        ok,
+        format!("debug_clean={debug_clean}, err_clean={err_clean}, sqlite_clean={sqlite_clean}"),
+    ))
+}
+
+fn eval_multi_account_isolation(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: MultiAccountIsolationFixture = serde_json::from_value(fixture)?;
+    let srv_a = LiveMockDriveServer::start()?;
+    let srv_b = LiveMockDriveServer::start()?;
+
+    srv_a.configure_oauth(Some("tok_alice_secret".into()), None);
+    srv_b.configure_oauth(Some("tok_bob_secret".into()), None);
+
+    srv_a.register_shared_drive(SharedDrive::new("sd_fin_a", &f.shared_drive_name));
+    srv_b.register_shared_drive(SharedDrive::new("sd_fin_b", &f.shared_drive_name));
+
+    let body_a = b"Alice Confidential Q4 Numbers".to_vec();
+    let body_b = b"Bob Independent Q4 Numbers".to_vec();
+    srv_a.seed_file(
+        DriveFile::regular("fa_1", &f.overlapping_file_name, "")
+            .with_drive("sd_fin_a")
+            .with_parent("sd_fin_a"),
+        body_a.clone(),
+    );
+    srv_b.seed_file(
+        DriveFile::regular("fb_1", &f.overlapping_file_name, "")
+            .with_drive("sd_fin_b")
+            .with_parent("sd_fin_b"),
+        body_b.clone(),
+    );
+
+    let tmp = TempDir::new()?;
+    let store_a = TokenStore::for_account(tmp.path(), &f.account_a)?;
+    let store_b = TokenStore::for_account(tmp.path(), &f.account_b)?;
+    store_a.save(&OAuthTokenSet::new("tok_alice_secret", None, 0))?;
+    store_b.save(&OAuthTokenSet::new("tok_bob_secret", None, 0))?;
+
+    let mut cfg_a = DriveHttpConfig::with_base_url(srv_a.base_url());
+    cfg_a.access_token = Some(store_a.load()?.access_token);
+    let mut cfg_b = DriveHttpConfig::with_base_url(srv_b.base_url());
+    cfg_b.access_token = Some(store_b.load()?.access_token);
+
+    let root_a = tmp.path().join("sync_alice");
+    let root_b = tmp.path().join("sync_bob");
+    let db_a = tmp.path().join("alice.db");
+    let db_b = tmp.path().join("bob.db");
+
+    let mut client_a = DiskSyncClient::open(
+        &root_a,
+        &db_a,
+        DriveHttpClient::new(cfg_a)?,
+        SyncPlanConfig::default(),
+    )?;
+    client_a.db_mut().set_account_id(&f.account_a)?;
+
+    let mut client_b = DiskSyncClient::open(
+        &root_b,
+        &db_b,
+        DriveHttpClient::new(cfg_b)?,
+        SyncPlanConfig::default(),
+    )?;
+    client_b.db_mut().set_account_id(&f.account_b)?;
+
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+
+    let rel = format!(
+        "Shared Drives/{}/{}",
+        f.shared_drive_name, f.overlapping_file_name
+    );
+    let disk_a = fs::read(root_a.join(&rel))?;
+    let disk_b = fs::read(root_b.join(&rel))?;
+
+    let ok = store_a.path() != store_b.path()
+        && client_a.db().get_account_id()?.as_deref() == Some(f.account_a.as_str())
+        && client_b.db().get_account_id()?.as_deref() == Some(f.account_b.as_str())
+        && disk_a == body_a
+        && disk_b == body_b
+        && disk_a != disk_b
+        && client_a.db().get_item("fb_1")?.is_none()
+        && client_b.db().get_item("fa_1")?.is_none();
+
+    Ok((
+        ok,
+        format!(
+            "accounts_isolated={ok}, alice_items={}, bob_items={}",
+            client_a.db().list_items()?.len(),
+            client_b.db().list_items()?.len()
+        ),
+    ))
+}
+
+fn eval_stream_files_cli_e2e(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: StreamFilesCliE2eFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("stream_e2e");
+    let db_path = tmp.path().join("stream_e2e.db");
+
+    for i in 0..f.file_count {
+        let payload = vec![(i as u8).wrapping_add(10); f.file_size_bytes];
+        server.seed_file(
+            DriveFile::regular(format!("sf_{i}"), format!("Media_{i}.bin"), ""),
+            payload,
+        );
+    }
+
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+        stream_plan_config(),
+    )?;
+
+    let r1 = client.sync_once()?;
+    let summary_after_init = client.db().cache_usage_summary()?;
+
+    // Second sync MUST NOT treat lightweight CloudStub files on disk as local edits!
+    let r2 = client.sync_once()?;
+
+    // Hydrate sf_0, pin sf_1, then evict with budget 0 -> sf_0 dehydrates, sf_1 stays pinned!
+    client.hydrate("sf_0", None)?;
+    client.pin_offline("Media_1.bin")?;
+    let evict = client.evict_cache(0)?;
+    let summary_after_evict = client.db().cache_usage_summary()?;
+
+    let ok = r1.downloads == f.file_count
+        && summary_after_init.stub_count == f.file_count
+        && summary_after_init.cached_bytes == 0
+        && r2.uploads == 0
+        && r2.actions_planned == 0
+        && evict.evicted_file_ids == vec!["sf_0".to_string()]
+        && evict.protected_pinned_ids == vec!["sf_1".to_string()]
+        && summary_after_evict.pinned_count == 1
+        && summary_after_evict.stub_count == f.file_count.saturating_sub(1);
+
+    Ok((
+        ok,
+        format!(
+            "init_stubs={}, noop_uploads={}, evicted={:?}, pinned={}",
+            summary_after_init.stub_count,
+            r2.uploads,
+            evict.evicted_file_ids,
+            summary_after_evict.pinned_count
+        ),
+    ))
+}
+
+fn eval_http_range_sha256_guard(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpRangeSha256GuardFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("sha_guard.db");
+    let dest = tmp.path().join("Important.dat");
+    let part = tmp.path().join(".Important.dat.gdrive.part");
+
+    fs::write(&dest, f.existing_clean_content.as_bytes())?;
+    let seeded = server.seed_file(
+        DriveFile::regular("f_sha_guard", "Important.dat", "").with_version(2),
+        f.remote_content.as_bytes().to_vec(),
+    );
+    server.set_corrupt_download(Some("f_sha_guard".into()));
+
+    let mut db = SyncDb::open(&db_path)?;
+    let req = DownloadResumeRequest {
+        file_id: "f_sha_guard".into(),
+        dest_path: dest.clone(),
+        part_path: Some(part.clone()),
+        expected_size: Some(seeded.size),
+        expected_version: seeded.version,
+        expected_md5: None, // Force SHA-256 verification path directly!
+        expected_sha256: seeded.sha256_checksum.clone(),
+        crash_after_bytes: None,
+    };
+    let err = http.download_file_resumable(Some(&mut db), &req);
+    let rejected = matches!(err, Err(GDriveError::ChecksumMismatch { .. }));
+    let clean_untouched = fs::read_to_string(&dest)? == f.existing_clean_content;
+    let no_part_left = !part.exists();
+    let db_cleaned = db.get_download_session("f_sha_guard")?.is_none();
+
+    let ok = rejected && clean_untouched && no_part_left && db_cleaned;
+    Ok((
+        ok,
+        format!(
+            "sha256_rejected={rejected}, clean_untouched={clean_untouched}, no_part_left={no_part_left}"
         ),
     ))
 }

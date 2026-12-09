@@ -248,3 +248,24 @@ fn cli_plan_json_enforces_shared_drive_reader_capability() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_exposes_stream_files_hydrate_evict_cache_and_bandwidth_flags() {
+    let sync_help = bin_cmd().args(["sync", "--help"]).output().unwrap();
+    assert!(sync_help.status.success());
+    let sync_str = String::from_utf8_lossy(&sync_help.stdout);
+    assert!(sync_str.contains("--stream-files"));
+    assert!(sync_str.contains("--max-upload-bps"));
+    assert!(sync_str.contains("--max-download-bps"));
+
+    let hyd_help = bin_cmd().args(["hydrate", "--help"]).output().unwrap();
+    assert!(hyd_help.status.success());
+    let hyd_str = String::from_utf8_lossy(&hyd_help.stdout);
+    assert!(hyd_str.contains("--pin"));
+    assert!(hyd_str.contains("--max-download-bps"));
+
+    let evict_help = bin_cmd().args(["evict-cache", "--help"]).output().unwrap();
+    assert!(evict_help.status.success());
+    let evict_str = String::from_utf8_lossy(&evict_help.stdout);
+    assert!(evict_str.contains("--limit-bytes"));
+}

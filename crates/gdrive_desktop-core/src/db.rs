@@ -1,5 +1,8 @@
+use crate::auth::redact_auth_patterns;
 use crate::error::GDriveError;
-use crate::model::{DriveFile, FileCapabilities, SharedDrive, SharedDriveRole, ShortcutDetails};
+use crate::model::{
+    DriveFile, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole, ShortcutDetails,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,6 +11,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Canonical key used in `page_tokens` for the user's primary "My Drive" scope.
 pub const MY_DRIVE_TOKEN_KEY: &str = "my_drive";
+
+fn is_default_residency(r: &FileResidency) -> bool {
+    *r == FileResidency::Cached
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Persistent ID-indexed Drive item metadata row stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,8 +42,14 @@ pub struct DbItemRecord {
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5_checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_checksum: Option<String>,
     pub size: u64,
     pub mtime_ns: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub modified_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     pub trashed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_target_id: Option<String>,
@@ -34,6 +59,42 @@ pub struct DbItemRecord {
     pub placeholder_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<FileCapabilities>,
+    #[serde(default, skip_serializing_if = "is_default_residency")]
+    pub residency: FileResidency,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_accessed_ns: i64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cached_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locally_dirty: bool,
+}
+
+/// Persistent resumable HTTP `Range` download session surviving crashes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumableDownloadSession {
+    pub file_id: String,
+    pub part_path: String,
+    pub dest_path: String,
+    pub expected_size: u64,
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+/// Summary of Stream Files cache residency and byte usage stored in SQLite WAL.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheUsageSummary {
+    pub stub_count: usize,
+    pub cached_count: usize,
+    pub pinned_count: usize,
+    pub dirty_count: usize,
+    pub cached_bytes: u64,
+    pub pinned_bytes: u64,
+    pub dirty_bytes: u64,
 }
 
 /// Structured audit event persisted in SQLite WAL (read-only Shared Drive violations,
@@ -66,8 +127,11 @@ impl DbItemRecord {
             local_rel_path,
             mime_type: file.mime_type.clone(),
             md5_checksum: file.md5_checksum.clone(),
+            sha256_checksum: file.sha256_checksum.clone(),
             size: file.size,
             mtime_ns,
+            modified_time: file.modified_time.clone(),
+            version: file.version,
             trashed: file.trashed,
             shortcut_target_id: file.shortcut_details.as_ref().map(|s| s.target_id.clone()),
             shortcut_target_mime: file
@@ -76,6 +140,10 @@ impl DbItemRecord {
                 .and_then(|s| s.target_mime_type.clone()),
             placeholder_mode,
             capabilities: file.capabilities,
+            residency: FileResidency::Cached,
+            last_accessed_ns: 0,
+            cached_bytes: 0,
+            locally_dirty: false,
         }
     }
 
@@ -91,8 +159,10 @@ impl DbItemRecord {
             mime_type: self.mime_type.clone(),
             parents: self.parent_id.clone().into_iter().collect(),
             md5_checksum: self.md5_checksum.clone(),
+            sha256_checksum: self.sha256_checksum.clone(),
             size: self.size,
-            modified_time: String::new(),
+            modified_time: self.modified_time.clone(),
+            version: self.version,
             trashed: self.trashed,
             drive_id: self.drive_id.clone(),
             shortcut_details,
@@ -188,19 +258,28 @@ impl SyncDb {
                 local_rel_path TEXT,
                 mime_type TEXT NOT NULL,
                 md5_checksum TEXT,
+                sha256_checksum TEXT,
                 size INTEGER NOT NULL DEFAULT 0,
                 mtime_ns INTEGER NOT NULL DEFAULT 0,
+                modified_time TEXT NOT NULL DEFAULT '',
+                version INTEGER,
                 trashed INTEGER NOT NULL DEFAULT 0,
                 shortcut_target_id TEXT,
                 shortcut_target_mime TEXT,
                 placeholder_mode TEXT,
-                capabilities_json TEXT
+                capabilities_json TEXT,
+                residency TEXT NOT NULL DEFAULT 'cached',
+                last_accessed_ns INTEGER NOT NULL DEFAULT 0,
+                cached_bytes INTEGER NOT NULL DEFAULT 0,
+                locally_dirty INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_parent
                 ON items (drive_id, parent_id);
             CREATE INDEX IF NOT EXISTS idx_items_local_path
                 ON items (local_rel_path);
+            CREATE INDEX IF NOT EXISTS idx_items_residency_lru
+                ON items (residency, locally_dirty, last_accessed_ns);
 
             CREATE TABLE IF NOT EXISTS resumable_uploads (
                 session_uri TEXT PRIMARY KEY,
@@ -219,6 +298,23 @@ impl SyncDb {
             CREATE INDEX IF NOT EXISTS idx_resumable_local_path
                 ON resumable_uploads (local_path);
 
+            CREATE TABLE IF NOT EXISTS resumable_downloads (
+                file_id TEXT PRIMARY KEY,
+                part_path TEXT NOT NULL,
+                dest_path TEXT NOT NULL,
+                expected_size INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                expected_version INTEGER,
+                expected_md5 TEXT,
+                expected_sha256 TEXT,
+                updated_at_ns INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS account_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp_ns INTEGER NOT NULL,
@@ -229,8 +325,40 @@ impl SyncDb {
             );
             ",
         )?;
-        // Non-destructive migrations for pre-v0.3 SQLite DBs.
+        // Non-destructive migrations for pre-v0.4 SQLite DBs.
         ensure_column(&self.conn, "items", "capabilities_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "sha256_checksum", "TEXT")?;
+        ensure_column(
+            &self.conn,
+            "items",
+            "modified_time",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(&self.conn, "items", "version", "INTEGER")?;
+        ensure_column(
+            &self.conn,
+            "items",
+            "residency",
+            "TEXT NOT NULL DEFAULT 'cached'",
+        )?;
+        ensure_column(
+            &self.conn,
+            "items",
+            "last_accessed_ns",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &self.conn,
+            "items",
+            "cached_bytes",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &self.conn,
+            "items",
+            "locally_dirty",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(&self.conn, "shared_drives", "role", "TEXT")?;
         ensure_column(&self.conn, "shared_drives", "capabilities_json", "TEXT")?;
         Ok(())
@@ -329,6 +457,7 @@ impl SyncDb {
     }
 
     /// Appends a structured audit log entry (read-only violation, 410 resync recovery, etc.).
+    /// Automatically redacts any OAuth/Bearer token patterns before writing to SQLite.
     pub fn append_audit_event(
         &mut self,
         event_kind: &str,
@@ -337,12 +466,36 @@ impl SyncDb {
         detail: &str,
     ) -> Result<i64, GDriveError> {
         let now = now_ns();
+        let safe_detail = redact_auth_patterns(detail);
         self.conn.execute(
             "INSERT INTO audit_log (timestamp_ns, event_kind, file_id, local_path, detail)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now, event_kind, file_id, local_path, detail],
+            params![now, event_kind, file_id, local_path, safe_detail],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Associates this SQLite database with a specific account identifier for multi-account isolation.
+    pub fn set_account_id(&mut self, account_id: &str) -> Result<(), GDriveError> {
+        self.conn.execute(
+            "INSERT INTO account_meta (key, value) VALUES ('account_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![account_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the account identifier associated with this SQLite database, if set.
+    pub fn get_account_id(&self) -> Result<Option<String>, GDriveError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM account_meta WHERE key = 'account_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
     }
 
     /// Lists persisted audit log entries in chronological insertion order (`id ASC`).
@@ -448,9 +601,10 @@ impl SyncDb {
             .conn
             .query_row(
                 "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                        mime_type, md5_checksum, size, mtime_ns, trashed,
+                        mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
+                        modified_time, version, trashed,
                         shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                        capabilities_json
+                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
                  FROM items WHERE file_id = ?1",
                 params![file_id],
                 row_to_item,
@@ -468,9 +622,10 @@ impl SyncDb {
             .conn
             .query_row(
                 "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                        mime_type, md5_checksum, size, mtime_ns, trashed,
+                        mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
+                        modified_time, version, trashed,
                         shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                        capabilities_json
+                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
                  FROM items WHERE local_rel_path = ?1 AND trashed = 0
                  ORDER BY file_id ASC LIMIT 1",
                 params![local_rel_path],
@@ -478,6 +633,121 @@ impl SyncDb {
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Resolves an item by exact `file_id` first, falling back to `local_rel_path`.
+    pub fn resolve_item_by_id_or_path(
+        &self,
+        id_or_path: &str,
+    ) -> Result<Option<DbItemRecord>, GDriveError> {
+        if let Some(by_id) = self.get_item(id_or_path)? {
+            return Ok(Some(by_id));
+        }
+        let normalized = id_or_path.trim().trim_start_matches("./");
+        self.get_item_by_local_path(normalized)
+    }
+
+    /// Updates residency state, LRU access timestamp, cached byte size, and dirty flag for `file_id`.
+    pub fn update_item_residency(
+        &mut self,
+        file_id: &str,
+        residency: FileResidency,
+        cached_bytes: u64,
+        last_accessed_ns: i64,
+        locally_dirty: bool,
+    ) -> Result<bool, GDriveError> {
+        let bytes_i64 = i64::try_from(cached_bytes).unwrap_or(i64::MAX);
+        let dirty_i64 = i64::from(locally_dirty);
+        let n = self.conn.execute(
+            "UPDATE items
+             SET residency = ?1, cached_bytes = ?2, last_accessed_ns = ?3, locally_dirty = ?4
+             WHERE file_id = ?5",
+            params![
+                residency.as_str(),
+                bytes_i64,
+                last_accessed_ns,
+                dirty_i64,
+                file_id
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Marks `file_id` as recently accessed at `accessed_ns` (or current wall clock if `None`).
+    pub fn touch_item_access(
+        &mut self,
+        file_id: &str,
+        accessed_ns: Option<i64>,
+    ) -> Result<bool, GDriveError> {
+        let ts = accessed_ns.unwrap_or_else(now_ns);
+        let n = self.conn.execute(
+            "UPDATE items SET last_accessed_ns = ?1 WHERE file_id = ?2",
+            params![ts, file_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Marks `file_id` dirty or clean (dirty items are strictly protected from LRU eviction).
+    pub fn set_item_locally_dirty(
+        &mut self,
+        file_id: &str,
+        locally_dirty: bool,
+    ) -> Result<bool, GDriveError> {
+        let n = self.conn.execute(
+            "UPDATE items SET locally_dirty = ?1 WHERE file_id = ?2",
+            params![i64::from(locally_dirty), file_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Lists clean `Cached` non-trashed items in strict deterministic LRU order
+    /// (`last_accessed_ns ASC, file_id ASC`). `PinnedOffline`, `CloudStub`, and dirty items are excluded.
+    pub fn list_lru_evictable_items(&self) -> Result<Vec<DbItemRecord>, GDriveError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
+                    mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
+                    modified_time, version, trashed,
+                    shortcut_target_id, shortcut_target_mime, placeholder_mode,
+                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
+             FROM items
+             WHERE trashed = 0 AND residency = 'cached' AND locally_dirty = 0
+             ORDER BY last_accessed_ns ASC, file_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_item)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Computes Stream Files residency and byte usage statistics across all active items.
+    pub fn cache_usage_summary(&self) -> Result<CacheUsageSummary, GDriveError> {
+        let items = self.list_items()?;
+        let mut summary = CacheUsageSummary::default();
+        for item in items {
+            if item.trashed || item.mime_type == crate::model::MIME_FOLDER {
+                continue;
+            }
+            if item.locally_dirty {
+                summary.dirty_count += 1;
+                summary.dirty_bytes = summary
+                    .dirty_bytes
+                    .saturating_add(item.cached_bytes.max(item.size));
+            }
+            match item.residency {
+                FileResidency::CloudStub => summary.stub_count += 1,
+                FileResidency::Cached => {
+                    summary.cached_count += 1;
+                    summary.cached_bytes = summary.cached_bytes.saturating_add(item.cached_bytes);
+                }
+                FileResidency::PinnedOffline => {
+                    summary.pinned_count += 1;
+                    summary.pinned_bytes = summary.pinned_bytes.saturating_add(item.cached_bytes);
+                }
+            }
+        }
+        Ok(summary)
     }
 
     /// Deletes an item by `file_id`.
@@ -492,9 +762,10 @@ impl SyncDb {
     pub fn list_items(&self) -> Result<Vec<DbItemRecord>, GDriveError> {
         let mut stmt = self.conn.prepare(
             "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                    mime_type, md5_checksum, size, mtime_ns, trashed,
+                    mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
+                    modified_time, version, trashed,
                     shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                    capabilities_json
+                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
              FROM items ORDER BY file_id ASC",
         )?;
         let rows = stmt.query_map([], row_to_item)?;
@@ -622,6 +893,88 @@ impl SyncDb {
         }
         Ok(out)
     }
+
+    /// Inserts or updates a pending resumable `.part` download session.
+    pub fn upsert_download_session(
+        &mut self,
+        session: &ResumableDownloadSession,
+    ) -> Result<(), GDriveError> {
+        let now = now_ns();
+        let expected_i64 = i64::try_from(session.expected_size).unwrap_or(i64::MAX);
+        let downloaded_i64 = i64::try_from(session.downloaded_bytes).unwrap_or(i64::MAX);
+        let version_i64 = session
+            .expected_version
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        self.conn.execute(
+            "INSERT INTO resumable_downloads (
+                file_id, part_path, dest_path, expected_size, downloaded_bytes,
+                expected_version, expected_md5, expected_sha256, updated_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(file_id) DO UPDATE SET
+                part_path = excluded.part_path,
+                dest_path = excluded.dest_path,
+                expected_size = excluded.expected_size,
+                downloaded_bytes = excluded.downloaded_bytes,
+                expected_version = excluded.expected_version,
+                expected_md5 = excluded.expected_md5,
+                expected_sha256 = excluded.expected_sha256,
+                updated_at_ns = excluded.updated_at_ns",
+            params![
+                session.file_id,
+                session.part_path,
+                session.dest_path,
+                expected_i64,
+                downloaded_i64,
+                version_i64,
+                session.expected_md5,
+                session.expected_sha256,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a pending resumable download session by `file_id`.
+    pub fn get_download_session(
+        &self,
+        file_id: &str,
+    ) -> Result<Option<ResumableDownloadSession>, GDriveError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT file_id, part_path, dest_path, expected_size, downloaded_bytes,
+                        expected_version, expected_md5, expected_sha256
+                 FROM resumable_downloads WHERE file_id = ?1",
+                params![file_id],
+                row_to_download_session,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Deletes a completed or invalidated resumable download session.
+    pub fn delete_download_session(&mut self, file_id: &str) -> Result<bool, GDriveError> {
+        let n = self.conn.execute(
+            "DELETE FROM resumable_downloads WHERE file_id = ?1",
+            params![file_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Lists all pending resumable download sessions in deterministic `file_id ASC` order.
+    pub fn list_download_sessions(&self) -> Result<Vec<ResumableDownloadSession>, GDriveError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, part_path, dest_path, expected_size, downloaded_bytes,
+                    expected_version, expected_md5, expected_sha256
+             FROM resumable_downloads ORDER BY file_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_download_session)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 /// Converts an optional Shared Drive ID into the `page_tokens.drive_key` string.
@@ -654,7 +1007,10 @@ fn ensure_column(
 
 fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), GDriveError> {
     let size_i64 = i64::try_from(item.size).unwrap_or(i64::MAX);
+    let version_i64 = item.version.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
     let trashed_i64 = i64::from(item.trashed);
+    let cached_bytes_i64 = i64::try_from(item.cached_bytes).unwrap_or(i64::MAX);
+    let dirty_i64 = i64::from(item.locally_dirty);
     let caps_json = item
         .capabilities
         .map(|c| serde_json::to_string(&c))
@@ -662,10 +1018,11 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
     let mut stmt = conn.prepare_cached(
         "INSERT INTO items (
             file_id, parent_id, drive_id, remote_name, local_rel_path,
-            mime_type, md5_checksum, size, mtime_ns, trashed,
+            mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
+            modified_time, version, trashed,
             shortcut_target_id, shortcut_target_mime, placeholder_mode,
-            capabilities_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(file_id) DO UPDATE SET
             parent_id = excluded.parent_id,
             drive_id = excluded.drive_id,
@@ -673,13 +1030,20 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
             local_rel_path = excluded.local_rel_path,
             mime_type = excluded.mime_type,
             md5_checksum = excluded.md5_checksum,
+            sha256_checksum = excluded.sha256_checksum,
             size = excluded.size,
             mtime_ns = excluded.mtime_ns,
+            modified_time = excluded.modified_time,
+            version = excluded.version,
             trashed = excluded.trashed,
             shortcut_target_id = excluded.shortcut_target_id,
             shortcut_target_mime = excluded.shortcut_target_mime,
             placeholder_mode = excluded.placeholder_mode,
-            capabilities_json = excluded.capabilities_json",
+            capabilities_json = excluded.capabilities_json,
+            residency = excluded.residency,
+            last_accessed_ns = excluded.last_accessed_ns,
+            cached_bytes = excluded.cached_bytes,
+            locally_dirty = excluded.locally_dirty",
     )?;
     stmt.execute(params![
         item.file_id,
@@ -689,13 +1053,20 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
         item.local_rel_path,
         item.mime_type,
         item.md5_checksum,
+        item.sha256_checksum,
         size_i64,
         item.mtime_ns,
+        item.modified_time,
+        version_i64,
         trashed_i64,
         item.shortcut_target_id,
         item.shortcut_target_mime,
         item.placeholder_mode,
-        caps_json
+        caps_json,
+        item.residency.as_str(),
+        item.last_accessed_ns,
+        cached_bytes_i64,
+        dirty_i64
     ])?;
     Ok(())
 }
@@ -721,9 +1092,13 @@ fn row_to_shared_drive(row: &rusqlite::Row<'_>) -> rusqlite::Result<SharedDrive>
 }
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
-    let size_i64: i64 = row.get(7)?;
-    let trashed_i64: i64 = row.get(9)?;
-    let caps_raw: Option<String> = row.get(13)?;
+    let size_i64: i64 = row.get(8)?;
+    let version_opt: Option<i64> = row.get(11)?;
+    let trashed_i64: i64 = row.get(12)?;
+    let caps_raw: Option<String> = row.get(16)?;
+    let residency_raw: String = row.get(17)?;
+    let cached_bytes_i64: i64 = row.get(19)?;
+    let dirty_i64: i64 = row.get(20)?;
     let capabilities = caps_raw.and_then(|raw| serde_json::from_str::<FileCapabilities>(&raw).ok());
     Ok(DbItemRecord {
         file_id: row.get(0)?,
@@ -733,13 +1108,36 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
         local_rel_path: row.get(4)?,
         mime_type: row.get(5)?,
         md5_checksum: row.get(6)?,
+        sha256_checksum: row.get(7)?,
         size: u64::try_from(size_i64).unwrap_or(0),
-        mtime_ns: row.get(8)?,
+        mtime_ns: row.get(9)?,
+        modified_time: row.get(10)?,
+        version: version_opt.and_then(|v| u64::try_from(v).ok()),
         trashed: trashed_i64 != 0,
-        shortcut_target_id: row.get(10)?,
-        shortcut_target_mime: row.get(11)?,
-        placeholder_mode: row.get(12)?,
+        shortcut_target_id: row.get(13)?,
+        shortcut_target_mime: row.get(14)?,
+        placeholder_mode: row.get(15)?,
         capabilities,
+        residency: FileResidency::from_db_str(&residency_raw),
+        last_accessed_ns: row.get(18)?,
+        cached_bytes: u64::try_from(cached_bytes_i64).unwrap_or(0),
+        locally_dirty: dirty_i64 != 0,
+    })
+}
+
+fn row_to_download_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResumableDownloadSession> {
+    let expected_i64: i64 = row.get(3)?;
+    let downloaded_i64: i64 = row.get(4)?;
+    let version_opt: Option<i64> = row.get(5)?;
+    Ok(ResumableDownloadSession {
+        file_id: row.get(0)?,
+        part_path: row.get(1)?,
+        dest_path: row.get(2)?,
+        expected_size: u64::try_from(expected_i64).unwrap_or(0),
+        downloaded_bytes: u64::try_from(downloaded_i64).unwrap_or(0),
+        expected_version: version_opt.and_then(|v| u64::try_from(v).ok()),
+        expected_md5: row.get(6)?,
+        expected_sha256: row.get(7)?,
     })
 }
 

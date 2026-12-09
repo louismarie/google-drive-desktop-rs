@@ -207,6 +207,81 @@
       "id": "41_live_watch_daemon_poll_fallback_e2e",
       "description": "Live WatchDaemon running in deterministic PollWatcher fallback mode syncing local and remote changes cleanly over HTTP",
       "fixture": "fixtures/41_live_watch_daemon_poll_fallback_e2e.json"
+    },
+    {
+      "id": "42_stream_files_lru_eviction_and_pinning",
+      "description": "Stream Files LRU cache eviction dehydrates oldest clean cached files to CloudStub while strictly protecting PinnedOffline and dirty files",
+      "fixture": "fixtures/42_stream_files_lru_eviction_and_pinning.json"
+    },
+    {
+      "id": "43_stream_files_hydrate_md5_sha256_and_atomic_swap",
+      "description": "Stream Files hydrate by fileId and relative path with streaming MD5 + SHA-256 verification, atomic swap, corruption guard, and WAL durability",
+      "fixture": "fixtures/43_stream_files_hydrate_md5_sha256_and_atomic_swap.json"
+    },
+    {
+      "id": "44_stream_files_dirty_edit_protection_zero_loss",
+      "description": "Stream Files evict-cache --limit-bytes 0 detects un-flagged on-disk MD5 drift and refuses to evict dirty or pinned files (zero data loss)",
+      "fixture": "fixtures/44_stream_files_dirty_edit_protection_zero_loss.json"
+    },
+    {
+      "id": "45_workspace_export_full_matrix",
+      "description": "Full Google Workspace export matrix (Docs docx/pdf/md, Sheets xlsx/csv/ods, Slides pptx/pdf, Drawings svg/png) verified over live HTTP",
+      "fixture": "fixtures/45_workspace_export_full_matrix.json"
+    },
+    {
+      "id": "46_workspace_stale_export_resync_on_version_bump",
+      "description": "Automatic stale Google Workspace export re-sync triggered by remote version and modifiedTime bumps without binary md5Checksum",
+      "fixture": "fixtures/46_workspace_stale_export_resync_on_version_bump.json"
+    },
+    {
+      "id": "47_workspace_stub_roundtrip_and_convert_upload",
+      "description": "Exact .gdoc/.gsheet/.gslides JSON shortcut stub round-trip plus live HTTP convert=true upload conversion hints",
+      "fixture": "fixtures/47_workspace_stub_roundtrip_and_convert_upload.json"
+    },
+    {
+      "id": "48_http_range_download_crash_resume_part",
+      "description": "Live HTTP resumable .part download via Range: bytes=<offset>- (206 Partial Content) surviving mid-download crash with MD5 + SHA-256 verification",
+      "fixture": "fixtures/48_http_range_download_crash_resume_part.json"
+    },
+    {
+      "id": "49_http_range_download_version_change_restart",
+      "description": "Mid-download remote version/md5 change detected during HTTP Range resume discards stale .part and cleanly restarts from byte 0",
+      "fixture": "fixtures/49_http_range_download_version_change_restart.json"
+    },
+    {
+      "id": "50_transfer_token_bucket_throttling_and_pool",
+      "description": "Token-bucket upload/download bandwidth throttling and bounded concurrent transfer pool with deterministic keyed outputs",
+      "fixture": "fixtures/50_transfer_token_bucket_throttling_and_pool.json"
+    },
+    {
+      "id": "51_http_rate_limit_403_429_503_deterministic_jitter",
+      "description": "403 userRateLimitExceeded, 429, and 503 exponential backoff with deterministic jitter bounds and live HTTP recovery",
+      "fixture": "fixtures/51_http_rate_limit_403_429_503_deterministic_jitter.json"
+    },
+    {
+      "id": "52_oauth2_401_refresh_0600_storage",
+      "description": "OAuth2 401 token refresh lifecycle with rotated token persisted atomically under 0600 Unix permissions and transparent retry",
+      "fixture": "fixtures/52_oauth2_401_refresh_0600_storage.json"
+    },
+    {
+      "id": "53_oauth2_zero_secret_leak_redaction",
+      "description": "Strict zero-secret-leak redaction across Debug output, HTTP/Auth error surfaces, and SQLite WAL audit_log",
+      "fixture": "fixtures/53_oauth2_zero_secret_leak_redaction.json"
+    },
+    {
+      "id": "54_multi_account_and_shared_drive_isolation",
+      "description": "Multi-account isolation with independent 0600 token stores, SQLite WAL DBs, and overlapping Shared Drive filenames",
+      "fixture": "fixtures/54_multi_account_and_shared_drive_isolation.json"
+    },
+    {
+      "id": "55_stream_files_live_sync_and_cli_hydrate_evict",
+      "description": "End-to-end Stream Files sync creating lightweight CloudStub placeholders with zero spurious uploads, on-demand hydrate, pin, and LRU eviction",
+      "fixture": "fixtures/55_stream_files_live_sync_and_cli_hydrate_evict.json"
+    },
+    {
+      "id": "56_transfer_resumable_download_sha256_corruption_guard",
+      "description": "Streaming SHA-256 mismatch guard during Range download rejects corrupted transfer without clobbering existing clean file or leaving .part files",
+      "fixture": "fixtures/56_transfer_resumable_download_sha256_corruption_guard.json"
     }
   ]
 }

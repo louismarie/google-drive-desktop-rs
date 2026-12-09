@@ -201,6 +201,55 @@ impl SharedDrive {
     }
 }
 
+/// Local disk residency state for Google Drive Stream Files mode.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FileResidency {
+    /// Dehydrated cloud stub on disk (0 cached payload bytes; hydrated on demand).
+    CloudStub,
+    /// Full file payload hydrated in the local LRU cache (evictable when clean).
+    #[default]
+    Cached,
+    /// Explicitly pinned for offline availability (NEVER evicted by LRU cache budget).
+    PinnedOffline,
+}
+
+impl FileResidency {
+    /// Canonical SQLite storage string for this residency state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CloudStub => "cloud_stub",
+            Self::Cached => "cached",
+            Self::PinnedOffline => "pinned_offline",
+        }
+    }
+
+    /// Parses a SQLite residency string back into [`FileResidency`].
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "cloud_stub" => Self::CloudStub,
+            "pinned_offline" => Self::PinnedOffline,
+            _ => Self::Cached,
+        }
+    }
+}
+
+/// Sync materialization strategy matching Google Drive for Desktop's two primary modes.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// Mirror Files: all remote files are downloaded locally immediately.
+    #[default]
+    Mirror,
+    /// Stream Files: remote files materialize as lightweight `CloudStub` entries and hydrate
+    /// on demand into an LRU-bounded local cache with offline pinning protection.
+    StreamFiles,
+}
+
 /// Google Drive API v3 `File` resource model (ID-addressed).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriveFile {
@@ -223,6 +272,13 @@ pub struct DriveFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub md5_checksum: Option<String>,
+    #[serde(
+        rename = "sha256Checksum",
+        alias = "sha256_checksum",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sha256_checksum: Option<String>,
     #[serde(default)]
     pub size: u64,
     #[serde(
@@ -232,6 +288,8 @@ pub struct DriveFile {
         skip_serializing_if = "String::is_empty"
     )]
     pub modified_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     #[serde(default)]
     pub trashed: bool,
     #[serde(
@@ -261,8 +319,10 @@ impl DriveFile {
             mime_type: MIME_OCTET_STREAM.to_string(),
             parents: Vec::new(),
             md5_checksum: Some(md5.into()),
+            sha256_checksum: None,
             size: 0,
             modified_time: String::new(),
+            version: None,
             trashed: false,
             drive_id: None,
             shortcut_details: None,
@@ -278,8 +338,10 @@ impl DriveFile {
             mime_type: MIME_FOLDER.to_string(),
             parents: Vec::new(),
             md5_checksum: None,
+            sha256_checksum: None,
             size: 0,
             modified_time: String::new(),
+            version: None,
             trashed: false,
             drive_id: None,
             shortcut_details: None,
@@ -300,8 +362,10 @@ impl DriveFile {
             mime_type: MIME_SHORTCUT.to_string(),
             parents: Vec::new(),
             md5_checksum: None,
+            sha256_checksum: None,
             size: 0,
             modified_time: String::new(),
+            version: None,
             trashed: false,
             drive_id: None,
             shortcut_details: Some(ShortcutDetails {
@@ -354,6 +418,18 @@ impl DriveFile {
     /// Builder helper to set modified timestamp.
     pub fn with_modified_time(mut self, modified_time: impl Into<String>) -> Self {
         self.modified_time = modified_time.into();
+        self
+    }
+
+    /// Builder helper to set Drive API v3 monotonically increasing `version`.
+    pub fn with_version(mut self, version: u64) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    /// Builder helper to set Drive API v3 `sha256Checksum`.
+    pub fn with_sha256(mut self, sha256: impl Into<String>) -> Self {
+        self.sha256_checksum = Some(sha256.into());
         self
     }
 
@@ -421,8 +497,10 @@ impl From<&DriveItem> for DriveFile {
             mime_type: MIME_OCTET_STREAM.to_string(),
             parents: Vec::new(),
             md5_checksum: Some(item.md5.clone()),
+            sha256_checksum: None,
             size: 0,
             modified_time: String::new(),
+            version: None,
             trashed: item.trashed,
             drive_id: None,
             shortcut_details: None,

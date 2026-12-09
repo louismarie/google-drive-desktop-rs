@@ -1,0 +1,6 @@
+{
+  "kind": "http_range_version_restart",
+  "v1_bytes": 65536,
+  "v2_bytes": 49152,
+  "crash_after_bytes": 20480
+}

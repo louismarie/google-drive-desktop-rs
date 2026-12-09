@@ -1,0 +1,9 @@
+{
+  "kind": "oauth2_401_refresh",
+  "expired_access_token": "ya29.expired_access_secret_token_v1",
+  "refresh_token": "1//0g_initial_refresh_secret_token",
+  "fresh_access_token": "ya29.fresh_refreshed_access_token_v2",
+  "rotated_refresh_token": "1//0g_rotated_refresh_secret_token_v2",
+  "client_id": "test-desktop-client.apps.googleusercontent.com",
+  "client_secret": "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al"
+}

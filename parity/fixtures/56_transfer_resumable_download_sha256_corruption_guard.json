@@ -1,0 +1,5 @@
+{
+  "kind": "http_range_sha256_guard",
+  "existing_clean_content": "Existing clean local file bytes that must survive a corrupted Range download.",
+  "remote_content": "Remote update bytes that will be corrupted in flight during Range download."
+}

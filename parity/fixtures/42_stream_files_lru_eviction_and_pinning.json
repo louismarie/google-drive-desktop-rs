@@ -1,0 +1,8 @@
+{
+  "kind": "stream_files_lru_eviction",
+  "file_size_bytes": 400,
+  "limit_bytes": 1200,
+  "expected_evicted": ["f_clean_old"],
+  "expected_protected_pinned": ["f_pinned"],
+  "expected_protected_dirty": ["f_dirty"]
+}

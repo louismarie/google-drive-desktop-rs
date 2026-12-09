@@ -1,0 +1,11 @@
+{
+  "kind": "workspace_stub_and_convert",
+  "account_email": "alice@example.com",
+  "convert_uploads": [
+    { "local_name": "DesignSpec.docx", "expected_target_mime": "application/vnd.google-apps.document", "expected_remote_name": "DesignSpec" },
+    { "local_name": "Runbook.md", "expected_target_mime": "application/vnd.google-apps.document", "expected_remote_name": "Runbook" },
+    { "local_name": "Metrics.csv", "expected_target_mime": "application/vnd.google-apps.spreadsheet", "expected_remote_name": "Metrics" },
+    { "local_name": "Roadmap.pptx", "expected_target_mime": "application/vnd.google-apps.presentation", "expected_remote_name": "Roadmap" },
+    { "local_name": "Topology.svg", "expected_target_mime": "application/vnd.google-apps.drawing", "expected_remote_name": "Topology" }
+  ]
+}

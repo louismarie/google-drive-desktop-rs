@@ -1,0 +1,8 @@
+{
+  "kind": "transfer_throttle_and_pool",
+  "file_count": 8,
+  "max_concurrency": 3,
+  "file_size_bytes": 4096,
+  "max_download_bps": 2000000,
+  "max_upload_bps": 2000000
+}

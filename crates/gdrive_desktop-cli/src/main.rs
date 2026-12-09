@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
     md5_hex, plan_sync_v3, safe_walk_disk_entries, ChangeListPage, DiskSyncClient, DriveFile,
     DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, RootMode, SharedDrive,
-    ShortcutResolution, SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig,
+    ShortcutResolution, SyncAction, SyncMode, SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig,
     WatchConfig, WatchDaemon, WorkspacePolicy, MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
@@ -79,9 +79,62 @@ enum Command {
         /// Export Google Workspace files as Office/PDF extensions instead of .gdoc/.gsheet stubs
         #[arg(long)]
         export_office: bool,
+        /// Use Stream Files mode (materialize lightweight CloudStub placeholders and hydrate on demand)
+        #[arg(long)]
+        stream_files: bool,
+        /// Optional token-bucket upload bandwidth cap in bytes/sec
+        #[arg(long)]
+        max_upload_bps: Option<u64>,
+        /// Optional token-bucket download bandwidth cap in bytes/sec
+        #[arg(long)]
+        max_download_bps: Option<u64>,
+        /// Maximum concurrent transfers in the bounded worker pool
+        #[arg(long, default_value_t = 4)]
+        max_concurrent_transfers: usize,
         /// Plan actions without modifying files on disk (mock-remote mode)
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hydrate a Stream Files cloud stub by fileId or local relative path with MD5 + SHA-256 verification
+    Hydrate {
+        /// Drive fileId or local relative path to hydrate
+        target: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Also pin the hydrated file offline so LRU cache eviction never dehydrates it
+        #[arg(long)]
+        pin: bool,
+        /// Optional token-bucket download bandwidth cap in bytes/sec
+        #[arg(long)]
+        max_download_bps: Option<u64>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evict oldest-LRU clean cached files back to cloud stubs while strictly protecting PinnedOffline and dirty files
+    EvictCache {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Maximum resident cache budget in bytes
+        #[arg(long)]
+        limit_bytes: u64,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -103,6 +156,15 @@ enum Command {
         /// Export Google Workspace files as Office/PDF extensions instead of .gdoc/.gsheet stubs
         #[arg(long)]
         export_office: bool,
+        /// Use Stream Files mode (lightweight cloud stubs + on-demand hydration)
+        #[arg(long)]
+        stream_files: bool,
+        /// Optional token-bucket upload bandwidth cap in bytes/sec
+        #[arg(long)]
+        max_upload_bps: Option<u64>,
+        /// Optional token-bucket download bandwidth cap in bytes/sec
+        #[arg(long)]
+        max_download_bps: Option<u64>,
         /// Burst debounce delay in milliseconds before syncing local edits
         #[arg(long, default_value_t = 200)]
         debounce_ms: u64,
@@ -201,30 +263,66 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             db,
             bearer_token,
             export_office,
+            stream_files,
+            max_upload_bps,
+            max_download_bps,
+            max_concurrent_transfers,
             dry_run,
             json,
         }) => {
             if let Some(url) = drive_url {
-                cmd_sync_http(
-                    &local,
-                    &url,
-                    db.as_deref(),
+                cmd_sync_http(SyncHttpArgs {
+                    local_dir: &local,
+                    drive_url: &url,
+                    db_path: db.as_deref(),
                     bearer_token,
                     export_office,
-                    json,
-                )
+                    stream_files,
+                    max_upload_bps,
+                    max_download_bps,
+                    max_concurrent_transfers,
+                    json_out: json,
+                })
             } else if let Some(remote) = mock_remote {
                 cmd_sync(&local, &remote, dry_run, json)
             } else {
                 Err("specify either `--mock-remote <DIR>` or `--drive-url <URL>`".into())
             }
         }
+        Some(Command::Hydrate {
+            target,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            pin,
+            max_download_bps,
+            json,
+        }) => cmd_hydrate(
+            &target,
+            &local,
+            &drive_url,
+            db.as_deref(),
+            bearer_token,
+            pin,
+            max_download_bps,
+            json,
+        ),
+        Some(Command::EvictCache {
+            local,
+            db,
+            limit_bytes,
+            json,
+        }) => cmd_evict_cache(&local, db.as_deref(), limit_bytes, json),
         Some(Command::Watch {
             local,
             drive_url,
             db,
             bearer_token,
             export_office,
+            stream_files,
+            max_upload_bps,
+            max_download_bps,
             debounce_ms,
             max_batch_wait_ms,
             poll_interval_ms,
@@ -238,6 +336,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             db,
             bearer_token,
             export_office,
+            stream_files,
+            max_upload_bps,
+            max_download_bps,
             debounce_ms,
             max_batch_wait_ms,
             poll_interval_ms,
@@ -248,7 +349,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, or `watch` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `hydrate`, `evict-cache`, or `watch` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -384,6 +485,9 @@ struct WatchCmdArgs {
     db: Option<PathBuf>,
     bearer_token: Option<String>,
     export_office: bool,
+    stream_files: bool,
+    max_upload_bps: Option<u64>,
+    max_download_bps: Option<u64>,
     debounce_ms: u64,
     max_batch_wait_ms: u64,
     poll_interval_ms: u64,
@@ -393,14 +497,32 @@ struct WatchCmdArgs {
     json: bool,
 }
 
+struct SyncHttpArgs<'a> {
+    local_dir: &'a Path,
+    drive_url: &'a str,
+    db_path: Option<&'a Path>,
+    bearer_token: Option<String>,
+    export_office: bool,
+    stream_files: bool,
+    max_upload_bps: Option<u64>,
+    max_download_bps: Option<u64>,
+    max_concurrent_transfers: usize,
+    json_out: bool,
+}
+
 fn cmd_watch(args: WatchCmdArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut http_cfg = DriveHttpConfig::with_base_url(args.drive_url);
     http_cfg.access_token = args.bearer_token;
+    http_cfg.max_upload_bps = args.max_upload_bps;
+    http_cfg.max_download_bps = args.max_download_bps;
     let http = DriveHttpClient::new(http_cfg)?;
 
     let mut plan_cfg = SyncPlanConfig::default();
     if args.export_office {
         plan_cfg.tree_config.workspace_policy = WorkspacePolicy::office_export();
+    }
+    if args.stream_files {
+        plan_cfg.sync_mode = SyncMode::StreamFiles;
     }
 
     let resolved_db = args
@@ -441,30 +563,30 @@ fn cmd_watch(args: WatchCmdArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_sync_http(
-    local_dir: &Path,
-    drive_url: &str,
-    db_path: Option<&Path>,
-    bearer_token: Option<String>,
-    export_office: bool,
-    json_out: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
-    http_cfg.access_token = bearer_token;
+fn cmd_sync_http(args: SyncHttpArgs<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut http_cfg = DriveHttpConfig::with_base_url(args.drive_url);
+    http_cfg.access_token = args.bearer_token;
+    http_cfg.max_upload_bps = args.max_upload_bps;
+    http_cfg.max_download_bps = args.max_download_bps;
+    http_cfg.max_concurrent_transfers = args.max_concurrent_transfers;
     let http = DriveHttpClient::new(http_cfg)?;
 
     let mut plan_cfg = SyncPlanConfig::default();
-    if export_office {
+    if args.export_office {
         plan_cfg.tree_config.workspace_policy = WorkspacePolicy::office_export();
     }
+    if args.stream_files {
+        plan_cfg.sync_mode = SyncMode::StreamFiles;
+    }
 
-    let resolved_db = db_path
+    let resolved_db = args
+        .db_path
         .map(PathBuf::from)
-        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
-    let mut client = DiskSyncClient::open(local_dir, &resolved_db, http, plan_cfg)?;
+        .unwrap_or_else(|| args.local_dir.join(".gdrive-sync.db"));
+    let mut client = DiskSyncClient::open(args.local_dir, &resolved_db, http, plan_cfg)?;
     let report = client.sync_once()?;
 
-    if json_out {
+    if args.json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
@@ -475,6 +597,87 @@ fn cmd_sync_http(
             report.uploads,
             report.conflicts_preserved,
             report.pages_fetched
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_hydrate(
+    target: &str,
+    local_dir: &Path,
+    drive_url: &str,
+    db_path: Option<&Path>,
+    bearer_token: Option<String>,
+    pin: bool,
+    max_download_bps: Option<u64>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+    http_cfg.access_token = bearer_token;
+    http_cfg.max_download_bps = max_download_bps;
+    let http = DriveHttpClient::new(http_cfg)?;
+
+    let plan_cfg = SyncPlanConfig {
+        sync_mode: SyncMode::StreamFiles,
+        ..SyncPlanConfig::default()
+    };
+
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut client = DiskSyncClient::open(local_dir, &resolved_db, http, plan_cfg)?;
+    let report = if pin {
+        client.pin_offline(target)?
+    } else {
+        client.hydrate(target, None)?
+    };
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Hydrated {} -> {} ({} bytes, residency={}, md5={}, sha256={})",
+            report.file_id,
+            report.local_rel_path,
+            report.bytes_written,
+            report.residency.as_str(),
+            report.md5_hex,
+            report.sha256_hex
+        );
+    }
+    Ok(())
+}
+
+fn cmd_evict_cache(
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    limit_bytes: u64,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let http = DriveHttpClient::new(DriveHttpConfig::default())?;
+    let plan_cfg = SyncPlanConfig {
+        sync_mode: SyncMode::StreamFiles,
+        ..SyncPlanConfig::default()
+    };
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut client = DiskSyncClient::open(local_dir, &resolved_db, http, plan_cfg)?;
+    let report = client.evict_cache(limit_bytes)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Evicted {} file(s), freed {} bytes (resident={} -> {}, limit={}, protected_pinned={}, protected_dirty={})",
+            report.evicted_file_ids.len(),
+            report.bytes_freed,
+            report.initial_resident_bytes,
+            report.final_resident_bytes,
+            report.limit_bytes,
+            report.protected_pinned_ids.len(),
+            report.protected_dirty_ids.len()
         );
     }
     Ok(())
@@ -600,8 +803,10 @@ fn scan_remote_dir(
             mime_type: MIME_OCTET_STREAM.to_string(),
             parents: Vec::new(),
             md5_checksum: Some(md5),
+            sha256_checksum: None,
             size: bytes.len() as u64,
             modified_time: String::new(),
+            version: None,
             trashed: false,
             drive_id: None,
             shortcut_details: None,
@@ -648,8 +853,10 @@ fn scan_local_dir(
             mime_type: MIME_OCTET_STREAM.to_string(),
             parents: Vec::new(),
             md5_checksum: Some(md5),
+            sha256_checksum: None,
             size: bytes.len() as u64,
             modified_time: String::new(),
+            version: None,
             trashed: false,
             drive_id: None,
             shortcut_details: None,

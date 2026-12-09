@@ -1,0 +1,7 @@
+{
+  "kind": "workspace_stale_resync",
+  "doc_v1_body": "Architecture Spec v1",
+  "doc_v2_body": "Architecture Spec v2 after remote version bump",
+  "sheet_v1_body": "Q1,100\nQ2,200\n",
+  "sheet_v2_body": "Q1,100\nQ2,250\nQ3,300\n"
+}

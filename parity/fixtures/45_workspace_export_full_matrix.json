@@ -1,0 +1,9 @@
+{
+  "kind": "workspace_export_matrix",
+  "matrix": [
+    { "kind": "document", "extensions": ["docx", "pdf", "md"] },
+    { "kind": "spreadsheet", "extensions": ["xlsx", "csv", "ods"] },
+    { "kind": "presentation", "extensions": ["pptx", "pdf"] },
+    { "kind": "drawing", "extensions": ["svg", "png"] }
+  ]
+}

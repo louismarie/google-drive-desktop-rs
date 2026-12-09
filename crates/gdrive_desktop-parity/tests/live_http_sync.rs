@@ -122,6 +122,7 @@ fn two_client_forced_crash_mid_resumable_upload_recovers_via_308_probe() {
             SyncPlanConfig {
                 tree_config: TreeConfig::default(),
                 chunk_size_bytes: MIN_CHUNK_GRANULARITY,
+                ..SyncPlanConfig::default()
             },
         )
         .expect("open client A");
@@ -152,6 +153,7 @@ fn two_client_forced_crash_mid_resumable_upload_recovers_via_308_probe() {
         SyncPlanConfig {
             tree_config: TreeConfig::default(),
             chunk_size_bytes: MIN_CHUNK_GRANULARITY,
+            ..SyncPlanConfig::default()
         },
     )
     .expect("reopen client A");
@@ -961,4 +963,269 @@ fn live_malicious_api_filenames_and_local_symlinks_fifo_confined_safely() {
             .skipped_special_entries
             .contains(&"cyclic_dir_symlink".to_string()));
     }
+}
+
+#[test]
+fn live_stream_files_hydrate_pin_and_lru_evict_protects_dirty_files() {
+    use gdrive_desktop_core::{parse_cloud_stub, sha256_hex, FileResidency, SyncMode};
+
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("stream_root");
+    let db = tmp.path().join("stream.db");
+
+    let p_clean = vec![b'C'; 600];
+    let p_pin = vec![b'P'; 600];
+    let p_dirty = vec![b'D'; 600];
+    server.seed_file(
+        DriveFile::regular("f_clean", "Clean.bin", ""),
+        p_clean.clone(),
+    );
+    server.seed_file(DriveFile::regular("f_pin", "Pinned.bin", ""), p_pin.clone());
+    server.seed_file(DriveFile::regular("f_dirty", "Dirty.bin", ""), p_dirty);
+
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig {
+            sync_mode: SyncMode::StreamFiles,
+            ..SyncPlanConfig::default()
+        },
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+    assert_eq!(client.db().cache_usage_summary().unwrap().stub_count, 3);
+
+    let h = client.hydrate("f_clean", None).unwrap();
+    assert_eq!(h.sha256_hex, sha256_hex(&p_clean));
+    client.pin_offline("Pinned.bin").unwrap();
+    client.hydrate("Dirty.bin", None).unwrap();
+
+    // Unsynced local edit on disk must be detected & protected even with limit=0!
+    fs::write(root.join("Dirty.bin"), b"unsynced local edit").unwrap();
+    let evict = client.evict_cache(0).unwrap();
+    assert_eq!(evict.evicted_file_ids, vec!["f_clean"]);
+    assert_eq!(evict.protected_pinned_ids, vec!["f_pin"]);
+    assert_eq!(evict.protected_dirty_ids, vec!["f_dirty"]);
+    assert!(parse_cloud_stub(&fs::read(root.join("Clean.bin")).unwrap()).is_some());
+    assert_eq!(fs::read(root.join("Pinned.bin")).unwrap(), p_pin);
+    assert_eq!(
+        fs::read_to_string(root.join("Dirty.bin")).unwrap(),
+        "unsynced local edit"
+    );
+    assert_eq!(
+        client.db().get_item("f_clean").unwrap().unwrap().residency,
+        FileResidency::CloudStub
+    );
+}
+
+#[test]
+fn live_http_range_download_resume_and_version_change_restart() {
+    use gdrive_desktop_core::{sha256_hex, DownloadResumeRequest, SyncDb};
+
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    let http = fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY);
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("range.db");
+    let dest = tmp.path().join("Artifact.bin");
+    let part = tmp.path().join(".Artifact.bin.gdrive.part");
+
+    let v1: Vec<u8> = (0..98_304).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+    let seeded_v1 = server.seed_file(
+        DriveFile::regular("f_art", "Artifact.bin", "").with_version(1),
+        v1.clone(),
+    );
+
+    let mut db = SyncDb::open(&db_path).unwrap();
+    let err = http.download_file_resumable(
+        Some(&mut db),
+        &DownloadResumeRequest {
+            file_id: "f_art".into(),
+            dest_path: dest.clone(),
+            part_path: Some(part.clone()),
+            expected_size: Some(seeded_v1.size),
+            expected_version: seeded_v1.version,
+            expected_md5: seeded_v1.md5_checksum.clone(),
+            expected_sha256: seeded_v1.sha256_checksum.clone(),
+            crash_after_bytes: Some(32_768),
+        },
+    );
+    assert!(matches!(
+        err,
+        Err(GDriveError::SimulatedDownloadCrash {
+            bytes_downloaded: 32_768
+        })
+    ));
+
+    // Resume cleanly via HTTP 206 Partial Content.
+    let dl = http
+        .download_file_resumable(
+            Some(&mut db),
+            &DownloadResumeRequest {
+                file_id: "f_art".into(),
+                dest_path: dest.clone(),
+                part_path: Some(part.clone()),
+                expected_size: Some(seeded_v1.size),
+                expected_version: seeded_v1.version,
+                expected_md5: seeded_v1.md5_checksum,
+                expected_sha256: seeded_v1.sha256_checksum,
+                crash_after_bytes: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(dl.resumed_from_offset, 32_768);
+    assert!(!dl.restarted_due_to_version_change);
+    assert_eq!(dl.sha256_hex, sha256_hex(&v1));
+    assert!(server.range_requests_served() >= 1);
+
+    // Now test mid-download version bump forcing a clean restart from byte 0!
+    let dest2 = tmp.path().join("ArtifactV2.bin");
+    let part2 = tmp.path().join(".ArtifactV2.bin.gdrive.part");
+    let _ = http.download_file_resumable(
+        Some(&mut db),
+        &DownloadResumeRequest {
+            file_id: "f_art".into(),
+            dest_path: dest2.clone(),
+            part_path: Some(part2.clone()),
+            expected_size: Some(v1.len() as u64),
+            expected_version: Some(1),
+            expected_md5: Some(md5_hex(&v1)),
+            expected_sha256: Some(sha256_hex(&v1)),
+            crash_after_bytes: Some(16_384),
+        },
+    );
+    let v2: Vec<u8> = (0..40_960).map(|i| ((i * 7 + 91) % 251) as u8).collect();
+    let seeded_v2 = server.seed_file(
+        DriveFile::regular("f_art", "Artifact.bin", "").with_version(2),
+        v2.clone(),
+    );
+    let dl2 = http
+        .download_file_resumable(
+            Some(&mut db),
+            &DownloadResumeRequest {
+                file_id: "f_art".into(),
+                dest_path: dest2.clone(),
+                part_path: Some(part2),
+                expected_size: Some(seeded_v2.size),
+                expected_version: seeded_v2.version,
+                expected_md5: seeded_v2.md5_checksum,
+                expected_sha256: seeded_v2.sha256_checksum,
+                crash_after_bytes: None,
+            },
+        )
+        .unwrap();
+    assert!(dl2.restarted_due_to_version_change);
+    assert_eq!(dl2.resumed_from_offset, 0);
+    assert_eq!(fs::read(&dest2).unwrap(), v2);
+}
+
+#[test]
+fn live_oauth2_401_refresh_persists_0600_and_redacts_secrets() {
+    use gdrive_desktop_core::{OAuthRefreshConfig, TokenStore};
+
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    server.configure_oauth(
+        Some("fresh_tok_999".into()),
+        Some((
+            "rt_init_111".into(),
+            "fresh_tok_999".into(),
+            Some("rt_rot_222".into()),
+        )),
+    );
+    server.seed_file(DriveFile::regular("f1", "Auth.txt", ""), b"ok".to_vec());
+
+    let tmp = TempDir::new().unwrap();
+    let store_path = tmp.path().join("oauth_tokens.json");
+    let mut cfg = DriveHttpConfig::with_base_url(server.base_url());
+    cfg.access_token = Some("expired_tok_000".into());
+    cfg.oauth_refresh = Some(OAuthRefreshConfig {
+        token_endpoint: format!("{}/oauth2/v4/token", server.base_url()),
+        client_id: "cid".into(),
+        client_secret: Some("csec_hidden_xyz".into()),
+        refresh_token: Some("rt_init_111".into()),
+        token_store_path: Some(store_path.clone()),
+        account_id: Some("user@example.com".into()),
+    });
+
+    let http = DriveHttpClient::new(cfg).unwrap();
+    let files = http.list_all_files(Some(10)).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(http.token_refreshes_performed(), 1);
+    assert_eq!(server.unauthorized_401_count(), 1);
+
+    let store = TokenStore::new(&store_path);
+    let saved = store.load().unwrap();
+    assert_eq!(saved.access_token, "fresh_tok_999");
+    assert_eq!(saved.refresh_token.as_deref(), Some("rt_rot_222"));
+    #[cfg(unix)]
+    assert_eq!(store.file_mode().unwrap(), 0o600);
+}
+
+#[test]
+fn live_workspace_stale_export_resync_and_convert_upload() {
+    use gdrive_desktop_core::{
+        resolve_upload_conversion, SyncDb, UploadInitRequest, MIME_GOOGLE_DOC,
+    };
+
+    let server = LiveMockDriveServer::start().expect("start mock server");
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws_root");
+    let db_path = tmp.path().join("ws.db");
+
+    let mut doc = DriveFile::regular("doc_live", "Guide", "")
+        .with_mime_type(MIME_GOOGLE_DOC)
+        .with_modified_time("2026-01-01T00:00:00Z")
+        .with_version(1);
+    doc.md5_checksum = None;
+    server.seed_file(doc.clone(), b"v1 content".to_vec());
+
+    let mut plan_cfg = SyncPlanConfig::default();
+    plan_cfg.tree_config.workspace_policy = WorkspacePolicy::portable_export();
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        plan_cfg,
+    )
+    .unwrap();
+
+    client.sync_once().unwrap();
+    assert!(fs::read_to_string(root.join("Guide.md"))
+        .unwrap()
+        .contains("v1 content"));
+
+    doc.version = Some(2);
+    server.seed_file(doc, b"v2 refreshed markdown".to_vec());
+    let r2 = client.sync_once().unwrap();
+    assert_eq!(r2.downloads, 1);
+    assert!(fs::read_to_string(root.join("Guide.md"))
+        .unwrap()
+        .contains("v2 refreshed markdown"));
+
+    // Verify `convert: true` upload maps Markdown into native Google Doc.
+    let upload_src = tmp.path().join("Notes.md");
+    fs::write(&upload_src, b"# Hello Workspace").unwrap();
+    let hint = resolve_upload_conversion("Notes.md", true).unwrap();
+    let mut up_db = SyncDb::open_in_memory().unwrap();
+    let uploaded = client
+        .http()
+        .upload_file_resumable(
+            &mut up_db,
+            &UploadInitRequest {
+                file_id: None,
+                name: "Notes.md".into(),
+                mime_type: hint.source_mime_type,
+                parent_id: None,
+                drive_id: None,
+                total_size: 17,
+                convert: true,
+            },
+            &upload_src,
+            None,
+        )
+        .unwrap();
+    assert_eq!(uploaded.mime_type, MIME_GOOGLE_DOC);
+    assert_eq!(uploaded.name, "Notes");
+    assert_eq!(server.convert_uploads_served(), 1);
 }

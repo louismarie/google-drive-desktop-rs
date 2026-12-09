@@ -1,0 +1,5 @@
+{
+  "kind": "stream_files_hydrate_integrity",
+  "payload_by_id": "Stream Files hydration payload verified by MD5 and SHA-256 via fileId!",
+  "payload_by_path": "Stream Files hydration payload verified by MD5 and SHA-256 via relative path!"
+}

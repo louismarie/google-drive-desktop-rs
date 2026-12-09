@@ -1,13 +1,13 @@
 use crate::error::GDriveError;
 use crate::model::{
-    can_add_child_in_parent, effective_capabilities, DriveFile, DriveItem, SharedDrive,
+    can_add_child_in_parent, effective_capabilities, DriveFile, DriveItem, SharedDrive, SyncMode,
     MIME_SHORTCUT,
 };
 use crate::tree::{
     disambiguate_with_id, sanitize_filename, split_stem_ext, DriveTree, MaterializedTree,
     ShortcutResolution, TreeConfig,
 };
-use crate::workspace::{build_workspace_placeholder, WorkspacePlaceholder};
+use crate::workspace::{build_workspace_placeholder, WorkspaceKind, WorkspacePlaceholder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +93,8 @@ pub struct SyncPlanConfig {
     pub tree_config: TreeConfig,
     #[serde(default = "default_chunk_size")]
     pub chunk_size_bytes: u64,
+    #[serde(default)]
+    pub sync_mode: SyncMode,
 }
 
 fn default_chunk_size() -> u64 {
@@ -104,6 +106,7 @@ impl Default for SyncPlanConfig {
         Self {
             tree_config: TreeConfig::default(),
             chunk_size_bytes: DEFAULT_CHUNK_SIZE,
+            sync_mode: SyncMode::Mirror,
         }
     }
 }
@@ -877,7 +880,33 @@ fn content_differs(a: &DriveFile, b: &DriveFile) -> bool {
     if a.is_folder() && b.is_folder() {
         return false;
     }
-    a.md5_checksum != b.md5_checksum
+    if WorkspaceKind::from_mime(&a.mime_type).is_some()
+        || WorkspaceKind::from_mime(&b.mime_type).is_some()
+    {
+        // Google Workspace docs have no binary MD5 on Drive API v3; detect stale exports via
+        // `version` bump, `modifiedTime` change, or explicit checksum/mime change.
+        if (a.version.is_some() || b.version.is_some()) && a.version != b.version {
+            return true;
+        }
+        if (!a.modified_time.is_empty() || !b.modified_time.is_empty())
+            && a.modified_time != b.modified_time
+        {
+            return true;
+        }
+        return a.md5_checksum != b.md5_checksum;
+    }
+    if a.md5_checksum.is_some() || b.md5_checksum.is_some() {
+        return a.md5_checksum != b.md5_checksum;
+    }
+    if (a.sha256_checksum.is_some() || b.sha256_checksum.is_some())
+        && a.sha256_checksum != b.sha256_checksum
+    {
+        return true;
+    }
+    if (a.version.is_some() || b.version.is_some()) && a.version != b.version {
+        return true;
+    }
+    false
 }
 
 fn materialized_path_for(tree: &MaterializedTree, id: &str, fallback_name: &str) -> String {

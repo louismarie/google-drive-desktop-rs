@@ -1,0 +1,5 @@
+{
+  "kind": "http_range_download_resume",
+  "payload_bytes": 131072,
+  "crash_after_bytes": 32768
+}

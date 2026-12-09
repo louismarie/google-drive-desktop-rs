@@ -779,4 +779,218 @@ proptest! {
             );
         }
     }
+
+    #[test]
+    fn fuzz_stream_files_lru_eviction_never_evicts_pinned_or_dirty(
+        raw_items in prop::collection::vec(
+            (
+                0usize..40,
+                1u64..100_000,
+                0usize..3,
+                0i64..10_000,
+                any::<bool>(),
+            ),
+            1..30,
+        ),
+        limit_bytes in 0u64..500_000,
+    ) {
+        use gdrive_desktop_core::{plan_lru_eviction, DbItemRecord, FileResidency};
+
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::new();
+        for (idx, size, res_code, ts, dirty) in raw_items {
+            let fid = format!("f_{idx:02}");
+            if !seen.insert(fid.clone()) {
+                continue;
+            }
+            let res = match res_code {
+                0 => FileResidency::CloudStub,
+                1 => FileResidency::Cached,
+                _ => FileResidency::PinnedOffline,
+            };
+            let mut rec = DbItemRecord::from_drive_file(
+                &DriveFile::regular(&fid, format!("{fid}.bin"), format!("m_{fid}")).with_size(size),
+                Some(format!("{fid}.bin")),
+                ts,
+                None,
+            );
+            rec.residency = res;
+            rec.cached_bytes = if res == FileResidency::CloudStub { 0 } else { size };
+            rec.last_accessed_ns = ts;
+            rec.locally_dirty = dirty;
+            items.push(rec);
+        }
+
+        let plan1 = plan_lru_eviction(&items, limit_bytes);
+        let plan2 = plan_lru_eviction(&items, limit_bytes);
+        prop_assert_eq!(&plan1, &plan2);
+
+        let evicted_set: BTreeSet<&str> = plan1.evicted_file_ids.iter().map(String::as_str).collect();
+        for item in &items {
+            if item.residency == FileResidency::PinnedOffline {
+                prop_assert!(
+                    !evicted_set.contains(item.file_id.as_str()),
+                    "PinnedOffline item {} was evicted!",
+                    item.file_id
+                );
+            }
+            if item.locally_dirty {
+                prop_assert!(
+                    !evicted_set.contains(item.file_id.as_str()),
+                    "Dirty item {} was evicted!",
+                    item.file_id
+                );
+            }
+            if item.residency == FileResidency::CloudStub {
+                prop_assert!(
+                    !evicted_set.contains(item.file_id.as_str()),
+                    "Already-stub item {} was evicted!",
+                    item.file_id
+                );
+            }
+        }
+        // If budget wasn't satisfied, zero evictable clean cached bytes may remain!
+        if !plan1.budget_satisfied {
+            prop_assert_eq!(plan1.final_evictable_cached_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn fuzz_streaming_sha256_equals_oneshot_for_arbitrary_splits(
+        data in prop::collection::vec(any::<u8>(), 0..2048),
+        split_points in prop::collection::vec(1usize..128, 1..24),
+    ) {
+        use gdrive_desktop_core::{sha256_hex, Sha256Hasher};
+
+        let expected = sha256_hex(&data);
+        let mut hasher = Sha256Hasher::new();
+        let mut pos = 0usize;
+        for step in split_points {
+            if pos >= data.len() {
+                break;
+            }
+            let end = (pos + step).min(data.len());
+            hasher.update(&data[pos..end]);
+            pos = end;
+        }
+        if pos < data.len() {
+            hasher.update(&data[pos..]);
+        }
+        prop_assert_eq!(hasher.finalize_hex(), expected);
+    }
+
+    #[test]
+    fn fuzz_content_range_parser_never_panics_and_roundtrips_valid_ranges(
+        start in 0u64..10_000_000,
+        span in 0u64..10_000_000,
+        extra in 1u64..10_000_000,
+        garbage in ".*",
+    ) {
+        use gdrive_desktop_core::parse_content_range_header;
+
+        let end = start + span;
+        let total = end + extra;
+        let hdr = format!("bytes {start}-{end}/{total}");
+        let parsed = parse_content_range_header(&hdr).expect("valid Content-Range");
+        prop_assert_eq!(parsed, (start, end, total));
+        let _ = parse_content_range_header(&garbage);
+    }
+
+    #[test]
+    fn fuzz_workspace_stub_roundtrip_and_upload_conversion_matrix(
+        doc_id in "[a-zA-Z0-9_-]{1,24}",
+        kind_idx in 0usize..5,
+        email in prop::option::of("[a-z]{3,8}@example\\.com"),
+        stem in "[a-zA-Z0-9_-]{1,16}",
+        ext in prop_oneof![
+            Just("docx"),
+            Just("md"),
+            Just("xlsx"),
+            Just("csv"),
+            Just("ods"),
+            Just("pptx"),
+            Just("svg"),
+            Just("png"),
+            Just("bin"),
+        ],
+    ) {
+        use gdrive_desktop_core::{
+            parse_workspace_stub, render_workspace_stub_with_meta, resolve_upload_conversion,
+            WorkspaceKind,
+        };
+
+        let kind = match kind_idx {
+            0 => WorkspaceKind::Document,
+            1 => WorkspaceKind::Spreadsheet,
+            2 => WorkspaceKind::Presentation,
+            3 => WorkspaceKind::Drawing,
+            _ => WorkspaceKind::Form,
+        };
+        let rendered = render_workspace_stub_with_meta(&doc_id, kind, email.clone(), None)
+            .expect("valid stub render");
+        let parsed = parse_workspace_stub(&rendered).expect("valid stub parse");
+        prop_assert_eq!(parsed.doc_id, doc_id);
+        prop_assert_eq!(parsed.mime_type, kind.mime_type());
+        prop_assert_eq!(parsed.email, email);
+
+        let filename = format!("{stem}.{ext}");
+        let conv = resolve_upload_conversion(&filename, true);
+        if ext == "bin" {
+            prop_assert!(conv.is_none());
+        } else {
+            let hint = conv.expect("supported conversion extension");
+            prop_assert_eq!(hint.stripped_remote_name, stem);
+            prop_assert!(hint.convert);
+        }
+    }
+
+    #[test]
+    fn fuzz_secret_redaction_never_leaks_tokens_or_debug_fields(
+        access in "[a-zA-Z0-9._-]{12,40}",
+        refresh in "[a-zA-Z0-9._-]{12,40}",
+        client_secret in "[a-zA-Z0-9._-]{12,40}",
+        prefix in "[a-zA-Z0-9 :_-]{0,20}",
+    ) {
+        use gdrive_desktop_core::{redact_secrets, OAuthRefreshConfig, OAuthTokenSet};
+
+        let tokens = OAuthTokenSet::new(access.clone(), Some(refresh.clone()), 1_900_000_000);
+        let cfg = OAuthRefreshConfig {
+            token_endpoint: "https://oauth2.googleapis.com/token".into(),
+            client_id: "cid".into(),
+            client_secret: Some(client_secret.clone()),
+            refresh_token: Some(refresh.clone()),
+            token_store_path: None,
+            account_id: None,
+        };
+
+        let dbg = format!("{tokens:?} {cfg:?}");
+        prop_assert!(!dbg.contains(&access));
+        prop_assert!(!dbg.contains(&refresh));
+        prop_assert!(!dbg.contains(&client_secret));
+
+        let raw_msg = format!(
+            "{prefix} Authorization: Bearer {access} refresh_token={refresh} \"client_secret\":\"{client_secret}\""
+        );
+        let redacted = redact_secrets(&raw_msg, &[&access, &refresh, &client_secret]);
+        prop_assert!(!redacted.contains(&access));
+        prop_assert!(!redacted.contains(&refresh));
+        prop_assert!(!redacted.contains(&client_secret));
+    }
+
+    #[test]
+    fn fuzz_deterministic_jitter_backoff_stays_bounded_and_reproducible(
+        attempt in 0usize..16,
+        initial_ms in 1u64..1000,
+        max_ms in 1u64..60_000,
+        retry_after in prop::option::of(0u64..120),
+        seed in any::<u64>(),
+    ) {
+        use gdrive_desktop_core::compute_backoff_duration_with_jitter;
+
+        let cap = max_ms.max(initial_ms).max(1);
+        let d1 = compute_backoff_duration_with_jitter(attempt, initial_ms, max_ms, retry_after, seed);
+        let d2 = compute_backoff_duration_with_jitter(attempt, initial_ms, max_ms, retry_after, seed);
+        prop_assert_eq!(d1, d2);
+        prop_assert!(d1.as_millis() <= u128::from(cap));
+    }
 }

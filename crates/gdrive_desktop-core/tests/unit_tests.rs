@@ -1147,13 +1147,20 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             local_rel_path: Some("Shared Drives/Engineering/Design.gdoc".into()),
             mime_type: MIME_GOOGLE_DOC.into(),
             md5_checksum: None,
+            sha256_checksum: None,
             size: 0,
             mtime_ns: 1_700_000_000,
+            modified_time: String::new(),
+            version: None,
             trashed: false,
             shortcut_target_id: None,
             shortcut_target_mime: None,
             placeholder_mode: Some("stub".into()),
             capabilities: None,
+            residency: gdrive_desktop_core::FileResidency::Cached,
+            last_accessed_ns: 0,
+            cached_bytes: 0,
+            locally_dirty: false,
         };
         let sc = DbItemRecord {
             file_id: "sc_1".into(),
@@ -1163,13 +1170,20 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             local_rel_path: Some("My Drive/ShortcutToDesign".into()),
             mime_type: MIME_SHORTCUT.into(),
             md5_checksum: None,
+            sha256_checksum: None,
             size: 0,
             mtime_ns: 1_700_000_001,
+            modified_time: String::new(),
+            version: None,
             trashed: false,
             shortcut_target_id: Some("f_doc_1".into()),
             shortcut_target_mime: Some(MIME_GOOGLE_DOC.into()),
             placeholder_mode: None,
             capabilities: None,
+            residency: gdrive_desktop_core::FileResidency::Cached,
+            last_accessed_ns: 0,
+            cached_bytes: 0,
+            locally_dirty: false,
         };
         db.upsert_items_tx(&[item.clone(), sc.clone()]).unwrap();
 
@@ -1725,4 +1739,278 @@ fn test_sqlite_wal_persists_shared_drive_roles_capabilities_and_audit_log() {
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].event_kind, "read_only_enforced");
     assert_eq!(audits[0].file_id.as_deref(), Some("f_legal"));
+}
+
+#[test]
+fn test_sha256_rfc6234_standard_vectors_and_streaming() {
+    use gdrive_desktop_core::{sha256_hex, Sha256Hasher};
+
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    let msg = b"streaming sha256 chunked verification payload across 64-byte block boundaries 0123456789abcdef";
+    let mut h = Sha256Hasher::new();
+    for chunk in msg.chunks(7) {
+        h.update(chunk);
+    }
+    assert_eq!(h.finalize_hex(), sha256_hex(msg));
+}
+
+#[test]
+fn test_stream_files_lru_eviction_protects_pinned_and_dirty_deterministically() {
+    use gdrive_desktop_core::{plan_lru_eviction, FileResidency};
+
+    let make_rec = |id: &str, size: u64, res: FileResidency, ts: i64, dirty: bool| {
+        let mut r = DbItemRecord::from_drive_file(
+            &DriveFile::regular(id, format!("{id}.bin"), format!("md5_{id}")).with_size(size),
+            Some(format!("{id}.bin")),
+            ts,
+            None,
+        );
+        r.residency = res;
+        r.cached_bytes = if res == FileResidency::CloudStub {
+            0
+        } else {
+            size
+        };
+        r.last_accessed_ns = ts;
+        r.locally_dirty = dirty;
+        r
+    };
+
+    let items = vec![
+        make_rec("f_pin", 500, FileResidency::PinnedOffline, 1, false),
+        make_rec("f_dirty", 500, FileResidency::Cached, 2, true),
+        make_rec("f_old_a", 400, FileResidency::Cached, 10, false),
+        make_rec("f_old_b", 400, FileResidency::Cached, 10, false),
+        make_rec("f_new", 400, FileResidency::Cached, 50, false),
+        make_rec("f_stub", 900, FileResidency::CloudStub, 0, false),
+    ];
+
+    // Under limit 1500: initial resident = 2200 -> evict f_old_a (400) -> 1800 -> evict f_old_b (400) -> 1400 <= 1500!
+    let plan = plan_lru_eviction(&items, 1500);
+    assert_eq!(plan.evicted_file_ids, vec!["f_old_a", "f_old_b"]);
+    assert_eq!(plan.protected_pinned_ids, vec!["f_pin"]);
+    assert_eq!(plan.protected_dirty_ids, vec!["f_dirty"]);
+    assert_eq!(plan.bytes_freed, 800);
+    assert!(plan.budget_satisfied);
+
+    // Under zero-byte budget: ONLY clean cached files are evicted; pinned and dirty NEVER evicted!
+    let zero_plan = plan_lru_eviction(&items, 0);
+    assert_eq!(
+        zero_plan.evicted_file_ids,
+        vec!["f_old_a", "f_old_b", "f_new"]
+    );
+    assert_eq!(zero_plan.protected_bytes, 1000);
+    assert_eq!(zero_plan.final_evictable_cached_bytes, 0);
+    assert!(!zero_plan.budget_satisfied);
+}
+
+#[test]
+fn test_workspace_full_export_matrix_stub_roundtrip_and_convert_hints() {
+    use gdrive_desktop_core::{
+        export_format_for_extension, is_supported_export_mime, parse_workspace_stub,
+        render_workspace_stub_with_meta, resolve_upload_conversion, supported_export_formats,
+        workspace_kind_from_stub_extension, WorkspaceKind,
+    };
+
+    assert!(supported_export_formats(WorkspaceKind::Document).len() >= 3);
+    assert_eq!(
+        export_format_for_extension(WorkspaceKind::Document, "md")
+            .unwrap()
+            .mime_type,
+        "text/markdown"
+    );
+    assert_eq!(
+        export_format_for_extension(WorkspaceKind::Spreadsheet, "ods")
+            .unwrap()
+            .mime_type,
+        "application/vnd.oasis.opendocument.spreadsheet"
+    );
+    assert_eq!(
+        export_format_for_extension(WorkspaceKind::Drawing, "png")
+            .unwrap()
+            .mime_type,
+        "image/png"
+    );
+    assert!(is_supported_export_mime(
+        WorkspaceKind::Presentation,
+        "application/pdf"
+    ));
+
+    let stub_json = render_workspace_stub_with_meta(
+        "doc_xyz",
+        WorkspaceKind::Document,
+        Some("dev@example.com".into()),
+        Some("rk_1".into()),
+    )
+    .unwrap();
+    let parsed = parse_workspace_stub(&stub_json).unwrap();
+    assert_eq!(parsed.doc_id, "doc_xyz");
+    assert_eq!(parsed.email.as_deref(), Some("dev@example.com"));
+    assert_eq!(
+        workspace_kind_from_stub_extension(".gsheet"),
+        Some(WorkspaceKind::Spreadsheet)
+    );
+
+    let conv = resolve_upload_conversion("Budget.csv", true).unwrap();
+    assert_eq!(conv.target_workspace_kind, WorkspaceKind::Spreadsheet);
+    assert_eq!(conv.stripped_remote_name, "Budget");
+    assert_eq!(conv.source_mime_type, "text/csv");
+    assert!(resolve_upload_conversion("Budget.csv", false).is_none());
+}
+
+#[test]
+fn test_workspace_stale_export_detection_on_version_and_modified_time_bump() {
+    let mut base = DriveFile::regular("doc_1", "Plan", "")
+        .with_mime_type(MIME_GOOGLE_DOC)
+        .with_modified_time("2026-01-01T00:00:00Z")
+        .with_version(1);
+    base.md5_checksum = None;
+
+    let mut remote_bumped = base.clone();
+    remote_bumped.version = Some(2);
+
+    let mut cfg = SyncPlanConfig::default();
+    cfg.tree_config.workspace_policy = WorkspacePolicy::office_export();
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: vec![base.clone()],
+        local: vec![base],
+        remote: vec![remote_bumped],
+        shared_drives: vec![],
+        config: cfg,
+    })
+    .unwrap();
+
+    assert!(plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, SyncAction::UpdateLocal { file_id, workspace: Some(_), .. } if file_id == "doc_1")));
+}
+
+#[test]
+fn test_token_store_0600_and_secret_redaction_and_transfer_pool() {
+    use gdrive_desktop_core::{
+        compute_backoff_duration_with_jitter, parse_content_range_header, redact_secrets,
+        BoundedTransferPool, OAuthRefreshConfig, OAuthTokenSet, TokenBucket, TokenStore,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = TokenStore::for_account(tmp.path(), "alice@example.com").unwrap();
+    let tokens = OAuthTokenSet::new("access_secret_123", Some("refresh_secret_456".into()), 9999);
+    store.save(&tokens).unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded, tokens);
+
+    #[cfg(unix)]
+    assert_eq!(store.file_mode().unwrap(), 0o600);
+
+    let dbg = format!("{tokens:?}");
+    assert!(!dbg.contains("access_secret_123"));
+    assert!(!dbg.contains("refresh_secret_456"));
+
+    let rcfg = OAuthRefreshConfig {
+        token_endpoint: "https://oauth2.googleapis.com/token".into(),
+        client_id: "cid".into(),
+        client_secret: Some("csec_789".into()),
+        refresh_token: Some("refresh_secret_456".into()),
+        token_store_path: None,
+        account_id: None,
+    };
+    let rdbg = format!("{rcfg:?}");
+    assert!(!rdbg.contains("csec_789"));
+    assert!(!rdbg.contains("refresh_secret_456"));
+
+    let clean = redact_secrets(
+        "Authorization: Bearer access_secret_123 client_secret=csec_789",
+        &["access_secret_123", "csec_789"],
+    );
+    assert!(!clean.contains("access_secret_123"));
+    assert!(!clean.contains("csec_789"));
+
+    assert_eq!(
+        parse_content_range_header("bytes 1024-2047/4096").unwrap(),
+        (1024, 2047, 4096)
+    );
+    assert!(parse_content_range_header("bytes 2048-1024/4096").is_err());
+
+    let bucket = TokenBucket::with_burst(100_000, 1000);
+    assert!(bucket.reserve(500).is_zero());
+    assert!(!bucket.reserve(5000).is_zero());
+
+    let d1 = compute_backoff_duration_with_jitter(3, 100, 5000, None, 42);
+    let d2 = compute_backoff_duration_with_jitter(3, 100, 5000, None, 42);
+    assert_eq!(d1, d2);
+    assert!(d1.as_millis() >= 400 && d1.as_millis() <= 800);
+
+    let pool = BoundedTransferPool::new(2);
+    let tasks: Vec<(String, usize)> = (0..6).map(|i| (format!("k{i}"), i * 2)).collect();
+    let report = pool.execute_keyed(tasks, |_k, v| v + 1);
+    assert_eq!(report.total_tasks, 6);
+    assert!(report.peak_concurrency <= 2);
+    assert_eq!(report.results.get("k3"), Some(&7));
+}
+
+#[test]
+fn test_sqlite_resumable_downloads_residency_and_audit_redaction() {
+    use gdrive_desktop_core::{FileResidency, ResumableDownloadSession};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("pass4_wal.db");
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        db.set_account_id("alice@example.com").unwrap();
+        db.upsert_download_session(&ResumableDownloadSession {
+            file_id: "f_dl".into(),
+            part_path: "/tmp/a.part".into(),
+            dest_path: "/tmp/a.bin".into(),
+            expected_size: 4096,
+            downloaded_bytes: 1024,
+            expected_version: Some(3),
+            expected_md5: Some("abc".into()),
+            expected_sha256: Some("def".into()),
+        })
+        .unwrap();
+
+        let rec = DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_cache", "Video.mp4", "m1").with_size(2048),
+            Some("Video.mp4".into()),
+            100,
+            None,
+        );
+        db.upsert_item(&rec).unwrap();
+        db.update_item_residency("f_cache", FileResidency::PinnedOffline, 2048, 555, false)
+            .unwrap();
+        db.append_audit_event(
+            "auth_err",
+            None,
+            None,
+            "failed with Bearer ya29.super_secret_xyz",
+        )
+        .unwrap();
+    }
+
+    let db2 = SyncDb::open(&db_path).unwrap();
+    assert_eq!(
+        db2.get_account_id().unwrap().as_deref(),
+        Some("alice@example.com")
+    );
+    let dl = db2.get_download_session("f_dl").unwrap().unwrap();
+    assert_eq!(dl.downloaded_bytes, 1024);
+    assert_eq!(dl.expected_version, Some(3));
+    let item = db2.get_item("f_cache").unwrap().unwrap();
+    assert_eq!(item.residency, FileResidency::PinnedOffline);
+    assert_eq!(item.last_accessed_ns, 555);
+    let audits = db2.list_audit_events().unwrap();
+    assert!(!audits[0].detail.contains("ya29.super_secret_xyz"));
 }

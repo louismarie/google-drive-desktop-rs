@@ -1,0 +1,7 @@
+{
+  "kind": "stream_files_dirty_zero_loss",
+  "clean_payload": "Clean cached payload eligible for LRU dehydration.",
+  "dirty_initial_payload": "Original synced content before offline local edit.",
+  "dirty_edited_payload": "UNSYNCED LOCAL EDIT THAT MUST NEVER BE EVICTED EVEN UNDER ZERO BUDGET!",
+  "pinned_payload": "Offline pinned handbook that must survive zero-byte cache eviction."
+}

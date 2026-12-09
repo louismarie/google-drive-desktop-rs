@@ -1,0 +1,19 @@
+{
+  "kind": "http_jitter_backoff",
+  "jitter_seed": 987654321,
+  "faults": [
+    {
+      "status": 403,
+      "body": "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}"
+    },
+    {
+      "status": 429,
+      "body": "{\"error\":{\"code\":429,\"message\":\"Too Many Requests\"}}"
+    },
+    {
+      "status": 503,
+      "body": "{\"error\":{\"code\":503,\"message\":\"Backend Service Unavailable\"}}"
+    }
+  ],
+  "expected_retries": 3
+}
