@@ -1,0 +1,24 @@
+{
+  "repo": "google-drive-desktop-rs",
+  "upstream": "Google Drive for Desktop",
+  "passed": 2,
+  "total": 2,
+  "pass_rate_pct": 100.0,
+  "live_oracle": false,
+  "cases": [
+    {
+      "id": "01_duplicate_names_disambiguation",
+      "description": "Two Drive files with identical name in same folder mapped cleanly by fileId",
+      "passed": true,
+      "elapsed_us": 45,
+      "detail": "names=[\"Report.pdf\", \"Report (f2).pdf\"]"
+    },
+    {
+      "id": "02_trash_and_conflict",
+      "description": "Remote trash vs local edit preserves local file instead of deleting silently",
+      "passed": true,
+      "elapsed_us": 36,
+      "detail": "actions=[\"restore_or_conflict:Spec.md\"]"
+    }
+  ]
+}

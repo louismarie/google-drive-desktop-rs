@@ -1,0 +1,20 @@
+{
+  "remote_files": [
+    {
+      "id": "f1",
+      "name": "Report.pdf",
+      "md5": "aaa",
+      "trashed": false
+    },
+    {
+      "id": "f2",
+      "name": "Report.pdf",
+      "md5": "bbb",
+      "trashed": false
+    }
+  ],
+  "expected_local_paths": [
+    "Report.pdf",
+    "Report (f2).pdf"
+  ]
+}

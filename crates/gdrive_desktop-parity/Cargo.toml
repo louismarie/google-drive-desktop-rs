@@ -1,0 +1,12 @@
+[package]
+name = "gdrive_desktop-parity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gdrive_desktop-core = { path = "../gdrive_desktop-core" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

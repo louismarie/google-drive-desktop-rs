@@ -1,0 +1,27 @@
+{
+  "baseline": [
+    {
+      "id": "f1",
+      "name": "Spec.md",
+      "md5": "v1"
+    }
+  ],
+  "local": [
+    {
+      "id": "f1",
+      "name": "Spec.md",
+      "md5": "v2_local"
+    }
+  ],
+  "remote": [
+    {
+      "id": "f1",
+      "name": "Spec.md",
+      "md5": "v1",
+      "trashed": true
+    }
+  ],
+  "expected_actions": [
+    "restore_or_conflict:Spec.md"
+  ]
+}
