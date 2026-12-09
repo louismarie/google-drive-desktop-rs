@@ -87,6 +87,61 @@
       "id": "17_scale_5000_item_tree",
       "description": "5,000-item Drive tree materialization (Shared Drives, duplicates, Workspace docs, shortcuts) verified bijective and deterministic",
       "fixture": "fixtures/17_scale_5000_item_tree.json"
+    },
+    {
+      "id": "18_sqlite_wal_persistence_and_tokens",
+      "description": "SQLite WAL persistence of per-drive startPageTokens, ID-indexed metadata, and atomic transaction rollback",
+      "fixture": "fixtures/18_sqlite_wal_persistence_and_tokens.json"
+    },
+    {
+      "id": "19_sqlite_resumable_session_crash_survival",
+      "description": "Pending resumable upload sessions survive SQLite DB close/reopen across crashes with offset progress tracking",
+      "fixture": "fixtures/19_sqlite_resumable_session_crash_survival.json"
+    },
+    {
+      "id": "20_http_live_changes_multipage_and_shared_drives",
+      "description": "Live HTTP Drive v3 changes.list multi-page pagination loop across My Drive and Shared Drives",
+      "fixture": "fixtures/20_http_live_changes_multipage_and_shared_drives.json"
+    },
+    {
+      "id": "21_http_resumable_upload_308_crash_recovery",
+      "description": "Live HTTP 256 KiB chunked resumable upload with forced crash, 308 offset probe, resume, and MD5 verification",
+      "fixture": "fixtures/21_http_resumable_upload_308_crash_recovery.json"
+    },
+    {
+      "id": "22_http_rate_limit_403_429_5xx_backoff",
+      "description": "Automatic HTTP exponential backoff recovering from 403 userRateLimitExceeded, 429, and 503",
+      "fixture": "fixtures/22_http_rate_limit_403_429_5xx_backoff.json"
+    },
+    {
+      "id": "23_http_download_streaming_md5_verification",
+      "description": "Streaming GET ?alt=media download with RFC 1321 MD5 verification, atomic rename, and corruption rejection",
+      "fixture": "fixtures/23_http_download_streaming_md5_verification.json"
+    },
+    {
+      "id": "24_http_workspace_stub_vs_office_export",
+      "description": "Live HTTP Workspace /export?mimeType= (.docx/.xlsx/.pptx) vs .gdoc/.gsheet/.gslides JSON stub generation",
+      "fixture": "fixtures/24_http_workspace_stub_vs_office_export.json"
+    },
+    {
+      "id": "25_http_patch_rename_move_and_trash",
+      "description": "Live HTTP PATCH /drive/v3/files/{fileId} rename, addParents/removeParents move, and trashed=true",
+      "fixture": "fixtures/25_http_patch_rename_move_and_trash.json"
+    },
+    {
+      "id": "26_live_two_client_duplicate_filenames_disk",
+      "description": "Two real on-disk clients with SQLite WAL DBs syncing duplicate sibling Report.pdf files over live HTTP without overwriting",
+      "fixture": "fixtures/26_live_two_client_duplicate_filenames_disk.json"
+    },
+    {
+      "id": "27_live_two_client_remote_trash_vs_local_edit",
+      "description": "Two real on-disk clients preserving local edits as synced conflict copy when remote trashes file over live HTTP",
+      "fixture": "fixtures/27_live_two_client_remote_trash_vs_local_edit.json"
+    },
+    {
+      "id": "28_live_two_client_shared_drives_and_shortcut_cycles",
+      "description": "Two real on-disk clients syncing Shared Drives isolation, Workspace stub/export modes, and circular shortcut cycle termination over live HTTP",
+      "fixture": "fixtures/28_live_two_client_shared_drives_and_shortcut_cycles.json"
     }
   ]
 }

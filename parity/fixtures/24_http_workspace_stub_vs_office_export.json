@@ -1,0 +1,27 @@
+{
+  "kind": "http_workspace_export",
+  "docs": [
+    {
+      "file": { "id": "ws_doc_1", "name": "Architecture", "mimeType": "application/vnd.google-apps.document" },
+      "content": "architecture-spec-v2"
+    },
+    {
+      "file": { "id": "ws_sheet_1", "name": "Metrics", "mimeType": "application/vnd.google-apps.spreadsheet" },
+      "content": "latency=12ms,rss=24mb"
+    },
+    {
+      "file": { "id": "ws_slides_1", "name": "Roadmap", "mimeType": "application/vnd.google-apps.presentation" },
+      "content": "milestone-pass-2"
+    }
+  ],
+  "expected_stub_extensions": {
+    "ws_doc_1": "gdoc",
+    "ws_sheet_1": "gsheet",
+    "ws_slides_1": "gslides"
+  },
+  "expected_export_mimes": {
+    "ws_doc_1": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "ws_sheet_1": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ws_slides_1": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  }
+}

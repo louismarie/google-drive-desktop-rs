@@ -1,0 +1,45 @@
+{
+  "kind": "sqlite_wal",
+  "page_tokens": {
+    "my_drive": "42",
+    "sd_eng": "108",
+    "sd_fin": "215"
+  },
+  "items": [
+    {
+      "file_id": "f_doc_1",
+      "parent_id": "dir_eng",
+      "drive_id": "sd_eng",
+      "remote_name": "Design Doc",
+      "local_rel_path": "Shared Drives/Engineering/Design Doc.gdoc",
+      "mime_type": "application/vnd.google-apps.document",
+      "size": 0,
+      "mtime_ns": 1700000100,
+      "trashed": false,
+      "placeholder_mode": "stub"
+    },
+    {
+      "file_id": "f_pdf_1",
+      "parent_id": "root",
+      "remote_name": "Report.pdf",
+      "local_rel_path": "My Drive/Report.pdf",
+      "mime_type": "application/pdf",
+      "md5_checksum": "900150983cd24fb0d6963f7d28e17f72",
+      "size": 4096,
+      "mtime_ns": 1700000200,
+      "trashed": false
+    },
+    {
+      "file_id": "sc_1",
+      "remote_name": "ShortcutToDesign",
+      "local_rel_path": "My Drive/ShortcutToDesign",
+      "mime_type": "application/vnd.google-apps.shortcut",
+      "size": 0,
+      "mtime_ns": 1700000300,
+      "trashed": false,
+      "shortcut_target_id": "f_doc_1",
+      "shortcut_target_mime": "application/vnd.google-apps.document"
+    }
+  ],
+  "test_atomic_rollback": true
+}

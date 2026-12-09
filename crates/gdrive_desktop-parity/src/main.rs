@@ -2,16 +2,21 @@
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
-    disambiguate_local_names, plan_drive_sync, plan_resumable_upload, plan_sync_v3, ChangeListPage,
-    DriveFile, DriveItem, DriveTree, RootMode, SharedDrive, ShortcutResolution, SimOp, SyncAction,
-    SyncPlanConfig, SyncSimulator, SyncSnapshot, TreeConfig, UploadChunk, WorkspaceStub,
-    MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    disambiguate_local_names, md5_hex, plan_drive_sync, plan_resumable_upload, plan_sync_v3,
+    ChangeListPage, DbItemRecord, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig,
+    DriveItem, DriveTree, FileMetadataPatch, GDriveError, ResumableUploadSession, RootMode,
+    SharedDrive, ShortcutResolution, SimOp, SyncAction, SyncDb, SyncPlanConfig, SyncSimulator,
+    SyncSnapshot, TreeConfig, UploadChunk, UploadInitRequest, WorkspacePolicy, WorkspaceStub,
+    MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM,
+    MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
 };
+use gdrive_desktop_parity::LiveMockDriveServer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
+use tempfile::TempDir;
 
 #[derive(Debug, Parser)]
 #[command(name = "gdrive_desktop-parity")]
@@ -139,6 +144,89 @@ struct ScaleTreeFixture {
     expected_total_entries: usize,
 }
 
+#[derive(Debug, Deserialize)]
+struct SqliteWalFixture {
+    #[serde(default)]
+    page_tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    items: Vec<DbItemRecord>,
+    #[serde(default)]
+    resumable_sessions: Vec<ResumableUploadSession>,
+    #[serde(default)]
+    test_atomic_rollback: bool,
+    #[serde(default)]
+    progress_updates: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SeededFileSpec {
+    file: DriveFile,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpLiveChangesFixture {
+    #[serde(default)]
+    shared_drives: Vec<SharedDrive>,
+    seeded_files: Vec<SeededFileSpec>,
+    forced_page_size: usize,
+    expected_min_pages: usize,
+    expected_total_changes: usize,
+    #[serde(default)]
+    shared_drive_filter: Option<String>,
+    #[serde(default)]
+    expected_filtered_changes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpResumableCrashFixture {
+    file_name: String,
+    payload_bytes: usize,
+    chunk_size: u64,
+    crash_after_chunks: usize,
+    expected_min_308: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct FaultSpec {
+    status: u16,
+    body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpBackoffFixture {
+    faults: Vec<FaultSpec>,
+    expected_retries: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpDownloadMd5Fixture {
+    clean_content: String,
+    corrupt_content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpWorkspaceExportFixture {
+    docs: Vec<SeededFileSpec>,
+    expected_stub_extensions: BTreeMap<String, String>,
+    expected_export_mimes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpPatchOpsFixture {
+    initial_name: String,
+    renamed_to: String,
+    from_folder_id: String,
+    to_folder_id: String,
+    trash_after_move: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveTwoClientDiskFixture {
+    scenario: String,
+}
+
 fn build_scale_tree(folder_count: usize, file_count: usize) -> DriveTree {
     let sds = vec![
         SharedDrive {
@@ -225,6 +313,14 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
             "resumable_chunks" => eval_resumable_chunks(fixture),
             "sim_crash" => eval_sim_crash(fixture),
             "scale_tree" => eval_scale_tree(fixture),
+            "sqlite_wal" => eval_sqlite_wal(fixture),
+            "http_live_changes" => eval_http_live_changes(fixture),
+            "http_resumable_crash" => eval_http_resumable_crash(fixture),
+            "http_backoff" => eval_http_backoff(fixture),
+            "http_download_md5" => eval_http_download_md5(fixture),
+            "http_workspace_export" => eval_http_workspace_export(fixture),
+            "http_patch_ops" => eval_http_patch_ops(fixture),
+            "live_two_client_disk" => eval_live_two_client_disk(fixture),
             other => Err(format!("unknown fixture kind: {other}").into()),
         };
     }
@@ -465,6 +561,499 @@ fn eval_scale_tree(
             mat1.is_bijective()
         ),
     ))
+}
+
+fn fast_parity_http(base_url: &str, chunk_size: u64) -> Result<DriveHttpClient, GDriveError> {
+    let mut cfg = DriveHttpConfig::with_base_url(base_url);
+    cfg.chunk_size = chunk_size;
+    cfg.initial_backoff_ms = 1;
+    cfg.max_backoff_ms = 8;
+    cfg.max_retries = 6;
+    DriveHttpClient::new(cfg)
+}
+
+fn eval_sqlite_wal(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SqliteWalFixture = serde_json::from_value(fixture)?;
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("state.db");
+    let (wal_ok, rollback_ok) = {
+        let mut db = SyncDb::open(&db_path)?;
+        let wal_ok = db.journal_mode()?.eq_ignore_ascii_case("wal");
+
+        for (drive_key, tok) in &f.page_tokens {
+            let scope = if drive_key == MY_DRIVE_TOKEN_KEY {
+                None
+            } else {
+                Some(drive_key.as_str())
+            };
+            db.set_page_token(scope, tok)?;
+        }
+        db.upsert_items_tx(&f.items)?;
+        for sess in &f.resumable_sessions {
+            db.upsert_upload_session(sess)?;
+        }
+        for (uri, bytes) in &f.progress_updates {
+            db.update_upload_progress(uri, *bytes)?;
+        }
+
+        let rollback_ok = if f.test_atomic_rollback {
+            let mut bad_tokens = BTreeMap::new();
+            bad_tokens.insert(
+                MY_DRIVE_TOKEN_KEY.to_string(),
+                "rolled_back_999".to_string(),
+            );
+            let bad_item = DbItemRecord {
+                file_id: String::new(),
+                parent_id: None,
+                drive_id: None,
+                remote_name: "invalid".into(),
+                local_rel_path: None,
+                mime_type: MIME_OCTET_STREAM.into(),
+                md5_checksum: None,
+                size: 0,
+                mtime_ns: 0,
+                trashed: false,
+                shortcut_target_id: None,
+                shortcut_target_mime: None,
+                placeholder_mode: None,
+            };
+            let err = db.commit_sync_state_tx(&[bad_item], &[], &bad_tokens);
+            matches!(err, Err(GDriveError::InvalidFileId(_)))
+        } else {
+            true
+        };
+        (wal_ok, rollback_ok)
+    };
+
+    // Reopen from disk to prove WAL durability across process restart.
+    let reopened = SyncDb::open(&db_path)?;
+    let tokens_after = reopened.list_page_tokens()?;
+    let items_after = reopened.list_items()?;
+    let sessions_after = reopened.list_upload_sessions()?;
+
+    let mut expected_sessions = f.resumable_sessions.clone();
+    for s in &mut expected_sessions {
+        if let Some(&updated) = f.progress_updates.get(&s.session_uri) {
+            s.uploaded_bytes = updated;
+        }
+    }
+    expected_sessions.sort_by(|a, b| a.session_uri.cmp(&b.session_uri));
+    let mut expected_items = f.items.clone();
+    expected_items.sort_by(|a, b| a.file_id.cmp(&b.file_id));
+
+    let ok = wal_ok
+        && rollback_ok
+        && tokens_after == f.page_tokens
+        && items_after == expected_items
+        && sessions_after == expected_sessions;
+    Ok((
+        ok,
+        format!(
+            "wal={wal_ok}, tokens={}, items={}, sessions={}, rollback_ok={rollback_ok}",
+            tokens_after.len(),
+            items_after.len(),
+            sessions_after.len()
+        ),
+    ))
+}
+
+fn eval_http_live_changes(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpLiveChangesFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    server.set_forced_page_size(Some(f.forced_page_size));
+    for sd in &f.shared_drives {
+        server.register_shared_drive(sd.clone());
+    }
+
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let initial_token = http.get_start_page_token(None)?;
+
+    for spec in &f.seeded_files {
+        server.seed_file(spec.file.clone(), spec.content.as_bytes().to_vec());
+    }
+
+    let all = http.list_all_changes(&initial_token, None, Some(f.forced_page_size))?;
+    let mut filtered_ok = true;
+    if let (Some(sd), Some(expected_n)) = (&f.shared_drive_filter, f.expected_filtered_changes) {
+        let filtered = http.list_all_changes(&initial_token, Some(sd), Some(f.forced_page_size))?;
+        filtered_ok = filtered.changes.len() == expected_n;
+    }
+
+    let ok = all.pages_fetched >= f.expected_min_pages
+        && all.changes.len() == f.expected_total_changes
+        && !all.new_start_page_token.is_empty()
+        && filtered_ok;
+    Ok((
+        ok,
+        format!(
+            "pages={}, changes={}, new_token={}, filtered_ok={filtered_ok}",
+            all.pages_fetched,
+            all.changes.len(),
+            all.new_start_page_token
+        ),
+    ))
+}
+
+fn eval_http_resumable_crash(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpResumableCrashFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("upload.db");
+    let file_path = tmp.path().join(&f.file_name);
+
+    let payload: Vec<u8> = (0..f.payload_bytes)
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
+    let expected_md5 = md5_hex(&payload);
+    fs::write(&file_path, &payload)?;
+
+    let req = UploadInitRequest {
+        file_id: None,
+        name: f.file_name.clone(),
+        mime_type: MIME_OCTET_STREAM.into(),
+        parent_id: None,
+        drive_id: None,
+        total_size: payload.len() as u64,
+    };
+
+    let http = fast_parity_http(&server.base_url(), f.chunk_size)?;
+
+    let crashed_ok = {
+        let mut db = SyncDb::open(&db_path)?;
+        let res = http.upload_file_resumable(&mut db, &req, &file_path, Some(f.crash_after_chunks));
+        matches!(res, Err(GDriveError::SimulatedCrash { chunks_uploaded }) if chunks_uploaded == f.crash_after_chunks)
+            && db.list_upload_sessions()?.len() == 1
+    };
+
+    let mut db_restarted = SyncDb::open(&db_path)?;
+    let uploaded = http.upload_file_resumable(&mut db_restarted, &req, &file_path, None)?;
+    let server_bytes = server.get_content(&uploaded.id).unwrap_or_default();
+
+    let ok = crashed_ok
+        && server.status_probe_count() >= 1
+        && server.resumable_308_count() >= f.expected_min_308
+        && uploaded.md5_checksum.as_deref() == Some(expected_md5.as_str())
+        && server_bytes == payload
+        && db_restarted.list_upload_sessions()?.is_empty();
+    Ok((
+        ok,
+        format!(
+            "crashed_ok={crashed_ok}, probes={}, 308s={}, md5_match={}",
+            server.status_probe_count(),
+            server.resumable_308_count(),
+            uploaded.md5_checksum.as_deref() == Some(expected_md5.as_str())
+        ),
+    ))
+}
+
+fn eval_http_backoff(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpBackoffFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    server.seed_file(DriveFile::regular("f_rl", "Quota.txt", ""), b"ok".to_vec());
+    for fault in &f.faults {
+        server.inject_fault(fault.status, fault.body.clone(), None);
+    }
+
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let meta = http.get_file_metadata("f_rl")?;
+    let ok = meta.name == "Quota.txt"
+        && http.retries_performed() == f.expected_retries
+        && server.faults_served_count() == f.expected_retries;
+    Ok((
+        ok,
+        format!(
+            "retries={}, faults_served={}",
+            http.retries_performed(),
+            server.faults_served_count()
+        ),
+    ))
+}
+
+fn eval_http_download_md5(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpDownloadMd5Fixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let clean = server.seed_file(
+        DriveFile::regular("f_clean", "Clean.bin", ""),
+        f.clean_content.as_bytes().to_vec(),
+    );
+    let bad = server.seed_file(
+        DriveFile::regular("f_corrupt", "Corrupt.bin", ""),
+        f.corrupt_content.as_bytes().to_vec(),
+    );
+    server.set_corrupt_download(Some("f_corrupt".to_string()));
+
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+    let clean_dest = tmp.path().join("Clean.bin");
+    let bad_dest = tmp.path().join("Corrupt.bin");
+
+    let dl = http.download_file_to_path("f_clean", &clean_dest, clean.md5_checksum.as_deref())?;
+    let bad_err = http.download_file_to_path("f_corrupt", &bad_dest, bad.md5_checksum.as_deref());
+
+    let ok = fs::read_to_string(&clean_dest)? == f.clean_content
+        && Some(dl.md5_hex.as_str()) == clean.md5_checksum.as_deref()
+        && matches!(bad_err, Err(GDriveError::ChecksumMismatch { .. }))
+        && !bad_dest.exists();
+    Ok((
+        ok,
+        format!(
+            "clean_bytes={}, corrupt_rejected={}",
+            dl.bytes_written,
+            !bad_dest.exists()
+        ),
+    ))
+}
+
+fn eval_http_workspace_export(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpWorkspaceExportFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    for spec in &f.docs {
+        server.seed_file(spec.file.clone(), spec.content.as_bytes().to_vec());
+    }
+
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tmp = TempDir::new()?;
+    let mut ok = true;
+
+    for spec in &f.docs {
+        let id = &spec.file.id;
+        // 1. Stub mode verification.
+        if let Some(ext) = f.expected_stub_extensions.get(id) {
+            let stub_path = tmp.path().join(format!("{}.{ext}", spec.file.name));
+            http.export_workspace_file_to_path(id, &spec.file.mime_type, None, &stub_path)?;
+            let parsed: WorkspaceStub = serde_json::from_str(&fs::read_to_string(&stub_path)?)?;
+            if parsed.doc_id != *id || parsed.mime_type != spec.file.mime_type {
+                ok = false;
+            }
+        }
+        // 2. Export mode verification.
+        if let Some(target_mime) = f.expected_export_mimes.get(id) {
+            let export_path = tmp.path().join(format!("{id}_export.bin"));
+            http.export_workspace_file_to_path(
+                id,
+                &spec.file.mime_type,
+                Some(target_mime.as_str()),
+                &export_path,
+            )?;
+            let raw = fs::read_to_string(&export_path)?;
+            if !raw.contains(target_mime) || !raw.contains(&spec.content) {
+                ok = false;
+            }
+        }
+    }
+
+    Ok((ok, format!("workspace_docs_verified={}", f.docs.len())))
+}
+
+fn eval_http_patch_ops(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpPatchOpsFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    server.seed_file(DriveFile::folder(&f.from_folder_id, "FromDir"), Vec::new());
+    server.seed_file(DriveFile::folder(&f.to_folder_id, "ToDir"), Vec::new());
+    server.seed_file(
+        DriveFile::regular("f_patch", &f.initial_name, "").with_parent(&f.from_folder_id),
+        b"patchable".to_vec(),
+    );
+
+    let http = fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?;
+    let tok = http.get_start_page_token(None)?;
+
+    let moved = http.patch_file_metadata(
+        "f_patch",
+        &FileMetadataPatch {
+            name: Some(f.renamed_to.clone()),
+            add_parents: vec![f.to_folder_id.clone()],
+            remove_parents: vec![f.from_folder_id.clone()],
+            ..FileMetadataPatch::default()
+        },
+    )?;
+
+    let mut trashed_ok = true;
+    let mut expected_changes = 1usize;
+    if f.trash_after_move {
+        let trashed = http.patch_file_metadata(
+            "f_patch",
+            &FileMetadataPatch {
+                trashed: Some(true),
+                ..FileMetadataPatch::default()
+            },
+        )?;
+        trashed_ok = trashed.trashed;
+        expected_changes += 1;
+    }
+
+    let delta = http.list_all_changes(&tok, None, Some(10))?;
+    let ok = moved.name == f.renamed_to
+        && moved.parents == vec![f.to_folder_id]
+        && trashed_ok
+        && delta.changes.len() == expected_changes;
+    Ok((
+        ok,
+        format!(
+            "renamed={}, trashed_ok={trashed_ok}, changes={}",
+            moved.name,
+            delta.changes.len()
+        ),
+    ))
+}
+
+fn eval_live_two_client_disk(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: LiveTwoClientDiskFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockDriveServer::start()?;
+    let tmp = TempDir::new()?;
+    let dir_a = tmp.path().join("client_a");
+    let dir_b = tmp.path().join("client_b");
+    let db_a = tmp.path().join("client_a.db");
+    let db_b = tmp.path().join("client_b.db");
+
+    match f.scenario.as_str() {
+        "duplicate_siblings" => {
+            server.seed_file(DriveFile::folder("dir_r", "Reports"), Vec::new());
+            server.seed_file(
+                DriveFile::regular("f1", "Report.pdf", "").with_parent("dir_r"),
+                b"alpha-content".to_vec(),
+            );
+            server.seed_file(
+                DriveFile::regular("f2", "Report.pdf", "").with_parent("dir_r"),
+                b"beta-content".to_vec(),
+            );
+
+            let mut a = DiskSyncClient::open(
+                &dir_a,
+                &db_a,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            let mut b = DiskSyncClient::open(
+                &dir_b,
+                &db_b,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            a.sync_once()?;
+            b.sync_once()?;
+
+            let ok = fs::read(dir_a.join("Reports/Report.pdf"))? == b"alpha-content"
+                && fs::read(dir_a.join("Reports/Report (f2).pdf"))? == b"beta-content"
+                && fs::read(dir_b.join("Reports/Report.pdf"))? == b"alpha-content"
+                && fs::read(dir_b.join("Reports/Report (f2).pdf"))? == b"beta-content"
+                && a.sync_once()?.actions_planned == 0
+                && b.sync_once()?.actions_planned == 0;
+            Ok((
+                ok,
+                "2 clients materialized Report.pdf + Report (f2).pdf cleanly".into(),
+            ))
+        }
+        "remote_trash_vs_local_edit" => {
+            server.seed_file(
+                DriveFile::regular("f_note", "Notes.txt", ""),
+                b"v1-synced".to_vec(),
+            );
+            let mut a = DiskSyncClient::open(
+                &dir_a,
+                &db_a,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            let mut b = DiskSyncClient::open(
+                &dir_b,
+                &db_b,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            a.sync_once()?;
+            b.sync_once()?;
+
+            // Client B deletes -> remote trash; Client A edits locally.
+            fs::remove_file(dir_b.join("Notes.txt"))?;
+            b.sync_once()?;
+            fs::write(dir_a.join("Notes.txt"), b"preserved-local-edit")?;
+
+            let rep_a = a.sync_once()?;
+            let rep_b = b.sync_once()?;
+            let conflict = "Notes (conflict copy f_note).txt";
+            let ok = rep_a.conflicts_preserved == 1
+                && rep_b.downloads == 1
+                && fs::read(dir_a.join(conflict))? == b"preserved-local-edit"
+                && fs::read(dir_b.join(conflict))? == b"preserved-local-edit"
+                && a.sync_once()?.actions_planned == 0
+                && b.sync_once()?.actions_planned == 0;
+            Ok((
+                ok,
+                "remote trash vs local edit preserved on both disks".into(),
+            ))
+        }
+        "shared_drives_and_shortcut_cycles" => {
+            server.register_shared_drive(SharedDrive {
+                id: "sd_eng".into(),
+                name: "Engineering".into(),
+            });
+            server.seed_file(
+                DriveFile::regular("ws1", "Runbook", "")
+                    .with_mime_type(MIME_GOOGLE_DOC)
+                    .with_drive("sd_eng")
+                    .with_parent("sd_eng"),
+                b"runbook-v1".to_vec(),
+            );
+            server.seed_file(DriveFile::shortcut("sc1", "Loop1", "sc2", None), Vec::new());
+            server.seed_file(DriveFile::shortcut("sc2", "Loop2", "sc1", None), Vec::new());
+
+            let mut stub_client = DiskSyncClient::open(
+                &dir_a,
+                &db_a,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig::default(),
+            )?;
+            let mut export_client = DiskSyncClient::open(
+                &dir_b,
+                &db_b,
+                fast_parity_http(&server.base_url(), MIN_CHUNK_GRANULARITY)?,
+                SyncPlanConfig {
+                    tree_config: TreeConfig {
+                        workspace_policy: WorkspacePolicy::office_export(),
+                        ..TreeConfig::default()
+                    },
+                    ..SyncPlanConfig::default()
+                },
+            )?;
+            stub_client.sync_once()?;
+            export_client.sync_once()?;
+
+            let stub_ok = dir_a
+                .join("Shared Drives/Engineering/Runbook.gdoc")
+                .is_file();
+            let export_txt =
+                fs::read_to_string(dir_b.join("Shared Drives/Engineering/Runbook.docx"))?;
+            let sc_res: ShortcutResolution =
+                serde_json::from_str(&fs::read_to_string(dir_a.join("My Drive/Loop1"))?)?;
+            let cycle_ok =
+                matches!(sc_res, ShortcutResolution::Cycle { ref chain } if chain.len() == 3);
+            let tokens_ok = stub_client.db().get_page_token(Some("sd_eng"))?.is_some();
+
+            let ok = stub_ok && export_txt.contains("runbook-v1") && cycle_ok && tokens_ok;
+            Ok((
+                ok,
+                format!("stub_ok={stub_ok}, cycle_ok={cycle_ok}, sd_token={tokens_ok}"),
+            ))
+        }
+        other => Err(format!("unknown live_two_client_disk scenario: {other}").into()),
+    }
 }
 
 fn run_verify(strict: bool, live_oracle: bool) -> Result<(), Box<dyn std::error::Error>> {

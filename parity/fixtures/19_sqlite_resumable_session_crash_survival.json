@@ -1,0 +1,34 @@
+{
+  "kind": "sqlite_wal",
+  "page_tokens": {
+    "my_drive": "7"
+  },
+  "resumable_sessions": [
+    {
+      "session_uri": "http://127.0.0.1:41234/upload/session/sess_01",
+      "local_path": "/tmp/gdrive_client/archive.tar.zst",
+      "remote_name": "archive.tar.zst",
+      "parent_id": "dir_backups",
+      "mime_type": "application/octet-stream",
+      "total_size": 1048576,
+      "uploaded_bytes": 262144,
+      "md5_checksum": "d41d8cd98f00b204e9800998ecf8427e"
+    },
+    {
+      "session_uri": "http://127.0.0.1:41234/upload/session/sess_02",
+      "file_id": "f_existing_99",
+      "local_path": "/tmp/gdrive_client/dataset.parquet",
+      "remote_name": "dataset.parquet",
+      "drive_id": "sd_eng",
+      "mime_type": "application/octet-stream",
+      "total_size": 2097152,
+      "uploaded_bytes": 0,
+      "md5_checksum": "0cc175b9c0f1b6a831c399e269772661"
+    }
+  ],
+  "progress_updates": {
+    "http://127.0.0.1:41234/upload/session/sess_01": 524288,
+    "http://127.0.0.1:41234/upload/session/sess_02": 786432
+  },
+  "test_atomic_rollback": false
+}

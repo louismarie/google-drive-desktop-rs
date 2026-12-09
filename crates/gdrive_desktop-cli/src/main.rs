@@ -2,9 +2,10 @@
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
-    md5_hex, plan_sync_v3, ChangeListPage, DriveFile, DriveTree, MaterializedTree, RootMode,
-    SharedDrive, ShortcutResolution, SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot,
-    TreeConfig, WorkspacePolicy, MIME_OCTET_STREAM,
+    md5_hex, plan_sync_v3, ChangeListPage, DiskSyncClient, DriveFile, DriveHttpClient,
+    DriveHttpConfig, DriveTree, MaterializedTree, RootMode, SharedDrive, ShortcutResolution,
+    SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig, WorkspacePolicy,
+    MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,15 +57,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Synchronize a local directory against a mock Drive v3 remote directory
+    /// Synchronize a local directory against a mock directory OR a live Drive v3 HTTP endpoint
     Sync {
         /// Local sync root directory
         #[arg(long)]
         local: PathBuf,
-        /// Mock remote directory representing Drive storage
+        /// Mock remote directory representing Drive storage (offline directory mode)
+        #[arg(long, conflicts_with = "drive_url")]
+        mock_remote: Option<PathBuf>,
+        /// Live Google Drive API v3 base URL (e.g. https://www.googleapis.com or http://127.0.0.1:PORT)
+        #[arg(long, conflicts_with = "mock_remote")]
+        drive_url: Option<String>,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db` in live HTTP mode)
         #[arg(long)]
-        mock_remote: PathBuf,
-        /// Plan actions without modifying files on disk
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token for live HTTP mode
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Export Google Workspace files as Office/PDF extensions instead of .gdoc/.gsheet stubs
+        #[arg(long)]
+        export_office: bool,
+        /// Plan actions without modifying files on disk (mock-remote mode)
         #[arg(long)]
         dry_run: bool,
         /// Emit machine-readable JSON output
@@ -143,9 +156,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Sync {
             local,
             mock_remote,
+            drive_url,
+            db,
+            bearer_token,
+            export_office,
             dry_run,
             json,
-        }) => cmd_sync(&local, &mock_remote, dry_run, json),
+        }) => {
+            if let Some(url) = drive_url {
+                cmd_sync_http(
+                    &local,
+                    &url,
+                    db.as_deref(),
+                    bearer_token,
+                    export_office,
+                    json,
+                )
+            } else if let Some(remote) = mock_remote {
+                cmd_sync(&local, &remote, dry_run, json)
+            } else {
+                Err("specify either `--mock-remote <DIR>` or `--drive-url <URL>`".into())
+            }
+        }
         None => {
             println!(
                 "google-drive-desktop-rs v{} — use `plan`, `tree`, or `sync` (run `--help` for usage).",
@@ -276,6 +308,45 @@ struct RemoteScan {
 struct LocalScan {
     files: Vec<DriveFile>,
     id_to_rel: BTreeMap<String, String>,
+}
+
+fn cmd_sync_http(
+    local_dir: &Path,
+    drive_url: &str,
+    db_path: Option<&Path>,
+    bearer_token: Option<String>,
+    export_office: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+    http_cfg.access_token = bearer_token;
+    let http = DriveHttpClient::new(http_cfg)?;
+
+    let mut plan_cfg = SyncPlanConfig::default();
+    if export_office {
+        plan_cfg.tree_config.workspace_policy = WorkspacePolicy::office_export();
+    }
+
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut client = DiskSyncClient::open(local_dir, &resolved_db, http, plan_cfg)?;
+    let report = client.sync_once()?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Live HTTP sync completed (planned={}, executed={}, downloads={}, uploads={}, conflicts={}, pages={})",
+            report.actions_planned,
+            report.actions_executed,
+            report.downloads,
+            report.uploads,
+            report.conflicts_preserved,
+            report.pages_fetched
+        );
+    }
+    Ok(())
 }
 
 fn cmd_sync(

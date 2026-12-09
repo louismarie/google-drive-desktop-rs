@@ -1,0 +1,5 @@
+{
+  "kind": "http_download_md5",
+  "clean_content": "streaming-md5-verified-payload-for-atomic-rename",
+  "corrupt_content": "this-payload-gets-corrupted-in-flight"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "http_patch_ops",
+  "initial_name": "DraftSpec.md",
+  "renamed_to": "PublishedSpec.md",
+  "from_folder_id": "dir_inbox",
+  "to_folder_id": "dir_archive",
+  "trash_after_move": true
+}

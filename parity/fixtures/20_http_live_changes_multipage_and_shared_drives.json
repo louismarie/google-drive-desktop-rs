@@ -1,0 +1,19 @@
+{
+  "kind": "http_live_changes",
+  "shared_drives": [
+    { "id": "sd_eng", "name": "Engineering" },
+    { "id": "sd_ops", "name": "Operations" }
+  ],
+  "seeded_files": [
+    { "file": { "id": "f1", "name": "Alpha.txt" }, "content": "alpha" },
+    { "file": { "id": "f2", "name": "Beta.txt", "driveId": "sd_eng", "parents": ["sd_eng"] }, "content": "beta" },
+    { "file": { "id": "f3", "name": "Gamma.txt", "driveId": "sd_eng", "parents": ["sd_eng"] }, "content": "gamma" },
+    { "file": { "id": "f4", "name": "Delta.txt", "driveId": "sd_ops", "parents": ["sd_ops"] }, "content": "delta" },
+    { "file": { "id": "f5", "name": "Epsilon.txt" }, "content": "epsilon" }
+  ],
+  "forced_page_size": 2,
+  "expected_min_pages": 3,
+  "expected_total_changes": 5,
+  "shared_drive_filter": "sd_eng",
+  "expected_filtered_changes": 2
+}

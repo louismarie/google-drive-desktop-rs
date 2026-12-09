@@ -1,8 +1,8 @@
 use gdrive_desktop_core::{
-    plan_resumable_upload, sanitize_filename, ChangeListPage, DriveChange, DriveFile, DriveTree,
-    RootMode, SharedDrive, ShortcutResolution, SimOp, SyncPlanConfig, SyncSimulator, TreeConfig,
-    WorkspacePolicy, MIME_FOLDER, MIME_GOOGLE_DOC, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
-    MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY,
+    md5_hex, parse_range_next_offset, plan_resumable_upload, sanitize_filename, ChangeListPage,
+    DriveChange, DriveFile, DriveTree, Md5Hasher, RootMode, SharedDrive, ShortcutResolution, SimOp,
+    SyncPlanConfig, SyncSimulator, TreeConfig, WorkspacePolicy, MIME_FOLDER, MIME_GOOGLE_DOC,
+    MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -331,5 +331,39 @@ proptest! {
                 prop_assert_eq!(chunk.length % MIN_CHUNK_GRANULARITY, 0);
             }
         }
+    }
+
+    #[test]
+    fn fuzz_streaming_md5_equals_oneshot_for_arbitrary_splits(
+        data in prop::collection::vec(any::<u8>(), 0..2048),
+        split_points in prop::collection::vec(1usize..128, 1..24),
+    ) {
+        let expected = md5_hex(&data);
+        let mut hasher = Md5Hasher::new();
+        let mut pos = 0usize;
+        for step in split_points {
+            if pos >= data.len() {
+                break;
+            }
+            let end = (pos + step).min(data.len());
+            hasher.update(&data[pos..end]);
+            pos = end;
+        }
+        if pos < data.len() {
+            hasher.update(&data[pos..]);
+        }
+        prop_assert_eq!(hasher.finalize_hex(), expected);
+    }
+
+    #[test]
+    fn fuzz_range_header_parser_never_panics_and_roundtrips_valid_ranges(
+        last_byte in 0u64..(u64::MAX - 1),
+        garbage in ".*",
+    ) {
+        let valid = format!("bytes=0-{last_byte}");
+        let parsed = parse_range_next_offset(Some(&valid)).expect("valid Range header");
+        prop_assert_eq!(parsed, last_byte + 1);
+        // Arbitrary malformed input must never panic (only Ok or Err).
+        let _ = parse_range_next_offset(Some(&garbage));
     }
 }

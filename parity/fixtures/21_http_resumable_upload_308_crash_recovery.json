@@ -1,0 +1,8 @@
+{
+  "kind": "http_resumable_crash",
+  "file_name": "CrashSafeUpload.bin",
+  "payload_bytes": 614400,
+  "chunk_size": 262144,
+  "crash_after_chunks": 1,
+  "expected_min_308": 3
+}

@@ -1,12 +1,14 @@
 use gdrive_desktop_core::{
-    apply_workspace_extension, build_workspace_placeholder, conflict_copy_name,
-    disambiguate_local_names, md5_hex, plan_drive_sync, plan_resumable_upload, plan_sync_v3,
+    apply_workspace_extension, build_workspace_placeholder, compute_backoff_duration,
+    conflict_copy_name, disambiguate_local_names, is_retryable_status, md5_hex,
+    parse_range_next_offset, percent_encode, plan_drive_sync, plan_resumable_upload, plan_sync_v3,
     render_workspace_stub, sanitize_filename, BrokenShortcutReason, ChangeListPage, ConflictReason,
-    DriveChange, DriveFile, DriveItem, DriveTree, ExportFormat, GDriveError, RootMode, SharedDrive,
-    ShortcutResolution, SimOp, SyncAction, SyncPlanConfig, SyncSimulator, SyncSnapshot, TreeConfig,
-    WorkspaceKind, WorkspacePolicy, WorkspaceStub, DEFAULT_CHUNK_SIZE, MIME_GOOGLE_DOC,
+    DbItemRecord, DriveChange, DriveFile, DriveHttpClient, DriveHttpConfig, DriveItem, DriveTree,
+    ExportFormat, GDriveError, Md5Hasher, ResumableUploadSession, RootMode, SharedDrive,
+    ShortcutResolution, SimOp, SyncAction, SyncDb, SyncPlanConfig, SyncSimulator, SyncSnapshot,
+    TreeConfig, WorkspaceKind, WorkspacePolicy, WorkspaceStub, DEFAULT_CHUNK_SIZE, MIME_GOOGLE_DOC,
     MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
-    MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY,
+    MIME_OCTET_STREAM, MIME_SHORTCUT, MIN_CHUNK_GRANULARITY, MY_DRIVE_TOKEN_KEY,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1127,4 +1129,188 @@ fn test_folder_rename_propagates_to_descendant_materialized_paths() {
     .unwrap();
     let m2 = tree.materialize(&TreeConfig::default()).unwrap();
     assert_eq!(m2.entries["f1"].local_path, "NewDir/Doc.pdf");
+}
+
+#[test]
+fn test_streaming_md5_matches_oneshot_across_chunk_boundaries() {
+    let payload: Vec<u8> = (0..150_000).map(|i| ((i * 73 + 11) % 256) as u8).collect();
+    let expected = md5_hex(&payload);
+
+    let mut hasher = Md5Hasher::new();
+    let mut idx = 0usize;
+    let step_sizes = [1usize, 3, 7, 13, 63, 64, 65, 128, 1024, 4093];
+    let mut step_idx = 0usize;
+    while idx < payload.len() {
+        let step = step_sizes[step_idx % step_sizes.len()];
+        let end = (idx + step).min(payload.len());
+        hasher.update(&payload[idx..end]);
+        idx = end;
+        step_idx += 1;
+    }
+    assert_eq!(hasher.finalize_hex(), expected);
+}
+
+#[test]
+fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("sync.db");
+
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
+
+        db.set_page_token(None, "101").unwrap();
+        db.set_page_token(Some("sd_eng"), "502").unwrap();
+        db.set_page_token(Some("sd_fin"), "703").unwrap();
+
+        let item = DbItemRecord {
+            file_id: "f_doc_1".into(),
+            parent_id: Some("dir_1".into()),
+            drive_id: Some("sd_eng".into()),
+            remote_name: "Design".into(),
+            local_rel_path: Some("Shared Drives/Engineering/Design.gdoc".into()),
+            mime_type: MIME_GOOGLE_DOC.into(),
+            md5_checksum: None,
+            size: 0,
+            mtime_ns: 1_700_000_000,
+            trashed: false,
+            shortcut_target_id: None,
+            shortcut_target_mime: None,
+            placeholder_mode: Some("stub".into()),
+        };
+        let sc = DbItemRecord {
+            file_id: "sc_1".into(),
+            parent_id: None,
+            drive_id: None,
+            remote_name: "ShortcutToDesign".into(),
+            local_rel_path: Some("My Drive/ShortcutToDesign".into()),
+            mime_type: MIME_SHORTCUT.into(),
+            md5_checksum: None,
+            size: 0,
+            mtime_ns: 1_700_000_001,
+            trashed: false,
+            shortcut_target_id: Some("f_doc_1".into()),
+            shortcut_target_mime: Some(MIME_GOOGLE_DOC.into()),
+            placeholder_mode: None,
+        };
+        db.upsert_items_tx(&[item.clone(), sc.clone()]).unwrap();
+
+        // Atomic transaction with an invalid empty fileId MUST roll back completely.
+        let mut bad_tokens = BTreeMap::new();
+        bad_tokens.insert(MY_DRIVE_TOKEN_KEY.to_string(), "999".to_string());
+        let bad_item = DbItemRecord {
+            file_id: "   ".into(),
+            ..item.clone()
+        };
+        let err = db.commit_sync_state_tx(&[item, bad_item], &[], &bad_tokens);
+        assert!(matches!(err, Err(GDriveError::InvalidFileId(_))));
+    }
+
+    // Reopen database from disk to verify WAL persistence + rollback preserved prior committed state.
+    let db2 = SyncDb::open(&db_path).unwrap();
+    assert_eq!(db2.get_page_token(None).unwrap().as_deref(), Some("101"));
+    assert_eq!(
+        db2.get_page_token(Some("sd_eng")).unwrap().as_deref(),
+        Some("502")
+    );
+    assert_eq!(
+        db2.get_page_token(Some("sd_fin")).unwrap().as_deref(),
+        Some("703")
+    );
+    let items = db2.list_items().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].file_id, "f_doc_1");
+    assert_eq!(items[0].placeholder_mode.as_deref(), Some("stub"));
+    assert_eq!(items[1].shortcut_target_id.as_deref(), Some("f_doc_1"));
+}
+
+#[test]
+fn test_sqlite_resumable_upload_session_survives_reopen() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("uploads.db");
+    let session = ResumableUploadSession {
+        session_uri: "http://127.0.0.1:9999/upload/session/sess_42".into(),
+        file_id: None,
+        local_path: "/tmp/client_a/video.mp4".into(),
+        remote_name: "video.mp4".into(),
+        parent_id: Some("dir_media".into()),
+        drive_id: None,
+        mime_type: MIME_OCTET_STREAM.into(),
+        total_size: 1_048_576,
+        uploaded_bytes: 262_144,
+        md5_checksum: Some("abcdef0123456789".into()),
+    };
+
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        db.upsert_upload_session(&session).unwrap();
+        assert!(db
+            .update_upload_progress(&session.session_uri, 524_288)
+            .unwrap());
+    }
+
+    let mut reopened = SyncDb::open(&db_path).unwrap();
+    let loaded = reopened
+        .find_upload_session_by_local_path("/tmp/client_a/video.mp4")
+        .unwrap()
+        .expect("session survives crash/reopen");
+    assert_eq!(loaded.session_uri, session.session_uri);
+    assert_eq!(loaded.uploaded_bytes, 524_288);
+    assert_eq!(loaded.total_size, 1_048_576);
+    assert!(reopened
+        .delete_upload_session(&session.session_uri)
+        .unwrap());
+    assert!(reopened.list_upload_sessions().unwrap().is_empty());
+}
+
+#[test]
+fn test_http_helpers_range_retry_backoff_and_config_validation() {
+    assert_eq!(parse_range_next_offset(None).unwrap(), 0);
+    assert_eq!(
+        parse_range_next_offset(Some("bytes=0-262143")).unwrap(),
+        262_144
+    );
+    assert_eq!(parse_range_next_offset(Some("bytes=0-0")).unwrap(), 1);
+    assert!(parse_range_next_offset(Some("invalid-header")).is_err());
+
+    assert!(is_retryable_status(
+        403,
+        r#"{"reason":"userRateLimitExceeded"}"#
+    ));
+    assert!(is_retryable_status(
+        403,
+        r#"{"reason":"rateLimitExceeded"}"#
+    ));
+    assert!(!is_retryable_status(
+        403,
+        r#"{"reason":"insufficientFilePermissions"}"#
+    ));
+    assert!(is_retryable_status(429, ""));
+    assert!(is_retryable_status(500, ""));
+    assert!(is_retryable_status(503, ""));
+    assert!(!is_retryable_status(404, ""));
+
+    assert_eq!(compute_backoff_duration(0, 50, 1000, None).as_millis(), 50);
+    assert_eq!(compute_backoff_duration(1, 50, 1000, None).as_millis(), 100);
+    assert_eq!(compute_backoff_duration(2, 50, 1000, None).as_millis(), 200);
+    assert_eq!(
+        compute_backoff_duration(10, 50, 1000, None).as_millis(),
+        1000
+    );
+    assert_eq!(
+        compute_backoff_duration(0, 50, 5000, Some(2)).as_millis(),
+        2000
+    );
+
+    assert_eq!(
+        percent_encode("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "application%2Fvnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+
+    let mut bad_cfg = DriveHttpConfig::with_base_url("http://127.0.0.1:8080");
+    bad_cfg.chunk_size = 1000;
+    assert!(matches!(
+        DriveHttpClient::new(bad_cfg),
+        Err(GDriveError::InvalidChunkSize(1000))
+    ));
 }

@@ -1,0 +1,4 @@
+{
+  "kind": "live_two_client_disk",
+  "scenario": "remote_trash_vs_local_edit"
+}

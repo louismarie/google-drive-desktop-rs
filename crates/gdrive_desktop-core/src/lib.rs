@@ -13,17 +13,29 @@
 //! - Google Workspace virtual file placeholder & configurable export MIME policy.
 //! - Shared Drive isolation, shortcut graph resolution, and cycle breaking.
 //! - Three-way sync engine with zero silent data loss and crash-safe multi-client simulator.
+//! - Persistent SQLite WAL sync database + live Google Drive API v3 HTTP client with `308`
+//!   resumable uploads, streaming MD5 verification, and automatic rate-limit backoff.
 
 pub mod checksum;
+pub mod db;
 pub mod error;
+pub mod http_drive;
+pub mod live_sync;
 pub mod model;
 pub mod simulator;
 pub mod sync;
 pub mod tree;
 pub mod workspace;
 
-pub use checksum::{md5_digest, md5_hex};
+pub use checksum::{md5_digest, md5_hex, Md5Hasher};
+pub use db::{drive_token_key, DbItemRecord, ResumableUploadSession, SyncDb, MY_DRIVE_TOKEN_KEY};
 pub use error::GDriveError;
+pub use http_drive::{
+    compute_backoff_duration, hash_file_streaming, is_retryable_status, parse_range_next_offset,
+    percent_encode, write_bytes_atomically, ChangesFetchResult, DownloadedFile, DriveHttpClient,
+    DriveHttpConfig, FileMetadataPatch, ResumableStatus, UploadInitRequest,
+};
+pub use live_sync::{DiskSyncClient, LiveSyncReport};
 pub use model::{
     ChangeListPage, DriveChange, DriveFile, DriveItem, SharedDrive, ShortcutDetails, MIME_FOLDER,
     MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
