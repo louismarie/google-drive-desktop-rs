@@ -4090,3 +4090,658 @@ fn audit_log_secret_redaction_and_chain_anchor_truncation_unit() {
         }
     )));
 }
+
+// ============================================================================
+// Pass 12 Unit Tests: 5-Device Cross-OS Chaos Convergence & Storage Forensics
+// ============================================================================
+
+#[test]
+fn chaos5_seeded_multi_os_convergence_linearizability_and_audit_chains_unit() {
+    use gdrive_desktop_core::{run_seeded_five_device_chaos, ChaosScheduleConfig};
+
+    let cfg = ChaosScheduleConfig {
+        op_count: 80,
+        ..ChaosScheduleConfig::default()
+    };
+
+    for seed in [7u64, 42u64, 2026u64] {
+        let (_h1, r1) = run_seeded_five_device_chaos(seed, &cfg).unwrap();
+        let (_h2, r2) = run_seeded_five_device_chaos(seed, &cfg).unwrap();
+        assert_eq!(r1, r2, "seed {seed} must be bit-for-bit deterministic");
+        assert!(r1.converged, "seed {seed} failed convergence: {r1:?}");
+        assert!(!r1.rename_ping_pong_detected);
+        assert_eq!(r1.quiescent_actions_emitted, 0);
+        assert!(r1.all_writable_hashes_identical);
+        assert!(r1.readonly_viewer_hashes_identical);
+        assert!(r1.all_trees_bijective);
+        assert!(r1.stream_pinned_invariants_ok);
+        assert!(r1.zero_silent_data_loss);
+        assert!(r1.missing_protected_hashes.is_empty());
+        assert!(r1.missing_readonly_draft_hashes.is_empty());
+        assert!(r1.all_audit_chains_valid);
+        assert!(r1.linearizability.linearizable);
+        assert_eq!(r1.linearizability.unauthorized_readonly_commits, 0);
+        assert_eq!(r1.devices.len(), 5);
+        for dev in r1.devices.values() {
+            assert!(dev.audit_chain_valid);
+            assert!(dev.bijective_tree);
+        }
+    }
+}
+
+#[test]
+fn chaos5_semantic_json_csv_markdown_merge_and_readonly_viewer_preservation_unit() {
+    use gdrive_desktop_core::{ChaosOp, DriveFile, MultiDeviceChaosHarness};
+
+    let mut h = MultiDeviceChaosHarness::default_five_devices("sd_team", "TeamEng").unwrap();
+    let mut sd_dir = DriveFile::folder("d_sd", "Docs");
+    sd_dir.drive_id = Some("sd_team".into());
+    sd_dir.parents = vec!["sd_team".into()];
+    h.seed_server_file(sd_dir, Vec::new());
+
+    let mut cfg_file = DriveFile::regular("f_json", "settings.json", "")
+        .with_mime_type("application/json")
+        .with_parent("d_sd");
+    cfg_file.drive_id = Some("sd_team".into());
+    h.seed_server_file(cfg_file, br#"{"base":"ok"}"#.to_vec());
+
+    let mut csv_file = DriveFile::regular("f_csv", "metrics.csv", "")
+        .with_mime_type("text/csv")
+        .with_parent("d_sd");
+    csv_file.drive_id = Some("sd_team".into());
+    h.seed_server_file(csv_file, b"id,val\nr1,10\nr2,20\n".to_vec());
+
+    let mut md_file = DriveFile::regular("f_md", "notes.md", "")
+        .with_mime_type("text/markdown")
+        .with_parent("d_sd");
+    md_file.drive_id = Some("sd_team".into());
+    h.seed_server_file(md_file, b"# Title\nsection-a\nspacer\nsection-b\n".to_vec());
+
+    h.initial_sync_all().unwrap();
+
+    // Concurrent disjoint edits across macOS NFD, Windows NTFS, Linux UTF-8 + read-only viewer attempt!
+    h.apply_op(&ChaosOp::EditJsonKey {
+        device_id: "macos_nfd".into(),
+        file_id: "f_json".into(),
+        key: "mac".into(),
+        value: "nfd".into(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::EditJsonKey {
+        device_id: "windows_ntfs".into(),
+        file_id: "f_json".into(),
+        key: "win".into(),
+        value: "ntfs".into(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::EditCsvRow {
+        device_id: "macos_nfd".into(),
+        file_id: "f_csv".into(),
+        row_key: "r1".into(),
+        column_index: 1,
+        new_value: "11".into(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::EditCsvRow {
+        device_id: "linux_utf8".into(),
+        file_id: "f_csv".into(),
+        row_key: "r2".into(),
+        column_index: 1,
+        new_value: "22".into(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::EditMarkdownLine {
+        device_id: "windows_ntfs".into(),
+        file_id: "f_md".into(),
+        line_index: 1,
+        new_line: "section-a-win".into(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::EditMarkdownLine {
+        device_id: "stream_pinned".into(),
+        file_id: "f_md".into(),
+        line_index: 3,
+        new_line: "section-b-stream".into(),
+    })
+    .unwrap();
+    // Read-only viewer attempts unauthorized create & edit inside sd_team.
+    h.apply_op(&ChaosOp::CreateFile {
+        device_id: "readonly_viewer".into(),
+        file_id: "f_ro_new".into(),
+        name: "Unauthorized.txt".into(),
+        parent_id: Some("d_sd".into()),
+        drive_id: Some("sd_team".into()),
+        mime_type: "text/plain".into(),
+        content: b"my-local-draft-must-survive".to_vec(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::EditFile {
+        device_id: "readonly_viewer".into(),
+        file_id: "f_json".into(),
+        new_content: br#"{"hacked":true}"#.to_vec(),
+    })
+    .unwrap();
+
+    let report = h.verify_convergence(12).unwrap();
+    assert!(report.converged);
+    assert!(report.total_semantic_merges >= 3);
+    assert_eq!(report.total_conflict_copies, 0);
+    assert!(report.total_acl_denials >= 2);
+    assert!(report.zero_silent_data_loss);
+    assert!(report.linearizability.linearizable);
+    assert_eq!(report.linearizability.unauthorized_readonly_commits, 0);
+    assert!(!h.server.files.contains_key("f_ro_new"));
+
+    let merged_json: serde_json::Value =
+        serde_json::from_slice(&h.server.files["f_json"].content).unwrap();
+    assert_eq!(merged_json["base"], "ok");
+    assert_eq!(merged_json["mac"], "nfd");
+    assert_eq!(merged_json["win"], "ntfs");
+
+    let merged_csv = String::from_utf8(h.server.files["f_csv"].content.clone()).unwrap();
+    assert!(merged_csv.contains("r1,11"));
+    assert!(merged_csv.contains("r2,22"));
+
+    let merged_md = String::from_utf8(h.server.files["f_md"].content.clone()).unwrap();
+    assert!(merged_md.contains("section-a-win"));
+    assert!(merged_md.contains("section-b-stream"));
+
+    // Read-only viewer preserved both local drafts!
+    assert_eq!(
+        report.devices["readonly_viewer"].preserved_local_copy_count,
+        2
+    );
+}
+
+#[test]
+fn chaos5_macos_nfd_windows_case_collision_zero_pingpong_unit() {
+    use gdrive_desktop_core::{ChaosOp, DriveFile, MultiDeviceChaosHarness};
+
+    let mut h = MultiDeviceChaosHarness::default_five_devices("sd_team", "TeamEng").unwrap();
+    h.seed_server_file(DriveFile::folder("d_root", "Unicode"), Vec::new());
+    h.initial_sync_all().unwrap();
+
+    // Linux creates NFC "café.txt" & "Report.txt"; macOS creates NFD "cafe\u{0301}.txt" & "report.txt".
+    h.apply_op(&ChaosOp::CreateFile {
+        device_id: "linux_utf8".into(),
+        file_id: "f_nfc".into(),
+        name: "caf\u{00e9}.txt".into(),
+        parent_id: Some("d_root".into()),
+        drive_id: None,
+        mime_type: "text/plain".into(),
+        content: b"linux-nfc-body".to_vec(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::CreateFile {
+        device_id: "macos_nfd".into(),
+        file_id: "f_nfd".into(),
+        name: "cafe\u{0301}.txt".into(),
+        parent_id: Some("d_root".into()),
+        drive_id: None,
+        mime_type: "text/plain".into(),
+        content: b"macos-nfd-body".to_vec(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::CreateFile {
+        device_id: "linux_utf8".into(),
+        file_id: "f_upper".into(),
+        name: "Report.txt".into(),
+        parent_id: Some("d_root".into()),
+        drive_id: None,
+        mime_type: "text/plain".into(),
+        content: b"upper-case-report".to_vec(),
+    })
+    .unwrap();
+    h.apply_op(&ChaosOp::CreateFile {
+        device_id: "windows_ntfs".into(),
+        file_id: "f_lower".into(),
+        name: "report.txt".into(),
+        parent_id: Some("d_root".into()),
+        drive_id: None,
+        mime_type: "text/plain".into(),
+        content: b"lower-case-report".to_vec(),
+    })
+    .unwrap();
+    // Inject mid-sync drop on macOS before baseline commit.
+    h.apply_op(&ChaosOp::SyncDevice {
+        device_id: "macos_nfd".into(),
+        drop_after_actions: Some(1),
+    })
+    .unwrap();
+
+    let report = h.verify_convergence(12).unwrap();
+    assert!(report.converged);
+    assert!(!report.rename_ping_pong_detected);
+    assert_eq!(report.quiescent_actions_emitted, 0);
+    assert!(report.all_trees_bijective);
+    assert!(report.zero_silent_data_loss);
+    assert!(report.total_network_drops_recovered >= 1);
+    assert!(report.server_unicode_collisions_disambiguated >= 1);
+}
+
+#[test]
+fn forensics_recursive_folders_top_n_and_exact_md5_sha256_duplicates_unit() {
+    use gdrive_desktop_core::{
+        analyze_storage_forensics, DbItemRecord, DriveFile, ForensicsOptions, SharedDrive, SyncDb,
+    };
+
+    let mut db = SyncDb::open_in_memory().unwrap();
+    db.upsert_shared_drive(&SharedDrive::new("sd_eng", "Engineering"))
+        .unwrap();
+
+    let items = vec![
+        DbItemRecord::from_drive_file(
+            &DriveFile::folder("d1", "A"),
+            Some("My Drive/A".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::folder("d2", "B").with_parent("d1"),
+            Some("My Drive/A/B".into()),
+            0,
+            None,
+        ),
+        // Exact MD5 3-way duplicate (1000 bytes each => 2000 reclaimable).
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f1", "orig.bin", "md5_aaa").with_size(1_000),
+            Some("My Drive/A/orig.bin".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f2", "copy1.bin", "md5_aaa").with_size(1_000),
+            Some("My Drive/A/B/copy1.bin".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f3", "copy2.bin", "md5_aaa").with_size(1_000),
+            Some("Shared Drives/Engineering/copy2.bin".into()),
+            0,
+            None,
+        ),
+        // Synthetic MD5 collision with DIFFERENT SHA-256 -> MUST NOT be grouped as duplicates!
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("fc1", "col1.bin", "md5_col")
+                .with_sha256("1".repeat(64))
+                .with_size(500),
+            Some("My Drive/A/col1.bin".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("fc2", "col2.bin", "md5_col")
+                .with_sha256("2".repeat(64))
+                .with_size(500),
+            Some("My Drive/A/col2.bin".into()),
+            0,
+            None,
+        ),
+        // Largest single unique file (5000 bytes).
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("fbig", "huge.iso", "md5_big").with_size(5_000),
+            Some("My Drive/A/B/huge.iso".into()),
+            0,
+            None,
+        ),
+    ];
+    db.upsert_items_tx(&items).unwrap();
+
+    let report = analyze_storage_forensics(&db, None, &ForensicsOptions::default()).unwrap();
+    assert_eq!(report.total_files, 6);
+    assert_eq!(report.total_folders, 2);
+    assert_eq!(report.total_logical_bytes, 9_000);
+    assert_eq!(report.largest_files[0].file_id, "fbig");
+    assert_eq!(report.largest_files[0].size_bytes, 5_000);
+
+    // Check recursive folder size for "My Drive/A": orig(1000) + copy1(1000) + col1(500) + col2(500) + huge(5000) = 8000.
+    let dir_a = report
+        .top_folders
+        .iter()
+        .find(|f| f.folder_path == "My Drive/A")
+        .unwrap();
+    assert_eq!(dir_a.recursive_bytes, 8_000);
+    assert_eq!(dir_a.direct_bytes, 2_000);
+
+    // Only the 3-way `md5_aaa` cluster is an exact duplicate (synthetic collision guarded!).
+    assert_eq!(report.exact_duplicate_cluster_count, 1);
+    assert_eq!(report.exact_duplicate_file_count, 3);
+    assert_eq!(report.exact_duplicate_reclaimable_bytes, 2_000);
+    assert_eq!(report.exact_duplicate_clusters[0].keeper_file_id, "f1");
+}
+
+#[test]
+fn forensics_fastcdc_near_duplicate_clusters_and_threshold_unit() {
+    use gdrive_desktop_core::{
+        analyze_storage_forensics, CdcChunkStore, DbItemRecord, DriveFile, FastCdcConfig,
+        ForensicsOptions, SyncDb,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = FastCdcConfig::compact();
+    let mut cdc = CdcChunkStore::open(tmp.path(), cfg).unwrap();
+
+    // Deterministic 160 KiB base payload + edited v2 (+2 KiB inserted in middle).
+    let mut base = Vec::with_capacity(160 * 1024);
+    let mut s = 0x1234_5678_9abc_def0u64;
+    while base.len() < 160 * 1024 {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^= z >> 31;
+        base.extend_from_slice(&z.to_le_bytes());
+    }
+    let mut v2 = Vec::with_capacity(base.len() + 2048);
+    v2.extend_from_slice(&base[..80 * 1024]);
+    v2.extend_from_slice(&[0xAAu8; 2048]);
+    v2.extend_from_slice(&base[80 * 1024..]);
+
+    let mut unrelated = Vec::with_capacity(64 * 1024);
+    let mut s2 = 0xfedc_ba98_7654_3210u64;
+    while unrelated.len() < 64 * 1024 {
+        s2 = s2.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s2;
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        unrelated.extend_from_slice(&z.to_le_bytes());
+    }
+
+    cdc.put_file("f_v1", &base).unwrap();
+    cdc.put_file("f_v2", &v2).unwrap();
+    cdc.put_file("f_exact", &base).unwrap();
+    cdc.put_file("f_other", &unrelated).unwrap();
+
+    let mut db = SyncDb::open_in_memory().unwrap();
+    db.upsert_items_tx(&[
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_v1", "dataset_v1.bin", md5_hex(&base))
+                .with_size(base.len() as u64),
+            Some("My Drive/Data/dataset_v1.bin".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_v2", "dataset_v2.bin", md5_hex(&v2)).with_size(v2.len() as u64),
+            Some("My Drive/Data/dataset_v2.bin".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_exact", "dataset_copy.bin", md5_hex(&base))
+                .with_size(base.len() as u64),
+            Some("My Drive/Backup/dataset_copy.bin".into()),
+            0,
+            None,
+        ),
+        DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_other", "other.bin", md5_hex(&unrelated))
+                .with_size(unrelated.len() as u64),
+            Some("My Drive/Data/other.bin".into()),
+            0,
+            None,
+        ),
+    ])
+    .unwrap();
+
+    let report = analyze_storage_forensics(&db, Some(&cdc), &ForensicsOptions::default()).unwrap();
+    assert_eq!(report.exact_duplicate_cluster_count, 1);
+    assert_eq!(report.near_duplicate_cluster_count, 1);
+    let nc = &report.near_duplicate_clusters[0];
+    assert!(
+        nc.jaccard_overlap_bps >= 7_500 && nc.max_containment_bps >= 8_500,
+        "unexpected FastCDC overlap: jaccard={} containment={}",
+        nc.jaccard_overlap_bps,
+        nc.max_containment_bps
+    );
+    assert!(nc.reclaimable_delta_bytes > 100_000);
+    assert!(!nc.members.iter().any(|m| m.file_id == "f_other"));
+}
+
+#[test]
+fn forensics_stale_orphan_conflicts_dedup_reclaim_plan_and_csv_safety_unit() {
+    use gdrive_desktop_core::{
+        analyze_storage_forensics, is_rendered_csv_cell_formula_safe, render_reclaim_plan_csv,
+        ConflictRecord, DbItemRecord, DriveFile, ForensicsOptions, OrphanConflictReason, SyncDb,
+    };
+
+    let mut db = SyncDb::open_in_memory().unwrap();
+    let now_epoch = 1_796_860_800i64; // 2026-12-10T00:00:00Z
+    let old_iso = "2026-01-01T00:00:00Z";
+    let recent_iso = "2026-12-01T00:00:00Z";
+
+    // File 1: Canonical recent active file.
+    let f_canon = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_canon", "Plan.pdf", "md5_plan")
+            .with_size(10_000)
+            .with_modified_time(recent_iso),
+        Some("My Drive/Plan.pdf".into()),
+        0,
+        None,
+    );
+    // File 2: SIMULTANEOUSLY an exact duplicate of f_canon, stale (>90 days), AND an orphaned `.conflict` copy!
+    let f_triple = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_triple", "=Plan.pdf.conflict", "md5_plan")
+            .with_size(10_000)
+            .with_modified_time(old_iso),
+        Some("My Drive/=Plan.pdf.conflict".into()),
+        0,
+        None,
+    );
+    // File 3: Untracked orphan conflict copy with unique bytes (4000 bytes).
+    let f_untracked = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_untracked", "Notes (conflict copy f9).md", "md5_uniq_c")
+            .with_size(4_000)
+            .with_modified_time(recent_iso),
+        Some("My Drive/Notes (conflict copy f9).md".into()),
+        0,
+        None,
+    );
+    // File 4: Old mtime, BUT recently accessed -> must NOT be flagged stale!
+    let mut f_touched = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_touched", "Archive.zip", "md5_arch")
+            .with_size(7_000)
+            .with_modified_time(old_iso),
+        Some("My Drive/Archive.zip".into()),
+        0,
+        None,
+    );
+    f_touched.last_accessed_ns = (now_epoch - 5 * 86_400) * 1_000_000_000;
+
+    // File 5: Truly stale unique file (3000 bytes).
+    let f_stale = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_stale", "+OldDump.bin", "md5_old")
+            .with_size(3_000)
+            .with_modified_time(old_iso),
+        Some("My Drive/+OldDump.bin".into()),
+        0,
+        None,
+    );
+    // File 6: Resolved conflict leftover tracked in `conflicts` table (2000 bytes).
+    let f_resolved = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_resolved", "Spec.conflict.md", "md5_res")
+            .with_size(2_000)
+            .with_modified_time(recent_iso),
+        Some("My Drive/Spec.conflict.md".into()),
+        0,
+        None,
+    );
+
+    db.upsert_items_tx(&[
+        f_canon,
+        f_triple,
+        f_untracked,
+        f_touched,
+        f_stale,
+        f_resolved,
+    ])
+    .unwrap();
+    db.upsert_conflict(&ConflictRecord {
+        conflict_id: "c_res".into(),
+        file_id: "f_canon".into(),
+        conflict_copy_file_id: Some("f_resolved".into()),
+        original_name: "Spec.md".into(),
+        local_rel_path: "My Drive/Spec.md".into(),
+        conflict_copy_rel_path: "My Drive/Spec.conflict.md".into(),
+        reason: "edit_edit".into(),
+        local_md5: Some("md5_res".into()),
+        remote_md5: Some("md5_plan".into()),
+        detected_at_ns: 1,
+        resolved: true,
+        resolution_strategy: Some("keep-remote".into()),
+        resolved_at_ns: Some(2),
+    })
+    .unwrap();
+
+    let opts = ForensicsOptions {
+        stale_days: Some(90),
+        now_epoch_secs: Some(now_epoch),
+        ..ForensicsOptions::default()
+    };
+    let report = analyze_storage_forensics(&db, None, &opts).unwrap();
+
+    // f_touched excluded from stale because last_accessed_ns is 5 days ago!
+    assert_eq!(report.stale_file_count, 2); // f_triple + f_stale
+    assert_eq!(report.stale_total_bytes, 13_000);
+    assert_eq!(report.orphan_conflict_count, 3);
+    assert!(report.orphan_conflicts.iter().any(|c| {
+        c.file_id == "f_triple" && c.reason == OrphanConflictReason::IdenticalToCanonical
+    }));
+    assert!(report.orphan_conflicts.iter().any(|c| {
+        c.file_id == "f_resolved" && c.reason == OrphanConflictReason::ResolvedConflictLeftover
+    }));
+
+    // Zero double-counting check: f_triple (10_000) + f_untracked (4_000) + f_resolved (2_000) + f_stale (3_000) = 19_000!
+    let plan = report.reclaim_plan.as_ref().unwrap();
+    assert_eq!(plan.total_reclaimable_bytes, 19_000);
+    assert_eq!(plan.safe_auto_reclaim_bytes, 12_000); // f_triple (10_000) + f_resolved (2_000)
+    let triple_act = plan
+        .actions
+        .iter()
+        .find(|a| a.file_id == "f_triple")
+        .unwrap();
+    assert!(triple_act.tags.contains(&"exact_duplicate".to_string()));
+    assert!(triple_act.tags.contains(&"orphan_conflict".to_string()));
+    assert!(triple_act.tags.contains(&"stale".to_string()));
+
+    // CSV formula-injection neutralization check!
+    let csv = render_reclaim_plan_csv(plan);
+    assert!(csv.contains("\"'+OldDump.bin\"") || csv.contains("My Drive/+OldDump.bin"));
+    for line in csv.lines().skip(1) {
+        for cell in line.split(',') {
+            assert!(
+                is_rendered_csv_cell_formula_safe(cell),
+                "unsafe cell in reclaim CSV: {cell}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forensics_scale_100k_sqlite_scan_speed_unit() {
+    use gdrive_desktop_core::{analyze_storage_forensics, ForensicsOptions, SyncDb, MIME_FOLDER};
+    use rusqlite::{params, Connection};
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("scale_100k.db");
+    {
+        let _db = SyncDb::open(&db_path).unwrap();
+    }
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO items (
+                    file_id, parent_id, drive_id, remote_name, local_rel_path,
+                    mime_type, md5_checksum, size, mtime_ns, modified_time,
+                    trashed, residency, last_accessed_ns, cached_bytes, locally_dirty
+                 ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, 0, ?8, 0, 'cached', 0, ?7, 0)",
+            )
+            .unwrap();
+        for d in 0..1_000usize {
+            let name = format!("Folder_{d:04}");
+            let path = format!("My Drive/Group_{:02}/{name}", d % 20);
+            stmt.execute(params![
+                format!("dir_{d:04}"),
+                Option::<String>::None,
+                name,
+                path,
+                MIME_FOLDER,
+                Option::<String>::None,
+                0i64,
+                "2026-11-01T00:00:00Z"
+            ])
+            .unwrap();
+        }
+        for i in 0..99_000usize {
+            let d = i % 1_000;
+            let (name, md5, size, mtime) = if (1..=1_000).contains(&i) {
+                let p = (i - 1) / 2;
+                (
+                    format!("dup_{i:04}.bin"),
+                    format!("md5_p_{p:04}"),
+                    100_000i64,
+                    "2026-12-01T00:00:00Z",
+                )
+            } else if (1_001..=11_000).contains(&i) {
+                (
+                    format!("stale_{i:06}.dat"),
+                    format!("md5_u_{i:06}"),
+                    2_048i64,
+                    "2025-01-15T00:00:00Z",
+                )
+            } else {
+                (
+                    format!("file_{i:06}.bin"),
+                    format!("md5_u_{i:06}"),
+                    4_096i64 + (i as i64 % 512),
+                    "2026-11-20T00:00:00Z",
+                )
+            };
+            let path = format!("My Drive/Group_{:02}/Folder_{d:04}/{name}", d % 20);
+            stmt.execute(params![
+                format!("f_{i:06}"),
+                Some(format!("dir_{d:04}")),
+                name,
+                path,
+                "application/octet-stream",
+                Some(md5),
+                size,
+                mtime
+            ])
+            .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let db = SyncDb::open(&db_path).unwrap();
+    let opts = ForensicsOptions {
+        top_n: 20,
+        include_duplicates: true,
+        include_near_duplicates: false,
+        stale_days: Some(90),
+        include_conflicts: true,
+        build_reclaim_plan: true,
+        now_epoch_secs: Some(1_796_860_800),
+        ..ForensicsOptions::default()
+    };
+    let _warm = analyze_storage_forensics(&db, None, &opts).unwrap();
+    let mut best_ms = f64::MAX;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let rep = analyze_storage_forensics(&db, None, &opts).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if ms < best_ms {
+            best_ms = ms;
+        }
+        assert_eq!(rep.total_items_scanned, 100_000);
+        assert_eq!(rep.exact_duplicate_cluster_count, 500);
+        assert_eq!(rep.stale_file_count, 10_000);
+    }
+    eprintln!("100k forensics best scan time: {best_ms:.2} ms");
+}

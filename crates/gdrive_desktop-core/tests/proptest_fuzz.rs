@@ -2760,4 +2760,320 @@ proptest! {
         let csv = export_audit_entries(&[entry], AuditExportFormat::Csv).unwrap();
         prop_assert!(csv.starts_with("seq,timestamp,actor,action,path,content_hash,detail,prev_hash,entry_hash\n"));
     }
+
+    // ========================================================================
+    // Pass 12 Proptest Suites: 5-Device Chaos Convergence & Storage Forensics
+    // ========================================================================
+
+    #[test]
+    fn prop_chaos5_random_seed_converges_linearizable_zero_loss_valid_audit(
+        seed in any::<u64>(),
+        op_count in 8usize..18usize,
+        part_pct in 0u8..35u8,
+        ro_pct in 5u8..30u8,
+    ) {
+        use gdrive_desktop_core::{run_seeded_five_device_chaos, ChaosScheduleConfig};
+
+        let cfg = ChaosScheduleConfig {
+            op_count,
+            partition_probability_pct: part_pct,
+            midsync_drop_probability_pct: 20,
+            readonly_attempt_probability_pct: ro_pct,
+            semantic_edit_probability_pct: 25,
+            unicode_rename_probability_pct: 15,
+            max_convergence_rounds: 24,
+            ..ChaosScheduleConfig::default()
+        };
+        let (_h, report) = run_seeded_five_device_chaos(seed, &cfg).unwrap();
+        prop_assert!(report.converged, "seed={seed} failed convergence");
+        prop_assert!(!report.rename_ping_pong_detected);
+        prop_assert_eq!(report.quiescent_actions_emitted, 0);
+        prop_assert!(report.all_writable_hashes_identical);
+        prop_assert!(report.readonly_viewer_hashes_identical);
+        prop_assert!(report.all_trees_bijective);
+        prop_assert!(report.stream_pinned_invariants_ok);
+        prop_assert!(report.zero_silent_data_loss);
+        prop_assert!(report.all_audit_chains_valid);
+        prop_assert!(report.linearizability.linearizable);
+        prop_assert_eq!(report.linearizability.unauthorized_readonly_commits, 0);
+    }
+
+    #[test]
+    fn prop_chaos5_unicode_nfd_and_case_renames_zero_pingpong(
+        variant_a in 0usize..6usize,
+        variant_b in 0usize..6usize,
+        payload_a in prop::collection::vec(any::<u8>(), 1..64),
+        payload_b in prop::collection::vec(any::<u8>(), 1..64),
+    ) {
+        use gdrive_desktop_core::{ChaosOp, DriveFile, MultiDeviceChaosHarness};
+
+        let names = [
+            "caf\u{00e9}.txt",
+            "cafe\u{0301}.txt",
+            "Report.txt",
+            "report.txt",
+            "vi\u{1ec7}t.md",
+            "vie\u{0302}\u{0323}t.md",
+        ];
+        let mut h = MultiDeviceChaosHarness::default_five_devices("sd_team", "TeamEng").unwrap();
+        h.seed_server_file(DriveFile::folder("d_u", "U"), Vec::new());
+        h.initial_sync_all().unwrap();
+
+        h.apply_op(&ChaosOp::CreateFile {
+            device_id: "macos_nfd".into(),
+            file_id: "fa".into(),
+            name: names[variant_a].into(),
+            parent_id: Some("d_u".into()),
+            drive_id: None,
+            mime_type: "text/plain".into(),
+            content: payload_a,
+        })
+        .unwrap();
+        h.apply_op(&ChaosOp::CreateFile {
+            device_id: "windows_ntfs".into(),
+            file_id: "fb".into(),
+            name: names[variant_b].into(),
+            parent_id: Some("d_u".into()),
+            drive_id: None,
+            mime_type: "text/plain".into(),
+            content: payload_b,
+        })
+        .unwrap();
+
+        let rep = h.verify_convergence(10).unwrap();
+        prop_assert!(rep.converged);
+        prop_assert!(!rep.rename_ping_pong_detected);
+        prop_assert_eq!(rep.quiescent_actions_emitted, 0);
+        prop_assert!(rep.all_trees_bijective);
+        prop_assert!(rep.zero_silent_data_loss);
+        prop_assert!(rep.all_audit_chains_valid);
+    }
+
+    #[test]
+    fn prop_forensics_exact_duplicate_reclaimable_bytes_exact_and_no_double_count(
+        specs in prop::collection::vec((1u64..50_000u64, 0u8..6u8, any::<bool>()), 1..25),
+    ) {
+        use gdrive_desktop_core::{
+            analyze_storage_forensics, DbItemRecord, DriveFile, ForensicsOptions, SyncDb,
+        };
+        use std::collections::BTreeMap;
+
+        let mut db = SyncDb::open_in_memory().unwrap();
+        let mut expected_total = 0u64;
+        let mut by_key: BTreeMap<(u64, String), usize> = BTreeMap::new();
+        let mut items = Vec::with_capacity(specs.len());
+
+        for (i, (size, digest_bucket, is_conflict)) in specs.iter().enumerate() {
+            let md5 = format!("md5_{digest_bucket:02}");
+            let name = if *is_conflict {
+                format!("doc_{i}.txt.conflict")
+            } else {
+                format!("doc_{i}.txt")
+            };
+            expected_total = expected_total.saturating_add(*size);
+            *by_key.entry((*size, md5.clone())).or_insert(0) += 1;
+            items.push(DbItemRecord::from_drive_file(
+                &DriveFile::regular(format!("f_{i:03}"), &name, md5)
+                    .with_size(*size)
+                    .with_modified_time("2025-01-01T00:00:00Z"),
+                Some(format!("My Drive/Sub/{name}")),
+                0,
+                None,
+            ));
+        }
+        db.upsert_items_tx(&items).unwrap();
+
+        let expected_dup_reclaim: u64 = by_key
+            .iter()
+            .filter(|(_, &cnt)| cnt >= 2)
+            .map(|((sz, _), &cnt)| sz.saturating_mul((cnt - 1) as u64))
+            .sum();
+
+        let opts = ForensicsOptions {
+            stale_days: Some(90),
+            now_epoch_secs: Some(1_796_860_800),
+            ..ForensicsOptions::default()
+        };
+        let rep = analyze_storage_forensics(&db, None, &opts).unwrap();
+        prop_assert_eq!(rep.total_logical_bytes, expected_total);
+        prop_assert_eq!(rep.exact_duplicate_reclaimable_bytes, expected_dup_reclaim);
+        for c in &rep.exact_duplicate_clusters {
+            prop_assert_eq!(c.members.iter().filter(|m| m.is_keeper).count(), 1);
+            prop_assert_eq!(
+                c.reclaimable_bytes,
+                c.file_size_bytes.saturating_mul((c.file_count - 1) as u64)
+            );
+        }
+        let plan = rep.reclaim_plan.as_ref().unwrap();
+        // Zero double-counting invariant: reclaimable bytes NEVER exceed total logical bytes!
+        prop_assert!(plan.total_reclaimable_bytes <= expected_total);
+        prop_assert!(plan.safe_auto_reclaim_bytes <= plan.total_reclaimable_bytes);
+    }
+
+    #[test]
+    fn prop_forensics_stale_cutoff_monotonicity(
+        ages_days in prop::collection::vec(0u64..400u64, 1..20),
+        d1 in 1u64..200u64,
+        delta in 0u64..200u64,
+    ) {
+        use gdrive_desktop_core::{
+            analyze_storage_forensics, format_utc_iso8601, DbItemRecord, DriveFile,
+            ForensicsOptions, SyncDb,
+        };
+
+        let now = 1_796_860_800i64;
+        let mut db = SyncDb::open_in_memory().unwrap();
+        let items: Vec<DbItemRecord> = ages_days
+            .iter()
+            .enumerate()
+            .map(|(i, &age)| {
+                let ts = now - (age as i64) * 86_400;
+                DbItemRecord::from_drive_file(
+                    &DriveFile::regular(format!("f_{i}"), format!("f_{i}.bin"), format!("m{i}"))
+                        .with_size(1_000 + (i as u64) * 100)
+                        .with_modified_time(format_utc_iso8601(ts)),
+                    Some(format!("My Drive/f_{i}.bin")),
+                    0,
+                    None,
+                )
+            })
+            .collect();
+        db.upsert_items_tx(&items).unwrap();
+
+        let r_small = analyze_storage_forensics(
+            &db,
+            None,
+            &ForensicsOptions {
+                stale_days: Some(d1),
+                now_epoch_secs: Some(now),
+                include_duplicates: false,
+                include_conflicts: false,
+                build_reclaim_plan: false,
+                ..ForensicsOptions::default()
+            },
+        )
+        .unwrap();
+        let r_large = analyze_storage_forensics(
+            &db,
+            None,
+            &ForensicsOptions {
+                stale_days: Some(d1 + delta),
+                now_epoch_secs: Some(now),
+                include_duplicates: false,
+                include_conflicts: false,
+                build_reclaim_plan: false,
+                ..ForensicsOptions::default()
+            },
+        )
+        .unwrap();
+        prop_assert!(r_large.stale_file_count <= r_small.stale_file_count);
+        prop_assert!(r_large.stale_total_bytes <= r_small.stale_total_bytes);
+    }
+
+    #[test]
+    fn prop_forensics_fastcdc_near_duplicate_bounds_and_order_invariance(
+        seed in any::<u64>(),
+        insert_offset_pct in 10usize..90usize,
+    ) {
+        use gdrive_desktop_core::{
+            analyze_fastcdc_near_duplicates, fastcdc_chunk_bytes, md5_hex, sha256_hex,
+            CdcChunkManifest, FastCdcConfig,
+        };
+        use std::collections::BTreeMap;
+
+        let cfg = FastCdcConfig {
+            min_size: 256,
+            avg_size: 1024,
+            max_size: 4096,
+            normalization_level: 1,
+        };
+        let mut data = Vec::with_capacity(16 * 1024);
+        let mut s = seed ^ 0x55aa_55aa_1234_5678;
+        while data.len() < 16 * 1024 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z ^= z >> 31;
+            data.extend_from_slice(&z.to_le_bytes());
+        }
+        let pos = (data.len() * insert_offset_pct) / 100;
+        let mut edited = Vec::with_capacity(data.len() + 64);
+        edited.extend_from_slice(&data[..pos]);
+        edited.extend_from_slice(&[0x33u8; 64]);
+        edited.extend_from_slice(&data[pos..]);
+
+        let m1 = CdcChunkManifest {
+            file_id: "m1".into(),
+            total_size: data.len() as u64,
+            file_md5_hex: md5_hex(&data),
+            file_sha256_hex: sha256_hex(&data),
+            config: cfg,
+            chunks: fastcdc_chunk_bytes(&data, &cfg).unwrap(),
+        };
+        let m2 = CdcChunkManifest {
+            file_id: "m2".into(),
+            total_size: edited.len() as u64,
+            file_md5_hex: md5_hex(&edited),
+            file_sha256_hex: sha256_hex(&edited),
+            config: cfg,
+            chunks: fastcdc_chunk_bytes(&edited, &cfg).unwrap(),
+        };
+        let paths = BTreeMap::new();
+        let c_ab = analyze_fastcdc_near_duplicates(&[m1.clone(), m2.clone()], &paths, 3_000);
+        let c_ba = analyze_fastcdc_near_duplicates(&[m2, m1], &paths, 3_000);
+        prop_assert_eq!(&c_ab, &c_ba);
+        for c in &c_ab {
+            prop_assert!(c.jaccard_overlap_bps <= 10_000);
+            prop_assert!(c.max_containment_bps <= 10_000);
+            prop_assert!(c.reclaimable_delta_bytes < c.total_logical_bytes);
+        }
+    }
+
+    #[test]
+    fn prop_forensics_reclaim_csv_always_formula_injection_safe(
+        raw_path in "[=+\\-@\\t\\r\\n ,\"a-zA-Z0-9()/:|'.]{0,36}",
+        raw_reason in "[=+\\-@\\t\\r\\n ,\"a-zA-Z0-9()/:|'.]{0,36}",
+    ) {
+        use gdrive_desktop_core::{
+            is_rendered_csv_cell_formula_safe, render_reclaim_plan_csv, sanitize_csv_formula_cell,
+            ReclaimAction, ReclaimActionKind, ReclaimPlan,
+        };
+
+        prop_assert!(is_rendered_csv_cell_formula_safe(&sanitize_csv_formula_cell(
+            &raw_path
+        )));
+        prop_assert!(is_rendered_csv_cell_formula_safe(&sanitize_csv_formula_cell(
+            &raw_reason
+        )));
+
+        let plan = ReclaimPlan {
+            total_reclaimable_bytes: 100,
+            safe_auto_reclaim_bytes: 100,
+            exact_duplicate_reclaimable_bytes: 100,
+            orphan_conflict_reclaimable_bytes: 0,
+            stale_reclaimable_bytes: 0,
+            near_duplicate_delta_bytes: 0,
+            action_count: 1,
+            truncated: false,
+            actions: vec![ReclaimAction {
+                priority: 1,
+                action: ReclaimActionKind::TrashDuplicate,
+                file_id: "f1".into(),
+                path: raw_path,
+                size_bytes: 100,
+                reclaimable_bytes: 100,
+                safe_auto_reclaim: true,
+                keep_file_id: Some("f0".into()),
+                keep_path: Some("My Drive/keep.bin".into()),
+                cluster_id: Some("dup_0001".into()),
+                stale_days: None,
+                reason: raw_reason,
+                tags: vec!["exact_duplicate".into()],
+            }],
+        };
+        let csv = render_reclaim_plan_csv(&plan);
+        prop_assert!(csv.starts_with(
+            "priority,action,safe_auto_reclaim,file_id,path,size_bytes,reclaimable_bytes,keep_file_id,keep_path,cluster_id,stale_days,tags,reason\n"
+        ));
+    }
 }

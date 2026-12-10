@@ -1781,6 +1781,12 @@ impl SyncDb {
         Ok(())
     }
 
+    /// Exposes the underlying SQLite connection within the crate for zero-copy streaming scans
+    /// (such as sub-100ms 100k-row storage forensics).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Loads the persisted Shared Drives ACL 403-suppression tracker from SQLite WAL.
     pub fn load_acl_suppression_tracker(&self) -> Result<AclSuppressionTracker, GDriveError> {
         let raw: Option<String> = self

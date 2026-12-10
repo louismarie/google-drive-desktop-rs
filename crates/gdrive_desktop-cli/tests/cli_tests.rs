@@ -1257,3 +1257,166 @@ fn cli_audit_log_filters_csv_formula_safety_and_verify_chain_tamper() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_du_storage_forensics_duplicates_stale_conflicts_reclaim_plan_json_and_csv() {
+    use gdrive_desktop_core::{
+        md5_hex, CdcChunkStore, DbItemRecord, DriveFile, FastCdcConfig, SyncDb,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "gdrive_cli_pass12_du_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join(".gdrive-sync.db");
+    let cas_dir = dir.join(".gdrive-cas");
+
+    // Seed FastCDC near-duplicate pair into `.gdrive-cas` (512 KiB with default 64 KiB avg chunks -> >75% overlap).
+    let mut base = Vec::with_capacity(512 * 1024);
+    let mut st = 0xfeed_face_1234_5678u64;
+    while base.len() < 512 * 1024 {
+        st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = st;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^= z >> 31;
+        base.extend_from_slice(&z.to_le_bytes());
+    }
+    let mut near = Vec::with_capacity(base.len() + 1024);
+    near.extend_from_slice(&base[..256 * 1024]);
+    near.extend_from_slice(&[0x55u8; 1024]);
+    near.extend_from_slice(&base[256 * 1024..]);
+
+    {
+        let mut cdc = CdcChunkStore::open(&cas_dir, FastCdcConfig::default()).unwrap();
+        cdc.put_file("f_base", &base).unwrap();
+        cdc.put_file("f_near", &near).unwrap();
+        cdc.save_index().unwrap();
+    }
+
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        let items = vec![
+            DbItemRecord::from_drive_file(
+                &DriveFile::regular("f_base", "Archive_v1.bin", md5_hex(&base))
+                    .with_size(base.len() as u64)
+                    .with_modified_time("2026-11-20T00:00:00Z"),
+                Some("My Drive/Projects/Archive_v1.bin".into()),
+                0,
+                None,
+            ),
+            DbItemRecord::from_drive_file(
+                &DriveFile::regular("f_near", "Archive_v2.bin", md5_hex(&near))
+                    .with_size(near.len() as u64)
+                    .with_modified_time("2026-12-01T00:00:00Z"),
+                Some("My Drive/Projects/Archive_v2.bin".into()),
+                0,
+                None,
+            ),
+            DbItemRecord::from_drive_file(
+                &DriveFile::regular("f_dup_copy", "Archive_v1_copy.bin", md5_hex(&base))
+                    .with_size(base.len() as u64)
+                    .with_modified_time("2026-01-10T00:00:00Z"),
+                Some("My Drive/Backups/Archive_v1_copy.bin".into()),
+                0,
+                None,
+            ),
+            DbItemRecord::from_drive_file(
+                &DriveFile::regular("f_stale_conf", "=Legacy.xlsx.conflict", "md5_legacy")
+                    .with_size(8_192)
+                    .with_modified_time("2025-06-01T00:00:00Z"),
+                Some("My Drive/Backups/=Legacy.xlsx.conflict".into()),
+                0,
+                None,
+            ),
+        ];
+        db.upsert_items_tx(&items).unwrap();
+    }
+
+    // 1. Run `du --local <dir> --top 20 --duplicates --stale-days 90 --reclaim-plan --json`!
+    let json_out = bin_cmd()
+        .args([
+            "du",
+            "--local",
+            dir.to_str().unwrap(),
+            "--top",
+            "20",
+            "--duplicates",
+            "--stale-days",
+            "90",
+            "--reclaim-plan",
+            "--now",
+            "2026-12-10T00:00:00Z",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(rep["total_files"], 4);
+    assert_eq!(rep["exact_duplicate_cluster_count"], 1);
+    assert_eq!(rep["exact_duplicate_reclaimable_bytes"], base.len() as u64);
+    assert_eq!(rep["near_duplicate_cluster_count"], 1);
+    assert_eq!(rep["stale_file_count"], 2);
+    assert_eq!(rep["orphan_conflict_count"], 1);
+    assert_eq!(
+        rep["reclaim_plan"]["total_reclaimable_bytes"],
+        (base.len() as u64) + 8_192
+    );
+
+    // 2. Export formula-safe CSV reclaim plan via `--csv --out`.
+    let csv_path = dir.join("cleanup.csv");
+    let csv_out = bin_cmd()
+        .args([
+            "du",
+            "--local",
+            dir.to_str().unwrap(),
+            "--duplicates",
+            "--stale-days",
+            "90",
+            "--reclaim-plan",
+            "--now",
+            "2026-12-10T00:00:00Z",
+            "--csv",
+            "--out",
+            csv_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        csv_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_text = fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_text.starts_with("priority,action,safe_auto_reclaim,file_id,path,"));
+    assert!(csv_text.contains("trash_duplicate"));
+    assert!(csv_text.contains("remove_orphan_conflict"));
+    assert!(csv_text.contains("consolidate_near_duplicate"));
+
+    // 3. Human-readable terminal summary mode works cleanly too.
+    let text_out = bin_cmd()
+        .args([
+            "du",
+            "--local",
+            dir.to_str().unwrap(),
+            "--duplicates",
+            "--reclaim-plan",
+        ])
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("Drive Storage Forensics"));
+    assert!(text.contains("Exact Duplicates:"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

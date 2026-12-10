@@ -1252,6 +1252,166 @@
       "id": "250_pass11_full_stack_lan_sync_and_compliance_audit_e2e",
       "description": "Complete Pass 11 E2E combining LiveMockDriveServer, zero-knowledge vault encryption, authenticated LAN FastCDC pull (0 WAN bytes), rogue peer rejection, formula-safe CSV audit export, and post-tamper verify-chain failure",
       "fixture": "fixtures/250_pass11_full_stack_lan_sync_and_compliance_audit_e2e.json"
+    },
+    {
+      "id": "251_chaos5_baseline_five_device_heterogeneous_convergence",
+      "description": "All 5 heterogeneous devices (macOS NFD, Windows NTFS, Linux UTF-8, Stream pinned, Read-only Shared Drive viewer) converge to identical active content hashes, bijective trees, and 5/5 valid compliance audit chains",
+      "fixture": "fixtures/251_chaos5_baseline_five_device_heterogeneous_convergence.json"
+    },
+    {
+      "id": "252_chaos5_macos_nfd_linux_nfc_zero_rename_pingpong",
+      "description": "French, Vietnamese, and Hangul NFC/NFD sibling collisions and macOS NFD renames disambiguate bijectively across all 5 OS profiles with zero infinite rename ping-pong across 3 quiescent rounds",
+      "fixture": "fixtures/252_chaos5_macos_nfd_linux_nfc_zero_rename_pingpong.json"
+    },
+    {
+      "id": "253_chaos5_windows_ntfs_case_insensitive_and_reserved_names",
+      "description": "Windows NTFS case-insensitive collisions (Report.pdf/report.pdf/REPORT.pdf) and reserved/illegal names (CON, AUX, data:v1?.csv) converge bijectively across all 5 OS profiles with zero overwrites",
+      "fixture": "fixtures/253_chaos5_windows_ntfs_case_insensitive_and_reserved_names.json"
+    },
+    {
+      "id": "254_chaos5_concurrent_json_csv_markdown_semantic_auto_merge",
+      "description": "4 offline writable devices concurrently editing disjoint JSON keys, CSV rows, and Markdown sections cleanly 3-way auto-merge upon reconnect with 0 .conflict copies and chained SemanticMerge audit entries",
+      "fixture": "fixtures/254_chaos5_concurrent_json_csv_markdown_semantic_auto_merge.json"
+    },
+    {
+      "id": "255_chaos5_overlapping_semantic_conflict_fallback_zero_loss",
+      "description": "Overlapping edits on the same JSON key, CSV cell, Markdown line, and binary blob fall back safely to deterministic conflict copies with zero silent data loss across all 5 devices",
+      "fixture": "fixtures/255_chaos5_overlapping_semantic_conflict_fallback_zero_loss.json"
+    },
+    {
+      "id": "256_chaos5_stream_pinned_hydration_lru_eviction_and_dirty_safety",
+      "description": "Stream-mode client keeps PinnedOffline files hydrated and protects dirty local edits across offline LRU eviction while dehydrating clean unpinned files cleanly post-sync",
+      "fixture": "fixtures/256_chaos5_stream_pinned_hydration_lru_eviction_and_dirty_safety.json"
+    },
+    {
+      "id": "257_chaos5_readonly_shared_drive_viewer_zero_403_loop_and_preservation",
+      "description": "Read-only Shared Drive viewer create/edit/rename/delete attempts are blocked with zero unauthorized server commits, local drafts preserved under .gdrive-local-copies/, AclDenied audited, and 0 retry loops",
+      "fixture": "fixtures/257_chaos5_readonly_shared_drive_viewer_zero_403_loop_and_preservation.json"
+    },
+    {
+      "id": "258_chaos5_intermittent_offline_partitions_and_midsync_drops",
+      "description": "Repeated offline partitions and mid-sync network drops before baseline commit recover idempotently upon heal with zero duplicate files, zero data loss, and 100% convergence",
+      "fixture": "fixtures/258_chaos5_intermittent_offline_partitions_and_midsync_drops.json"
+    },
+    {
+      "id": "259_chaos5_folder_moves_and_concurrent_cycle_breaking",
+      "description": "Concurrent cross-device folder moves creating a dir_a <-> dir_b parent cycle are broken deterministically on all 5 OS profiles with bijective trees and all child files intact",
+      "fixture": "fixtures/259_chaos5_folder_moves_and_concurrent_cycle_breaking.json"
+    },
+    {
+      "id": "260_chaos5_delete_vs_offline_edit_and_folder_delete_orphan_safety",
+      "description": "Remote file and folder deletion racing with offline edit and sibling creation preserves the edited file as a conflict copy and safely lifts the sibling as a bijective orphan",
+      "fixture": "fixtures/260_chaos5_delete_vs_offline_edit_and_folder_delete_orphan_safety.json"
+    },
+    {
+      "id": "261_chaos5_seeded_fuzz_schedule_seed_42_full_chaos",
+      "description": "Deterministic 120-op randomized 5-device chaos schedule (seed 42) proves 100% convergence, linearizability, zero rename ping-pong, zero silent data loss, and 5/5 valid audit chains",
+      "fixture": "fixtures/261_chaos5_seeded_fuzz_schedule_seed_42_full_chaos.json"
+    },
+    {
+      "id": "262_chaos5_seeded_fuzz_schedule_seed_1337_heavy_partitions",
+      "description": "High-partition-rate 140-op 5-device chaos schedule (seed 1337) under heavy offline drops converges cleanly with linearizability and 5/5 valid compliance audit chains",
+      "fixture": "fixtures/262_chaos5_seeded_fuzz_schedule_seed_1337_heavy_partitions.json"
+    },
+    {
+      "id": "263_chaos5_seeded_fuzz_schedule_seed_9001_unicode_and_acl_storm",
+      "description": "Heavy Unicode NFC/NFD + case collision + read-only viewer ACL storm (seed 9001) reproduces bit-for-bit deterministically across runs with zero unauthorized commits",
+      "fixture": "fixtures/263_chaos5_seeded_fuzz_schedule_seed_9001_unicode_and_acl_storm.json"
+    },
+    {
+      "id": "264_chaos5_linearizability_commit_order_and_monotonic_versions",
+      "description": "Server linearizable commit log enforces contiguous commit sequences, strictly monotonic per-file versions, latest-commit state equivalence, and zero unauthorized read-only writes",
+      "fixture": "fixtures/264_chaos5_linearizability_commit_order_and_monotonic_versions.json"
+    },
+    {
+      "id": "265_chaos5_five_device_compliance_audit_chain_integrity_and_tamper",
+      "description": "All 5 heterogeneous devices emit cryptographically valid hash-chained compliance audit logs across upload/download/trash/merge/conflict/acl_denied and catch 1-byte tampering",
+      "fixture": "fixtures/265_chaos5_five_device_compliance_audit_chain_integrity_and_tamper.json"
+    },
+    {
+      "id": "266_chaos5_mixed_workspace_roles_contributor_vs_viewer_vs_organizer",
+      "description": "Mixed Workspace Shared Drive roles enforce exact per-device RBAC: Contributor allowed edits while move and trash are blocked with AclDenied and zero server mutation",
+      "fixture": "fixtures/266_chaos5_mixed_workspace_roles_contributor_vs_viewer_vs_organizer.json"
+    },
+    {
+      "id": "267_forensics_recursive_folder_sizes_nested_and_shared_drives",
+      "description": "Drive storage forensics computes exact recursive and direct byte sizes across deeply nested My Drive hierarchies and parent_id-only Shared Drive rows",
+      "fixture": "fixtures/267_forensics_recursive_folder_sizes_nested_and_shared_drives.json"
+    },
+    {
+      "id": "268_forensics_top_n_largest_files_deterministic_tie_breaking",
+      "description": "Top-N largest files leaderboard sorts deterministically by (size DESC, file_id ASC), excludes trashed items and folders, and handles top=0 cleanly",
+      "fixture": "fixtures/268_forensics_top_n_largest_files_deterministic_tie_breaking.json"
+    },
+    {
+      "id": "269_forensics_exact_md5_duplicate_clusters_and_reclaimable_bytes",
+      "description": "Exact MD5 duplicate clustering computes exact reclaimable bytes sum((k-1)*size) across multi-way clusters, selects deterministic canonical keepers, and ignores 0-byte files",
+      "fixture": "fixtures/269_forensics_exact_md5_duplicate_clusters_and_reclaimable_bytes.json"
+    },
+    {
+      "id": "270_forensics_sha256_only_and_mixed_md5_sha256_duplicates",
+      "description": "Exact duplicate advisor handles SHA-256-only and mixed MD5+SHA-256 records while strictly blocking synthetic MD5 collisions with differing SHA-256 digests",
+      "fixture": "fixtures/270_forensics_sha256_only_and_mixed_md5_sha256_duplicates.json"
+    },
+    {
+      "id": "271_forensics_fastcdc_near_duplicate_chunk_overlap_clusters",
+      "description": "FastCDC near-duplicate clustering detects >80% chunk overlap on mid-file edited large files, computes exact delta bytes, and excludes unrelated files",
+      "fixture": "fixtures/271_forensics_fastcdc_near_duplicate_chunk_overlap_clusters.json"
+    },
+    {
+      "id": "272_forensics_fastcdc_overlap_threshold_and_multi_file_chain",
+      "description": "FastCDC near-duplicate Union-Find groups multi-file edited chains and accurately honors configurable Jaccard overlap thresholds",
+      "fixture": "fixtures/272_forensics_fastcdc_overlap_threshold_and_multi_file_chain.json"
+    },
+    {
+      "id": "273_forensics_stale_untouched_files_cutoff_and_activity_timestamps",
+      "description": "Stale untouched file filtering (--stale-days 90) evaluates max(modified_time, mtime_ns, last_accessed_ns) so recently accessed old-mtime files are never falsely flagged",
+      "fixture": "fixtures/273_forensics_stale_untouched_files_cutoff_and_activity_timestamps.json"
+    },
+    {
+      "id": "274_forensics_orphaned_conflict_copies_classification",
+      "description": "Orphaned .conflict detector classifies IdenticalToCanonical, ResolvedConflictLeftover, OriginalMissingOrTrashed, and UntrackedConflictCopy while excluding active unresolved conflicts",
+      "fixture": "fixtures/274_forensics_orphaned_conflict_copies_classification.json"
+    },
+    {
+      "id": "275_forensics_reclaim_plan_deduplicated_accounting_zero_double_count",
+      "description": "Actionable ReclaimPlan deduplicates files appearing simultaneously as exact duplicate, stale, and orphaned .conflict copy with zero byte double-counting",
+      "fixture": "fixtures/275_forensics_reclaim_plan_deduplicated_accounting_zero_double_count.json"
+    },
+    {
+      "id": "276_forensics_json_and_formula_safe_csv_cleanup_export",
+      "description": "Storage forensics JSON schema round-trips losslessly and CSV reclaim plans neutralize OWASP CWE-1236 formula-injection filenames (=, +, -, @)",
+      "fixture": "fixtures/276_forensics_json_and_formula_safe_csv_cleanup_export.json"
+    },
+    {
+      "id": "277_forensics_path_prefix_scoping_and_trashed_exclusion",
+      "description": "Path-prefix scoping (--path-prefix Shared Drives/TeamEng) strictly isolates boundary-safe subtrees and excludes sibling prefixes and trashed items",
+      "fixture": "fixtures/277_forensics_path_prefix_scoping_and_trashed_exclusion.json"
+    },
+    {
+      "id": "278_forensics_empty_db_and_zero_byte_workspace_stubs",
+      "description": "Empty SQLite indexes, empty folders, and 0-byte Google Workspace .gdoc/.gsheet stubs scan cleanly with zero panics and zero false duplicate clusters",
+      "fixture": "fixtures/278_forensics_empty_db_and_zero_byte_workspace_stubs.json"
+    },
+    {
+      "id": "279_forensics_scale_100000_item_sqlite_sub100ms_scan",
+      "description": "100,000-item SQLite WAL Drive index scans in sub-100ms release time computing exact recursive folder totals, 500 duplicate clusters, 10,000 stale files, 100 orphan conflicts, and exact reclaim plan",
+      "fixture": "fixtures/279_forensics_scale_100000_item_sqlite_sub100ms_scan.json"
+    },
+    {
+      "id": "280_forensics_cli_du_json_csv_reclaim_plan_e2e",
+      "description": "End-to-end du forensics combines SyncDb + CdcChunkStore into consistent JSON, formula-safe CSV, and human-readable terminal outputs",
+      "fixture": "fixtures/280_forensics_cli_du_json_csv_reclaim_plan_e2e.json"
+    },
+    {
+      "id": "281_pass12_chaos_to_sqlite_forensics_and_audit_bridge_e2e",
+      "description": "5-device cross-OS chaos convergence exports directly into SQLite WAL SyncDb where storage forensics pinpoints exact duplicate and conflict reclaimable bytes",
+      "fixture": "fixtures/281_pass12_chaos_to_sqlite_forensics_and_audit_bridge_e2e.json"
+    },
+    {
+      "id": "282_pass12_full_stack_enterprise_chaos_and_forensics_e2e",
+      "description": "Pass 12 capstone E2E combining 5-device cross-OS chaos convergence (linearizability + 5/5 valid hash-chained audit logs) with MD5 + FastCDC + stale + formula-safe CSV storage forensics",
+      "fixture": "fixtures/282_pass12_full_stack_enterprise_chaos_and_forensics_e2e.json"
     }
   ]
 }

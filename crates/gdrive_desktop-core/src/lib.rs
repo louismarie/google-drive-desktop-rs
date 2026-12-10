@@ -26,9 +26,11 @@ pub mod cas;
 pub mod cdc;
 pub mod checksum;
 pub mod conflict_merge;
+pub mod convergence;
 pub mod crypt;
 pub mod db;
 pub mod error;
+pub mod forensics;
 pub mod http_drive;
 pub mod ignore;
 pub mod lan_sync;
@@ -85,6 +87,13 @@ pub use conflict_merge::{
     CsvMergeConfig, MergeFormat, MergeOutcome, SemanticConflict, SemanticMergeConfig,
     SemanticMergeResult,
 };
+pub use convergence::{
+    default_five_device_profiles, generate_chaos_schedule, run_seeded_five_device_chaos,
+    ChaosDevice, ChaosDriveServer, ChaosLocalFile, ChaosOp, ChaosPreservedCopy, ChaosRemoteFile,
+    ChaosScheduleConfig, ConvergedFileFingerprint, DeterministicRng, DeviceConvergenceSummary,
+    DeviceOs, DeviceProfile, LinearizabilitySummary, LinearizableCommit, MultiDeviceChaosHarness,
+    MultiDeviceConvergenceReport, DEFAULT_CHAOS_BASE_EPOCH_SECS,
+};
 pub use crypt::{
     aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, base32_decode_nopad,
     base32_encode_nopad, chacha20_block, chacha20_xor_in_place, constant_time_eq, hex_decode,
@@ -103,6 +112,15 @@ pub use db::{
     SyncDb, MY_DRIVE_TOKEN_KEY,
 };
 pub use error::GDriveError;
+pub use forensics::{
+    analyze_fastcdc_near_duplicates, analyze_storage_forensics,
+    analyze_storage_forensics_with_manifests, bulk_seed_items_for_forensics, is_conflict_copy_name,
+    render_forensics_summary_text, render_reclaim_plan_csv, DuplicateFileMember,
+    ExactDuplicateCluster, FolderSizeEntry, ForensicsOptions, LargestFileEntry,
+    NearDuplicateCluster, NearDuplicateMember, OrphanConflictEntry, OrphanConflictReason,
+    ReclaimAction, ReclaimActionKind, ReclaimPlan, StaleFileEntry, StorageForensicsReport,
+    DEFAULT_FORENSICS_TOP_N, DEFAULT_MAX_RECLAIM_ACTIONS, DEFAULT_NEAR_DUP_MIN_OVERLAP_BPS,
+};
 pub use http_drive::{
     classify_quota_exceeded_error, compute_backoff_duration, hash_file_md5_and_sha256,
     hash_file_streaming, is_expired_page_token_error, is_permission_denied_error,

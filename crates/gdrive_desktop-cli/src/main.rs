@@ -2,21 +2,23 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
-    collect_all_accounts_status, collect_sync_status, collect_sync_telemetry, load_accounts_toml,
-    md5_hex, migrate_sync_mode, plan_sync_v3, render_full_prometheus_metrics, resolve_lan_cas_dir,
-    run_doctor, run_scrub, safe_walk_disk_entries, semantic_merge_3way, sync_all_accounts,
-    vault_init, vault_verify, AuditAction, AuditChainAnchor, AuditExportFormat, AuditQueryFilter,
-    CasStore, CdcChunkStore, ChangeListPage, ComplianceAuditLog, ConflictFallbackPolicy,
-    ConflictResolutionStrategy, CsvMergeConfig, DiskSyncClient, DriveFile, DriveHttpClient,
-    DriveHttpConfig, DriveTree, FastCdcConfig, FilenameEncoding, LanPeerConfig,
-    LanPullAuditContext, LanSyncClient, LanSyncServer, MaterializedTree, MergeFormat, MergeOutcome,
-    MetricsCounters, MetricsHttpServer, MigrateModeOptions, PermissionGrantRequest, PermissionRole,
-    PermissionType, RootMode, ScheduledThrottler, ScrubOptions, SemanticMergeConfig, SharedDrive,
-    ShortcutResolution, StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan,
-    SyncPlanConfig, SyncSnapshot, ThrottleScheduleConfig, TransferDirection, TreeConfig,
-    VaultChunkingMode, VaultInitOptions, WatchConfig, WatchDaemon, WorkspacePolicy, CAS_DIR_NAME,
-    DEFAULT_LAN_TIMEOUT_SECS, DEFAULT_VAULT_CHUNK_SIZE, DEFAULT_VAULT_KDF_ITERATIONS,
-    MIME_OCTET_STREAM,
+    analyze_storage_forensics, collect_all_accounts_status, collect_sync_status,
+    collect_sync_telemetry, load_accounts_toml, md5_hex, migrate_sync_mode, parse_utc_iso8601,
+    plan_sync_v3, render_forensics_summary_text, render_full_prometheus_metrics,
+    render_reclaim_plan_csv, resolve_lan_cas_dir, run_doctor, run_scrub, safe_walk_disk_entries,
+    semantic_merge_3way, sync_all_accounts, vault_init, vault_verify, AuditAction,
+    AuditChainAnchor, AuditExportFormat, AuditQueryFilter, CasStore, CdcChunkStore, ChangeListPage,
+    ComplianceAuditLog, ConflictFallbackPolicy, ConflictResolutionStrategy, CsvMergeConfig,
+    DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, DriveTree, FastCdcConfig,
+    FilenameEncoding, ForensicsOptions, LanPeerConfig, LanPullAuditContext, LanSyncClient,
+    LanSyncServer, MaterializedTree, MergeFormat, MergeOutcome, MetricsCounters, MetricsHttpServer,
+    MigrateModeOptions, PermissionGrantRequest, PermissionRole, PermissionType, RootMode,
+    ScheduledThrottler, ScrubOptions, SemanticMergeConfig, SharedDrive, ShortcutResolution,
+    StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan, SyncPlanConfig,
+    SyncSnapshot, ThrottleScheduleConfig, TransferDirection, TreeConfig, VaultChunkingMode,
+    VaultInitOptions, WatchConfig, WatchDaemon, WorkspacePolicy, CAS_DIR_NAME,
+    DEFAULT_FORENSICS_TOP_N, DEFAULT_LAN_TIMEOUT_SECS, DEFAULT_MAX_RECLAIM_ACTIONS,
+    DEFAULT_VAULT_CHUNK_SIZE, DEFAULT_VAULT_KDF_ITERATIONS, MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -656,6 +658,51 @@ enum Command {
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+    },
+    /// Fast Drive storage forensics: per-folder recursive sizes, top-N largest files, exact MD5/SHA-256 & FastCDC duplicate clusters, stale files, orphaned .conflict copies, and JSON/CSV reclaim plan
+    Du {
+        /// Local sync root directory (defaults DB to `<local>/.gdrive-sync.db` and CAS to `<local>/.gdrive-cas`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Explicit SQLite WAL sync database path
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional FastCDC CAS directory override for near-duplicate chunk-overlap clustering
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+        /// Optional Drive relative path prefix filter (e.g. `Shared Drives/TeamEng`)
+        #[arg(long)]
+        path_prefix: Option<String>,
+        /// Maximum number of top largest files, folders, and clusters to display
+        #[arg(long, default_value_t = DEFAULT_FORENSICS_TOP_N)]
+        top: usize,
+        /// Compute exact MD5/SHA-256 duplicate clusters and FastCDC near-duplicate chunk-overlap clusters
+        #[arg(long)]
+        duplicates: bool,
+        /// Flag untouched files older than this many days (e.g. `--stale-days 90`)
+        #[arg(long)]
+        stale_days: Option<u64>,
+        /// Detect orphaned `.conflict` copies (enabled automatically with `--reclaim-plan` or `--duplicates`)
+        #[arg(long)]
+        conflicts: bool,
+        /// Minimum FastCDC Jaccard chunk-overlap percentage (`1..=99`) for near-duplicate clusters
+        #[arg(long, default_value_t = 50)]
+        min_overlap_pct: u8,
+        /// Emit an actionable deduplicated cleanup/reclaim plan with zero double-counting
+        #[arg(long)]
+        reclaim_plan: bool,
+        /// Optional deterministic reference UTC timestamp (ISO-8601 or Unix epoch seconds) for stale-file cutoffs
+        #[arg(long)]
+        now: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Emit OWASP CWE-1236 formula-injection-safe CSV cleanup plan output
+        #[arg(long)]
+        csv: bool,
+        /// Optional output file path for JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -1446,9 +1493,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             expected_head_hash,
             json,
         ),
+        Some(Command::Du {
+            local,
+            db,
+            cas_dir,
+            path_prefix,
+            top,
+            duplicates,
+            stale_days,
+            conflicts,
+            min_overlap_pct,
+            reclaim_plan,
+            now,
+            json,
+            csv,
+            out,
+        }) => cmd_du(
+            local.as_deref(),
+            db.as_deref(),
+            cas_dir.as_deref(),
+            path_prefix,
+            top,
+            duplicates,
+            stale_days,
+            conflicts,
+            min_overlap_pct,
+            reclaim_plan,
+            now,
+            json,
+            csv,
+            out.as_deref(),
+        ),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `vault-init`, `vault-verify`, `throttle`, `lan-serve`, `lan-pull`, `audit-log`, `verify-chain`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `vault-init`, `vault-verify`, `throttle`, `lan-serve`, `lan-pull`, `audit-log`, `verify-chain`, `du`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -3651,6 +3729,93 @@ fn cmd_verify_chain(
             report.violations.len()
         )
         .into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_du(
+    local: Option<&Path>,
+    db_path: Option<&Path>,
+    cas_dir: Option<&Path>,
+    path_prefix: Option<String>,
+    top: usize,
+    duplicates: bool,
+    stale_days: Option<u64>,
+    conflicts: bool,
+    min_overlap_pct: u8,
+    reclaim_plan: bool,
+    now_raw: Option<String>,
+    json_out: bool,
+    csv_out: bool,
+    out_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if min_overlap_pct == 0 || min_overlap_pct >= 100 {
+        return Err(format!("--min-overlap-pct must be in 1..=99, got {min_overlap_pct}").into());
+    }
+    if json_out && csv_out {
+        return Err("cannot specify both --json and --csv at the same time".into());
+    }
+
+    let resolved_db = resolve_db_from_args(local, db_path)?;
+    let db = SyncDb::open(&resolved_db)?;
+
+    let cdc_store = match (cas_dir, local) {
+        (Some(explicit), _) => Some(CdcChunkStore::open(explicit, FastCdcConfig::default())?),
+        (None, Some(root)) => {
+            let candidate = resolve_lan_cas_dir(root, None);
+            if candidate.join("cdc").join("cdc-index.json").exists() {
+                Some(CdcChunkStore::open(&candidate, FastCdcConfig::default())?)
+            } else {
+                None
+            }
+        }
+        (None, None) => None,
+    };
+
+    let now_epoch_secs = match now_raw {
+        Some(raw) => Some(parse_utc_iso8601(&raw)?),
+        None => None,
+    };
+
+    let opts = ForensicsOptions {
+        top_n: top,
+        include_duplicates: duplicates || reclaim_plan || csv_out,
+        include_near_duplicates: duplicates || reclaim_plan || csv_out,
+        stale_days,
+        include_conflicts: conflicts || duplicates || reclaim_plan || csv_out,
+        build_reclaim_plan: reclaim_plan || csv_out,
+        near_duplicate_min_overlap_bps: u64::from(min_overlap_pct) * 100,
+        path_prefix,
+        now_epoch_secs,
+        max_reclaim_actions: DEFAULT_MAX_RECLAIM_ACTIONS,
+    };
+
+    let report = analyze_storage_forensics(&db, cdc_store.as_ref(), &opts)?;
+
+    let rendered = if csv_out {
+        let plan = report
+            .reclaim_plan
+            .as_ref()
+            .ok_or("reclaim plan was not generated")?;
+        render_reclaim_plan_csv(plan)
+    } else if json_out {
+        serde_json::to_string_pretty(&report)?
+    } else {
+        render_forensics_summary_text(&report)
+    };
+
+    if let Some(out) = out_path {
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out, rendered.as_bytes())?;
+    } else if rendered.ends_with('\n') {
+        print!("{rendered}");
+    } else {
+        println!("{rendered}");
     }
     Ok(())
 }

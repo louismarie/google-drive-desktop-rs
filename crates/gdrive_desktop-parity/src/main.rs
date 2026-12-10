@@ -2,6 +2,7 @@
 
 mod pass10_eval;
 mod pass11_eval;
+mod pass12_eval;
 mod pass6_eval;
 mod pass7_eval;
 mod pass8_eval;
@@ -667,13 +668,19 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
                                             Some(res) => res,
                                             None => match pass11_eval::eval_pass11_fixture(
                                                 &kind_owned,
-                                                fixture,
+                                                fixture.clone(),
                                             ) {
                                                 Some(res) => res,
-                                                None => Err(format!(
-                                                    "unknown fixture kind: {kind_owned}"
-                                                )
-                                                .into()),
+                                                None => match pass12_eval::eval_pass12_fixture(
+                                                    &kind_owned,
+                                                    fixture,
+                                                ) {
+                                                    Some(res) => res,
+                                                    None => Err(format!(
+                                                        "unknown fixture kind: {kind_owned}"
+                                                    )
+                                                    .into()),
+                                                },
                                             },
                                         },
                                     }
@@ -4276,6 +4283,34 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
             "100,000-row local `q=` search: `in parents` avg {:.1} us ({} hits) | `appProperties has` avg {:.1} us ({} hits) over {} runs",
             qp_avg_us, qp_hits, qprop_avg_us, qprop_hits, q_iters
         );
+
+        // 2d-ii. 100,000-row Drive storage forensics (`du --duplicates --stale-days 90 --reclaim-plan`) benchmark!
+        let du_opts = gdrive_desktop_core::ForensicsOptions {
+            top_n: 20,
+            include_duplicates: true,
+            include_near_duplicates: false,
+            stale_days: Some(90),
+            include_conflicts: true,
+            build_reclaim_plan: true,
+            now_epoch_secs: Some(1_796_860_800),
+            ..gdrive_desktop_core::ForensicsOptions::default()
+        };
+        let _warm_du = gdrive_desktop_core::analyze_storage_forensics(&reopened, None, &du_opts)?;
+        let du_iters = 10usize;
+        let t_du = Instant::now();
+        let mut last_du_items = 0usize;
+        let mut last_du_stale = 0usize;
+        for _ in 0..du_iters {
+            let rep = gdrive_desktop_core::analyze_storage_forensics(&reopened, None, &du_opts)?;
+            last_du_items = rep.total_items_scanned;
+            last_du_stale = rep.stale_file_count;
+        }
+        let du_avg_ms = (t_du.elapsed().as_secs_f64() * 1000.0) / (du_iters as f64);
+        assert_eq!(last_du_items, 100_000);
+        println!(
+            "100,000-row Drive storage forensics (`du --duplicates --stale-days 90 --reclaim-plan`): avg {:.2} ms ({} items, {} stale) over {} runs",
+            du_avg_ms, last_du_items, last_du_stale, du_iters
+        );
     }
 
     // 2e. Dedicated FastCDC 10 MiB content-defined chunking + 4 KiB insert dedup benchmark!
@@ -4406,6 +4441,34 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "Tamper-evident hash-chained compliance audit log (5,000 entries): batch append {:.2} ms | full verify-chain {:.2} ms",
             audit_append_ms, audit_verify_ms
+        );
+
+        // 2i. 5-Device Cross-OS Chaos Convergence & Linearizability (120 ops) benchmark!
+        let chaos_cfg = gdrive_desktop_core::ChaosScheduleConfig {
+            op_count: 120,
+            ..gdrive_desktop_core::ChaosScheduleConfig::default()
+        };
+        let chaos_iters = 5usize;
+        let t_chaos = Instant::now();
+        let mut last_commits = 0usize;
+        let mut last_merges = 0usize;
+        for run_idx in 0..chaos_iters {
+            let (_h, crep) =
+                gdrive_desktop_core::run_seeded_five_device_chaos(42 + run_idx as u64, &chaos_cfg)?;
+            assert!(
+                crep.converged
+                    && !crep.rename_ping_pong_detected
+                    && crep.zero_silent_data_loss
+                    && crep.all_audit_chains_valid
+                    && crep.linearizability.linearizable
+            );
+            last_commits = crep.linearizability.total_server_commits;
+            last_merges = crep.total_semantic_merges;
+        }
+        let chaos_avg_ms = (t_chaos.elapsed().as_secs_f64() * 1000.0) / (chaos_iters as f64);
+        println!(
+            "5-Device Cross-OS Chaos Convergence (120 ops, 5 OSes, linearizability + 5/5 audit chains): avg {:.2} ms/run (commits={}, semantic_merges={}) over {} runs",
+            chaos_avg_ms, last_commits, last_merges, chaos_iters
         );
     }
 
