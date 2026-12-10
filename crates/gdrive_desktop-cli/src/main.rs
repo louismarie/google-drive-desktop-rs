@@ -2,14 +2,15 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
-    collect_all_accounts_status, collect_sync_status, load_accounts_toml, md5_hex, plan_sync_v3,
-    render_prometheus_metrics, run_doctor, run_scrub, safe_walk_disk_entries, sync_all_accounts,
-    ChangeListPage, ConflictResolutionStrategy, DiskSyncClient, DriveFile, DriveHttpClient,
-    DriveHttpConfig, DriveTree, MaterializedTree, MetricsCounters, MetricsHttpServer,
-    PermissionGrantRequest, PermissionRole, PermissionType, RootMode, ScrubOptions, SharedDrive,
-    ShortcutResolution, StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan,
-    SyncPlanConfig, SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy,
-    MIME_OCTET_STREAM,
+    collect_all_accounts_status, collect_sync_status, load_accounts_toml, md5_hex,
+    migrate_sync_mode, plan_sync_v3, render_prometheus_metrics, run_doctor, run_scrub,
+    safe_walk_disk_entries, semantic_merge_3way, sync_all_accounts, ChangeListPage,
+    ConflictFallbackPolicy, ConflictResolutionStrategy, CsvMergeConfig, DiskSyncClient, DriveFile,
+    DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, MergeFormat, MergeOutcome,
+    MetricsCounters, MetricsHttpServer, MigrateModeOptions, PermissionGrantRequest, PermissionRole,
+    PermissionType, RootMode, ScrubOptions, SemanticMergeConfig, SharedDrive, ShortcutResolution,
+    StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan, SyncPlanConfig,
+    SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy, MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,6 +108,9 @@ enum Command {
         /// Explicitly confirm destructive deletions exceeding `--max-delete-percent`
         #[arg(long)]
         allow_mass_delete: bool,
+        /// Automatically merge concurrent JSON/CSV/Markdown edits against common base revision before emitting .conflict copies
+        #[arg(long)]
+        auto_merge_conflicts: bool,
         /// Plan actions without modifying files on disk (mock-remote mode)
         #[arg(long)]
         dry_run: bool,
@@ -396,6 +400,69 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Atomically and crash-safely migrate an active synced account between Mirror and CAS-backed Stream Files mode
+    MigrateMode {
+        /// Target sync mode (`stream` or `mirror`)
+        #[arg(long = "to", value_enum)]
+        target: CliTargetSyncMode,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional live Google Drive API v3 base URL (used for hydrating missing stubs in Stream -> Mirror)
+        #[arg(long)]
+        drive_url: Option<String>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Optional CAS store directory (defaults to `<local>/.gdrive-cas`)
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+        /// Relative file or subtree path(s) to keep pinned offline (`PinnedOffline`) in Stream mode
+        #[arg(long = "pin")]
+        pin_paths: Vec<String>,
+        /// Enforce an LRU cache budget after ingesting into Stream mode instead of dehydrating all unpinned files
+        #[arg(long)]
+        evict_lru: bool,
+        /// Maximum resident cache budget in MiB when `--evict-lru` is set
+        #[arg(long)]
+        max_cache_mb: Option<u64>,
+        /// Optional exact cache budget in bytes (overrides `--max-cache-mb` when provided)
+        #[arg(long)]
+        max_cache_bytes: Option<u64>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run pure-Rust 3-way semantic structured conflict auto-merge on JSON, CSV, or Markdown/text files
+    Merge {
+        /// Common base revision file path
+        #[arg(long)]
+        base: PathBuf,
+        /// Local edited file path
+        #[arg(long)]
+        local: PathBuf,
+        /// Remote edited file path
+        #[arg(long)]
+        remote: PathBuf,
+        /// Optional output file path for cleanly merged (or marker-annotated) content
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Explicit format override (`auto`, `json`, `csv`, `markdown`, `plain-text`)
+        #[arg(long, value_enum, default_value_t = CliMergeFormat::Auto)]
+        format: CliMergeFormat,
+        /// CSV primary-key column header name (defaults to column 0)
+        #[arg(long)]
+        primary_key: Option<String>,
+        /// Emit standard `<<<<<<< LOCAL / ======= / >>>>>>> REMOTE` markers on overlapping Markdown/text hunks
+        #[arg(long)]
+        inline_markers: bool,
+        /// Emit machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -520,6 +587,42 @@ enum ShareCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTargetSyncMode {
+    Stream,
+    Mirror,
+}
+
+impl From<CliTargetSyncMode> for SyncMode {
+    fn from(m: CliTargetSyncMode) -> Self {
+        match m {
+            CliTargetSyncMode::Stream => Self::StreamFiles,
+            CliTargetSyncMode::Mirror => Self::Mirror,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMergeFormat {
+    Auto,
+    Json,
+    Csv,
+    Markdown,
+    PlainText,
+}
+
+impl From<CliMergeFormat> for MergeFormat {
+    fn from(f: CliMergeFormat) -> Self {
+        match f {
+            CliMergeFormat::Auto => Self::Auto,
+            CliMergeFormat::Json => Self::Json,
+            CliMergeFormat::Csv => Self::Csv,
+            CliMergeFormat::Markdown => Self::Markdown,
+            CliMergeFormat::PlainText => Self::PlainText,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -701,6 +804,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_concurrent_transfers,
             max_delete_percent,
             allow_mass_delete,
+            auto_merge_conflicts,
             dry_run,
             json,
         }) => {
@@ -717,6 +821,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     max_concurrent_transfers,
                     max_delete_percent,
                     allow_mass_delete,
+                    auto_merge_conflicts,
                     json_out: json,
                 })
             } else if let Some(remote) = mock_remote {
@@ -898,9 +1003,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rehydrate,
             json,
         ),
+        Some(Command::MigrateMode {
+            target,
+            local,
+            db,
+            drive_url,
+            bearer_token,
+            cas_dir,
+            pin_paths,
+            evict_lru,
+            max_cache_mb,
+            max_cache_bytes,
+            json,
+        }) => cmd_migrate_mode(
+            target.into(),
+            &local,
+            db.as_deref(),
+            drive_url.as_deref(),
+            bearer_token,
+            cas_dir,
+            pin_paths,
+            evict_lru,
+            max_cache_mb,
+            max_cache_bytes,
+            json,
+        ),
+        Some(Command::Merge {
+            base,
+            local,
+            remote,
+            out,
+            format,
+            primary_key,
+            inline_markers,
+            json,
+        }) => cmd_merge(
+            &base,
+            &local,
+            &remote,
+            out.as_deref(),
+            format.into(),
+            primary_key,
+            inline_markers,
+            json,
+        ),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -1074,6 +1223,7 @@ struct SyncHttpArgs<'a> {
     max_concurrent_transfers: usize,
     max_delete_percent: Option<u8>,
     allow_mass_delete: bool,
+    auto_merge_conflicts: bool,
     json_out: bool,
 }
 
@@ -1149,6 +1299,7 @@ fn cmd_sync_http(args: SyncHttpArgs<'_>) -> Result<(), Box<dyn std::error::Error
     }
     plan_cfg.max_delete_percent = args.max_delete_percent;
     plan_cfg.allow_mass_delete = args.allow_mass_delete;
+    plan_cfg.semantic_auto_merge = args.auto_merge_conflicts;
 
     let resolved_db = args
         .db_path
@@ -2424,6 +2575,135 @@ fn cmd_status_all(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_migrate_mode(
+    target_mode: SyncMode,
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    drive_url: Option<&str>,
+    bearer_token: Option<String>,
+    cas_dir: Option<PathBuf>,
+    pin_paths: Vec<String>,
+    evict_lru: bool,
+    max_cache_mb: Option<u64>,
+    max_cache_bytes: Option<u64>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut db = SyncDb::open(&resolved_db)?;
+    let live_http = match drive_url {
+        Some(url) => {
+            let mut cfg = DriveHttpConfig::with_base_url(url);
+            cfg.access_token = bearer_token;
+            Some(DriveHttpClient::new(cfg)?)
+        }
+        None => None,
+    };
+    let effective_budget =
+        max_cache_bytes.or_else(|| max_cache_mb.map(|mb| mb.saturating_mul(1024 * 1024)));
+    let opts = MigrateModeOptions {
+        target_mode,
+        pin_paths,
+        evict_lru,
+        max_cache_bytes: effective_budget,
+        cas_dir,
+        strict_integrity: true,
+        crash_after_files: None,
+    };
+    let report = migrate_sync_mode(local_dir, &mut db, live_http.as_ref(), &opts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "MigrateMode ({:?} -> {:?}, completed={}, resumed={}, noop={}, verified={}, cas_ingested={}, dehydrated={}, hydrated_cas={}, hydrated_http={}, pinned={}, dirty_preserved={}, integrity_failed={})",
+            report.from_mode,
+            report.to_mode,
+            report.completed,
+            report.resumed_from_crash,
+            report.noop_already_in_target,
+            report.files_verified_sha256_md5,
+            report.files_ingested_to_cas,
+            report.files_dehydrated_to_stub,
+            report.files_hydrated_from_cas,
+            report.files_hydrated_from_http,
+            report.files_pinned_offline,
+            report.dirty_preserved_ids.len(),
+            report.integrity_failed_ids.len()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_merge(
+    base_path: &Path,
+    local_path: &Path,
+    remote_path: &Path,
+    out_path: Option<&Path>,
+    format: MergeFormat,
+    primary_key: Option<String>,
+    inline_markers: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let base_bytes = fs::read(base_path)?;
+    let local_bytes = fs::read(local_path)?;
+    let remote_bytes = fs::read(remote_path)?;
+    let file_name = local_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let cfg = SemanticMergeConfig {
+        format,
+        text_fallback: if inline_markers {
+            ConflictFallbackPolicy::InlineMarkers
+        } else {
+            ConflictFallbackPolicy::ConflictCopy
+        },
+        csv: CsvMergeConfig {
+            primary_key_column: primary_key,
+            ..CsvMergeConfig::default()
+        },
+    };
+    let result = semantic_merge_3way(
+        &file_name,
+        MIME_OCTET_STREAM,
+        &base_bytes,
+        &local_bytes,
+        &remote_bytes,
+        &cfg,
+    );
+    if let (Some(dest), Some(bytes)) = (out_path, result.merged_bytes.as_ref()) {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(dest, bytes)?;
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "Merge (format={:?}, outcome={:?}, local_edits={}, remote_edits={}, conflicts={})",
+            result.format,
+            result.outcome,
+            result.changes_from_local,
+            result.changes_from_remote,
+            result.conflicts.len()
+        );
+    }
+    if result.outcome == MergeOutcome::Conflict {
+        return Err(format!(
+            "semantic merge detected {} conflict(s)",
+            result.conflicts.len()
+        )
+        .into());
     }
     Ok(())
 }

@@ -24,10 +24,13 @@ pub mod cache;
 pub mod cas;
 pub mod cdc;
 pub mod checksum;
+pub mod conflict_merge;
 pub mod db;
 pub mod error;
 pub mod http_drive;
+pub mod ignore;
 pub mod live_sync;
+pub mod migrate_mode;
 pub mod model;
 pub mod multi_account;
 pub mod observability;
@@ -63,9 +66,15 @@ pub use cdc::{
     MIN_CDC_CHUNK_SIZE,
 };
 pub use checksum::{md5_digest, md5_hex, sha256_digest, sha256_hex, Md5Hasher, Sha256Hasher};
+pub use conflict_merge::{
+    merge_csv_3way, merge_json_3way, merge_text_3way, semantic_merge_3way, ConflictFallbackPolicy,
+    CsvMergeConfig, MergeFormat, MergeOutcome, SemanticConflict, SemanticMergeConfig,
+    SemanticMergeResult,
+};
 pub use db::{
     drive_token_key, AuditLogEntry, CacheUsageSummary, ConflictRecord, DbItemRecord,
-    QuotaPauseRecord, ResumableDownloadSession, ResumableUploadSession, SyncDb, MY_DRIVE_TOKEN_KEY,
+    ModeMigrationJournal, QuotaPauseRecord, ResumableDownloadSession, ResumableUploadSession,
+    SyncDb, MY_DRIVE_TOKEN_KEY,
 };
 pub use error::GDriveError;
 pub use http_drive::{
@@ -76,9 +85,16 @@ pub use http_drive::{
     DownloadResumeRequest, DownloadedFile, DriveHttpClient, DriveHttpConfig, FileMetadataPatch,
     ResumableStatus, UploadInitRequest,
 };
+pub use ignore::{
+    glob_match_segment, glob_match_segments, parse_size_limit, IgnoreDecision, IgnoreMatcher,
+    IgnoreReason, IgnoreRule, GDRIVEIGNORE_FILENAME,
+};
 pub use live_sync::{
     ConflictResolutionReport, DiskSyncClient, LiveSyncReport, RevisionRestoreReport,
     TrashRestoreReport, LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME,
+};
+pub use migrate_mode::{
+    migrate_sync_mode, path_matches_any_pin, MigrateModeOptions, ModeMigrationReport, CAS_DIR_NAME,
 };
 pub use model::{
     can_add_child_in_parent, diff_properties, effective_capabilities, validate_drive_properties,

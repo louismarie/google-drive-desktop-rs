@@ -782,6 +782,156 @@
       "id": "156_pass8_enterprise_full_stack_e2e",
       "description": "Complete Pass 8 E2E workflow combining multi-account sync-all, NFC/NFD & Hangul collision/ping-pong guards, FastCDC 10 MiB dedup, and status --all --json",
       "fixture": "fixtures/156_pass8_enterprise_full_stack_e2e.json"
+    },
+    {
+      "id": "157_merge_json_disjoint_keys_clean",
+      "description": "Recursive 3-way JSON merge cleanly merges disjoint nested edits, inserts, and deletes commutatively",
+      "fixture": "fixtures/157_merge_json_disjoint_keys_clean.json"
+    },
+    {
+      "id": "158_merge_json_same_leaf_conflict_report",
+      "description": "3-way JSON merge emits deterministic RFC 6901 JSON Pointer conflict reports on value, type, and edit-vs-delete collisions",
+      "fixture": "fixtures/158_merge_json_same_leaf_conflict_report.json"
+    },
+    {
+      "id": "159_merge_json_arrays_id_keyed_and_indexed",
+      "description": "3-way JSON merge merges ID-keyed object arrays by item ID and equal-length arrays by index",
+      "fixture": "fixtures/159_merge_json_arrays_id_keyed_and_indexed.json"
+    },
+    {
+      "id": "160_merge_json_convergent_edits_and_malformed_fallback",
+      "description": "Identical concurrent JSON edits converge cleanly while malformed JSON and binary files return Unsupported safely",
+      "fixture": "fixtures/160_merge_json_convergent_edits_and_malformed_fallback.json"
+    },
+    {
+      "id": "161_merge_csv_primary_key_disjoint_rows_and_cells",
+      "description": "3-way CSV primary-key merge cleanly merges disjoint cell updates, row inserts, and row deletes",
+      "fixture": "fixtures/161_merge_csv_primary_key_disjoint_rows_and_cells.json"
+    },
+    {
+      "id": "162_merge_csv_rfc4180_quoting_and_crlf_preservation",
+      "description": "3-way CSV merge preserves RFC 4180 quoted commas, escaped quotes, embedded newlines, and CRLF endings",
+      "fixture": "fixtures/162_merge_csv_rfc4180_quoting_and_crlf_preservation.json"
+    },
+    {
+      "id": "163_merge_csv_cell_conflict_edit_delete_and_dup_pk",
+      "description": "3-way CSV merge detects same-cell divergence, row edit-vs-delete collisions, and duplicate primary keys",
+      "fixture": "fixtures/163_merge_csv_cell_conflict_edit_delete_and_dup_pk.json"
+    },
+    {
+      "id": "164_merge_markdown_lcs_non_overlapping_hunks",
+      "description": "Pure-Rust line-level LCS 3-way merge cleanly merges non-overlapping Markdown sections",
+      "fixture": "fixtures/164_merge_markdown_lcs_non_overlapping_hunks.json"
+    },
+    {
+      "id": "165_merge_markdown_overlapping_inline_markers_vs_conflict_copy",
+      "description": "Overlapping Markdown hunks emit standard LOCAL/REMOTE conflict markers or fall back cleanly to conflict-copy policy",
+      "fixture": "fixtures/165_merge_markdown_overlapping_inline_markers_vs_conflict_copy.json"
+    },
+    {
+      "id": "166_merge_live_sync_json_csv_md_auto_converge_zero_conflict_copy",
+      "description": "Live 2-client HTTP Drive v3 sync auto-merges concurrent JSON, CSV, and Markdown edits with zero .conflict duplicates",
+      "fixture": "fixtures/166_merge_live_sync_json_csv_md_auto_converge_zero_conflict_copy.json"
+    },
+    {
+      "id": "167_merge_live_sync_true_conflict_falls_back_to_conflict_copy",
+      "description": "Live 2-client HTTP Drive v3 sync falls back safely to .conflict copy when semantic merge detects a true leaf conflict",
+      "fixture": "fixtures/167_merge_live_sync_true_conflict_falls_back_to_conflict_copy.json"
+    },
+    {
+      "id": "168_migrate_mirror_to_stream_cas_integrity_verified",
+      "description": "Mirror->Stream migration verifies 100% SHA-256/MD5 integrity, deduplicates blobs in CAS, and dehydrates clean files to CloudStubs",
+      "fixture": "fixtures/168_migrate_mirror_to_stream_cas_integrity_verified.json"
+    },
+    {
+      "id": "169_migrate_mirror_to_stream_pin_subtrees_preserved",
+      "description": "Mirror->Stream migration with --pin preserves offline-available subtrees as PinnedOffline while dehydrating unpinned files",
+      "fixture": "fixtures/169_migrate_mirror_to_stream_pin_subtrees_preserved.json"
+    },
+    {
+      "id": "170_migrate_mirror_to_stream_evict_lru_budget_enforcement",
+      "description": "Mirror->Stream migration with --evict-lru enforces deterministic disk cache budgets while strictly protecting pinned files",
+      "fixture": "fixtures/170_migrate_mirror_to_stream_evict_lru_budget_enforcement.json"
+    },
+    {
+      "id": "171_migrate_mirror_to_stream_dirty_and_corrupt_refusal",
+      "description": "Mirror->Stream migration preserves dirty edits and refuses to dehydrate bit-rotted files failing SHA-256/MD5 verification",
+      "fixture": "fixtures/171_migrate_mirror_to_stream_dirty_and_corrupt_refusal.json"
+    },
+    {
+      "id": "172_migrate_stream_to_mirror_cas_and_http_hydration",
+      "description": "Stream->Mirror migration materializes CAS-cached blobs locally and hydrates missing stubs via Drive v3 HTTP",
+      "fixture": "fixtures/172_migrate_stream_to_mirror_cas_and_http_hydration.json"
+    },
+    {
+      "id": "173_migrate_mirror_to_stream_mid_crash_recovery",
+      "description": "Simulated mid-migration crash during Mirror->Stream leaves WAL journal in_progress and resumes cleanly to completion",
+      "fixture": "fixtures/173_migrate_mirror_to_stream_mid_crash_recovery.json"
+    },
+    {
+      "id": "174_migrate_stream_to_mirror_mid_crash_recovery",
+      "description": "Simulated mid-migration crash during Stream->Mirror recovers cleanly from WAL journal with 100% byte fidelity",
+      "fixture": "fixtures/174_migrate_stream_to_mirror_mid_crash_recovery.json"
+    },
+    {
+      "id": "175_migrate_roundtrip_mirror_stream_mirror_byte_exact",
+      "description": "Full Mirror->Stream->Mirror round-trip preserves 100% byte-for-byte SHA-256 and MD5 identity across all files",
+      "fixture": "fixtures/175_migrate_roundtrip_mirror_stream_mirror_byte_exact.json"
+    },
+    {
+      "id": "176_migrate_mode_workflow_status_and_json_e2e",
+      "description": "End-to-end Mirror<->Stream migration workflow verifies JSON report round-trip and SQLite status cache residency counters",
+      "fixture": "fixtures/176_migrate_mode_workflow_status_and_json_e2e.json"
+    },
+    {
+      "id": "177_migrate_mode_idempotent_noop_and_audit_trail",
+      "description": "Re-running migrate-mode in target mode is an idempotent no-op and records full SQLite audit_log events",
+      "fixture": "fixtures/177_migrate_mode_idempotent_noop_and_audit_trail.json"
+    },
+    {
+      "id": "178_gdriveignore_wildcards_star_globstar_question_classes",
+      "description": ".gdriveignore engine accurately matches *, **, ?, and character classes across nested paths",
+      "fixture": "fixtures/178_gdriveignore_wildcards_star_globstar_question_classes.json"
+    },
+    {
+      "id": "179_gdriveignore_negation_precedence_and_dir_only",
+      "description": ".gdriveignore engine enforces last-rule-wins !pattern negation precedence and dir-only trailing-slash pruning",
+      "fixture": "fixtures/179_gdriveignore_negation_precedence_and_dir_only.json"
+    },
+    {
+      "id": "180_gdriveignore_anchored_paths_comments_and_escapes",
+      "description": ".gdriveignore engine honors anchored /paths, # comments, escaped \\#/\\!, and escaped trailing spaces",
+      "fixture": "fixtures/180_gdriveignore_anchored_paths_comments_and_escapes.json"
+    },
+    {
+      "id": "181_gdriveignore_max_size_policy_units_and_enforcement",
+      "description": ".gdriveignore max-size policy parses B/KB/KiB/MB/MiB/GB/GiB units and enforces exact strict-greater-than threshold",
+      "fixture": "fixtures/181_gdriveignore_max_size_policy_units_and_enforcement.json"
+    },
+    {
+      "id": "182_gdriveignore_nested_subdirectory_scoping",
+      "description": "Root and nested subdirectory .gdriveignore files scope rules to their subtrees with child precedence",
+      "fixture": "fixtures/182_gdriveignore_nested_subdirectory_scoping.json"
+    },
+    {
+      "id": "183_gdriveignore_sync_planner_and_live_scan_integration",
+      "description": ".gdriveignore glob and max-size rules filter local scan and three-way sync planning cleanly",
+      "fixture": "fixtures/183_gdriveignore_sync_planner_and_live_scan_integration.json"
+    },
+    {
+      "id": "184_gdriveignore_existing_tracked_file_never_remote_trashed",
+      "description": "Adding an already-synced file to .gdriveignore never triggers accidental remote deletion (TrashRemote)",
+      "fixture": "fixtures/184_gdriveignore_existing_tracked_file_never_remote_trashed.json"
+    },
+    {
+      "id": "185_gdriveignore_adversarial_glob_linear_time_safety",
+      "description": "Polynomial-time DP glob engine defeats pathological ReDoS wildcard and globstar patterns in milliseconds",
+      "fixture": "fixtures/185_gdriveignore_adversarial_glob_linear_time_safety.json"
+    },
+    {
+      "id": "186_pass9_full_stack_collaboration_and_migration_e2e",
+      "description": "Complete Pass 9 E2E combining .gdriveignore filtering, 3-way JSON/CSV/Markdown auto-merge, and crash-safe Mirror<->Stream migration",
+      "fixture": "fixtures/186_pass9_full_stack_collaboration_and_migration_e2e.json"
     }
   ]
 }

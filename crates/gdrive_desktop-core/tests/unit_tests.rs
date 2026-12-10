@@ -3005,3 +3005,219 @@ fn multi_account_toml_isolation_and_status_all_unit() {
     assert_eq!(status.healthy_accounts, 2);
     assert_eq!(status.errored_accounts, 0);
 }
+
+#[test]
+fn semantic_merge_json_disjoint_and_conflict_unit() {
+    use gdrive_desktop_core::{merge_json_3way, MergeOutcome};
+
+    let base = br#"{"db":{"host":"localhost","port":5432},"features":["a","b"],"keep":true}"#;
+    let local = br#"{"db":{"host":"db.internal","port":5432},"features":["a","b"],"keep":true,"local_only":1}"#;
+    let remote = br#"{"db":{"host":"localhost","port":6432},"features":["a","b"],"keep":true,"remote_only":2}"#;
+
+    let res = merge_json_3way(base, local, remote);
+    assert_eq!(res.outcome, MergeOutcome::CleanMerge);
+    assert!(res.conflicts.is_empty());
+    let merged: serde_json::Value =
+        serde_json::from_slice(res.merged_bytes.as_ref().unwrap()).unwrap();
+    assert_eq!(merged["db"]["host"], "db.internal");
+    assert_eq!(merged["db"]["port"], 6432);
+    assert_eq!(merged["local_only"], 1);
+    assert_eq!(merged["remote_only"], 2);
+
+    // Same leaf divergence -> deterministic conflict with JSON Pointer location.
+    let local_bad = br#"{"db":{"host":"local.db","port":5432}}"#;
+    let remote_bad = br#"{"db":{"host":"remote.db","port":5432}}"#;
+    let conflict = merge_json_3way(base, local_bad, remote_bad);
+    assert_eq!(conflict.outcome, MergeOutcome::Conflict);
+    assert!(conflict.merged_bytes.is_none());
+    assert!(conflict
+        .conflicts
+        .iter()
+        .any(|c| c.location == "/db/host" && c.kind == "json_value_conflict"));
+}
+
+#[test]
+fn semantic_merge_csv_primary_key_and_rfc4180_unit() {
+    use gdrive_desktop_core::{merge_csv_3way, CsvMergeConfig, MergeOutcome};
+
+    let base = b"id,name,note\r\n1,\"Alice, Jr.\",\"says \"\"hi\"\"\"\r\n2,Bob,initial\r\n3,Carol,keep\r\n";
+    let local = b"id,name,note\r\n1,\"Alice, Jr.\",\"says \"\"hello\"\"\"\r\n2,Bob,initial\r\n4,Dave,\"line1\nline2\"\r\n";
+    let remote = b"id,name,note\r\n1,\"Alice, Sr.\",\"says \"\"hi\"\"\"\r\n2,Bob,updated-remote\r\n3,Carol,keep\r\n5,Eve,new\r\n";
+
+    let res = merge_csv_3way(base, local, remote, &CsvMergeConfig::default());
+    assert_eq!(res.outcome, MergeOutcome::CleanMerge);
+    let out = String::from_utf8(res.merged_bytes.unwrap()).unwrap();
+    assert!(out.contains("\r\n"));
+    assert!(out.contains("\"Alice, Sr.\""));
+    assert!(out.contains("\"says \"\"hello\"\"\""));
+    assert!(out.contains("2,Bob,updated-remote"));
+    assert!(!out.contains("3,Carol"));
+    assert!(out.contains("4,Dave,\"line1\nline2\""));
+    assert!(out.contains("5,Eve,new"));
+
+    // Same cell divergence must conflict cleanly.
+    let local_c = b"id,name,note\r\n2,Bob,local-note\r\n";
+    let remote_c = b"id,name,note\r\n2,Bob,remote-note\r\n";
+    let base_c = b"id,name,note\r\n2,Bob,base-note\r\n";
+    let cres = merge_csv_3way(base_c, local_c, remote_c, &CsvMergeConfig::default());
+    assert_eq!(cres.outcome, MergeOutcome::Conflict);
+    assert_eq!(cres.conflicts[0].location, "row[id=2].note");
+}
+
+#[test]
+fn semantic_merge_markdown_lcs_clean_and_markers_unit() {
+    use gdrive_desktop_core::{merge_text_3way, ConflictFallbackPolicy, MergeOutcome};
+
+    let base = b"# Roadmap\n\n## Q1\n- Ship core\n\n## Q2\n- Ship sync\n";
+    let local = b"# Roadmap\n\n## Q1\n- Ship core\n- Ship FastCDC\n\n## Q2\n- Ship sync\n";
+    let remote = b"# Roadmap\n\n## Q1\n- Ship core\n\n## Q2\n- Ship sync\n- Ship VFS\n";
+
+    let clean = merge_text_3way(base, local, remote, ConflictFallbackPolicy::ConflictCopy);
+    assert_eq!(clean.outcome, MergeOutcome::CleanMerge);
+    let text = String::from_utf8(clean.merged_bytes.unwrap()).unwrap();
+    assert!(text.contains("- Ship FastCDC"));
+    assert!(text.contains("- Ship VFS"));
+
+    // Overlapping edit on same line -> markers under InlineMarkers, None under ConflictCopy.
+    let l_overlap = b"# Roadmap\n\n## Q1\n- Local goal\n\n## Q2\n- Ship sync\n";
+    let r_overlap = b"# Roadmap\n\n## Q1\n- Remote goal\n\n## Q2\n- Ship sync\n";
+    let markers = merge_text_3way(
+        base,
+        l_overlap,
+        r_overlap,
+        ConflictFallbackPolicy::InlineMarkers,
+    );
+    assert_eq!(markers.outcome, MergeOutcome::ConflictWithMarkers);
+    let mtext = String::from_utf8(markers.merged_bytes.unwrap()).unwrap();
+    assert!(mtext.contains("<<<<<<< LOCAL"));
+    assert!(mtext.contains("- Local goal"));
+    assert!(mtext.contains("======="));
+    assert!(mtext.contains("- Remote goal"));
+    assert!(mtext.contains(">>>>>>> REMOTE"));
+
+    let copy = merge_text_3way(
+        base,
+        l_overlap,
+        r_overlap,
+        ConflictFallbackPolicy::ConflictCopy,
+    );
+    assert_eq!(copy.outcome, MergeOutcome::Conflict);
+    assert!(copy.merged_bytes.is_none());
+}
+
+#[test]
+fn gdriveignore_rules_negation_dir_only_anchored_and_max_size_unit() {
+    use gdrive_desktop_core::{parse_size_limit, IgnoreMatcher, IgnoreReason};
+
+    let rules = "\
+# Comment line
+*.log
+!important.log
+build/
+/root-only.txt
+docs/**/draft?.md
+max-size: 10KB
+";
+    let matcher = IgnoreMatcher::parse(rules).unwrap();
+    assert_eq!(matcher.max_size_bytes(), Some(10_000));
+    assert_eq!(parse_size_limit("5MiB").unwrap(), 5 * 1024 * 1024);
+
+    assert!(matcher.is_ignored("debug.log", false, Some(10)));
+    assert!(matcher.is_ignored("a/b/debug.log", false, Some(10)));
+    assert!(!matcher.is_ignored("a/b/important.log", false, Some(10)));
+
+    // Directory-only `build/` matches dir and descendants, NOT a regular file named `build`.
+    assert!(matcher.is_ignored("build", true, None));
+    assert!(matcher.is_ignored("build/out.o", false, Some(10)));
+    assert!(!matcher.is_ignored("build", false, Some(10)));
+
+    // Anchored `/root-only.txt` matches root only.
+    assert!(matcher.is_ignored("root-only.txt", false, Some(10)));
+    assert!(!matcher.is_ignored("sub/root-only.txt", false, Some(10)));
+
+    // Globstar + single-char `?`.
+    assert!(matcher.is_ignored("docs/draft1.md", false, Some(10)));
+    assert!(matcher.is_ignored("docs/a/b/draftX.md", false, Some(10)));
+    assert!(!matcher.is_ignored("docs/a/b/draft10.md", false, Some(10)));
+
+    // Exact max-size threshold.
+    assert!(!matcher.is_ignored("ok.bin", false, Some(10_000)));
+    let big = matcher.evaluate("big.bin", false, Some(10_001));
+    assert!(big.ignored);
+    assert_eq!(
+        big.reason,
+        IgnoreReason::ExceedsMaxSize {
+            file_size: 10_001,
+            max_size_bytes: 10_000,
+        }
+    );
+}
+
+#[test]
+fn migrate_mode_mirror_stream_crash_recovery_and_pin_unit() {
+    use gdrive_desktop_core::{
+        md5_hex, migrate_sync_mode, parse_cloud_stub, sha256_hex, DbItemRecord, DriveFile,
+        FileResidency, GDriveError, MigrateModeOptions, SyncDb, SyncMode,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("acct");
+    std::fs::create_dir_all(root.join("Pinned")).unwrap();
+    let db_path = root.join(".gdrive-sync.db");
+    let mut db = SyncDb::open(&db_path).unwrap();
+
+    let files = vec![
+        ("f1", "Pinned/spec.txt", b"pinned-important-data".to_vec()),
+        ("f2", "archive_a.bin", vec![b'A'; 4096]),
+        ("f3", "archive_b.bin", vec![b'B'; 4096]),
+    ];
+
+    for (id, rel, data) in &files {
+        let p = root.join(rel);
+        std::fs::write(&p, data).unwrap();
+        let mut df = DriveFile::regular(*id, *rel, md5_hex(data)).with_size(data.len() as u64);
+        df.sha256_checksum = Some(sha256_hex(data));
+        let mut rec = DbItemRecord::from_drive_file(&df, Some((*rel).to_string()), 100, None);
+        rec.residency = FileResidency::Cached;
+        rec.cached_bytes = data.len() as u64;
+        db.upsert_item(&rec).unwrap();
+    }
+
+    // 1. Simulate crash after migrating 1 file (Mirror -> Stream with --pin Pinned).
+    let mut crash_opts = MigrateModeOptions::to_stream().with_pin("Pinned");
+    crash_opts.crash_after_files = Some(1);
+    let err = migrate_sync_mode(&root, &mut db, None, &crash_opts).unwrap_err();
+    assert!(matches!(
+        err,
+        GDriveError::SimulatedMigrationCrash { files_migrated: 1 }
+    ));
+    assert!(db.get_active_migration_journal().unwrap().is_some());
+
+    // 2. Resume cleanly without crash hook.
+    let resume_opts = MigrateModeOptions::to_stream().with_pin("Pinned");
+    let report = migrate_sync_mode(&root, &mut db, None, &resume_opts).unwrap();
+    assert!(report.completed);
+    assert!(report.resumed_from_crash);
+    assert_eq!(db.get_sync_mode().unwrap(), Some(SyncMode::StreamFiles));
+    assert_eq!(
+        std::fs::read(root.join("Pinned/spec.txt")).unwrap(),
+        b"pinned-important-data"
+    );
+    assert!(parse_cloud_stub(&std::fs::read(root.join("archive_a.bin")).unwrap()).is_some());
+    assert!(parse_cloud_stub(&std::fs::read(root.join("archive_b.bin")).unwrap()).is_some());
+
+    // 3. Migrate back Stream -> Mirror purely from verified local CAS (zero network!).
+    let back = migrate_sync_mode(&root, &mut db, None, &MigrateModeOptions::to_mirror()).unwrap();
+    assert!(back.completed);
+    assert_eq!(back.files_hydrated_from_cas, 2);
+    assert_eq!(db.get_sync_mode().unwrap(), Some(SyncMode::Mirror));
+    assert_eq!(
+        std::fs::read(root.join("archive_a.bin")).unwrap(),
+        vec![b'A'; 4096]
+    );
+    assert_eq!(
+        std::fs::read(root.join("archive_b.bin")).unwrap(),
+        vec![b'B'; 4096]
+    );
+}

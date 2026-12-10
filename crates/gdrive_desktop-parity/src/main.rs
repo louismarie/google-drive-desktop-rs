@@ -3,6 +3,7 @@
 mod pass6_eval;
 mod pass7_eval;
 mod pass8_eval;
+mod pass9_eval;
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
@@ -648,10 +649,20 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
                     Some(res) => res,
                     None => match pass7_eval::eval_pass7_fixture(&kind_owned, fixture.clone()) {
                         Some(res) => res,
-                        None => match pass8_eval::eval_pass8_fixture(&kind_owned, fixture) {
-                            Some(res) => res,
-                            None => Err(format!("unknown fixture kind: {kind_owned}").into()),
-                        },
+                        None => {
+                            match pass8_eval::eval_pass8_fixture(&kind_owned, fixture.clone()) {
+                                Some(res) => res,
+                                None => {
+                                    match pass9_eval::eval_pass9_fixture(&kind_owned, fixture) {
+                                        Some(res) => res,
+                                        None => {
+                                            Err(format!("unknown fixture kind: {kind_owned}")
+                                                .into())
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
                 }
             }

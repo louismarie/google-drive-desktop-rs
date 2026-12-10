@@ -632,3 +632,123 @@ fn cli_multi_account_status_all_json_and_overlap_rejection() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_migrate_mode_and_merge_subcommands() {
+    use gdrive_desktop_core::{
+        md5_hex, parse_cloud_stub, sha256_hex, DbItemRecord, DriveFile, FileResidency, SyncDb,
+    };
+
+    let dir = fresh_temp_dir("migrate_merge_cli");
+    fs::create_dir_all(dir.join("Offline")).unwrap();
+    let db_path = dir.join(".gdrive-sync.db");
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        for (id, rel, content) in [
+            (
+                "f_pin",
+                "Offline/handbooks.txt",
+                b"always-offline".as_slice(),
+            ),
+            ("f_cold", "archive.bin", b"cold-payload-bytes".as_slice()),
+        ] {
+            fs::write(dir.join(rel), content).unwrap();
+            let mut df =
+                DriveFile::regular(id, rel, md5_hex(content)).with_size(content.len() as u64);
+            df.sha256_checksum = Some(sha256_hex(content));
+            let mut rec = DbItemRecord::from_drive_file(&df, Some(rel.to_string()), 10, None);
+            rec.residency = FileResidency::Cached;
+            rec.cached_bytes = content.len() as u64;
+            db.upsert_item(&rec).unwrap();
+        }
+    }
+
+    // 1. `migrate-mode --to stream --pin Offline --json`
+    let to_stream = bin_cmd()
+        .args([
+            "migrate-mode",
+            "--to",
+            "stream",
+            "--local",
+            dir.to_str().unwrap(),
+            "--pin",
+            "Offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        to_stream.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&to_stream.stderr)
+    );
+    let stream_json: serde_json::Value = serde_json::from_slice(&to_stream.stdout).unwrap();
+    assert_eq!(stream_json["completed"], true);
+    assert_eq!(stream_json["files_pinned_offline"], 1);
+    assert_eq!(stream_json["files_dehydrated_to_stub"], 1);
+    assert!(parse_cloud_stub(&fs::read(dir.join("archive.bin")).unwrap()).is_some());
+    assert_eq!(
+        fs::read(dir.join("Offline/handbooks.txt")).unwrap(),
+        b"always-offline"
+    );
+
+    // 2. `migrate-mode --to mirror --json` restores archive.bin purely from CAS!
+    let to_mirror = bin_cmd()
+        .args([
+            "migrate-mode",
+            "--to",
+            "mirror",
+            "--local",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        to_mirror.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&to_mirror.stderr)
+    );
+    let mirror_json: serde_json::Value = serde_json::from_slice(&to_mirror.stdout).unwrap();
+    assert_eq!(mirror_json["completed"], true);
+    assert_eq!(mirror_json["files_hydrated_from_cas"], 1);
+    assert_eq!(
+        fs::read(dir.join("archive.bin")).unwrap(),
+        b"cold-payload-bytes"
+    );
+
+    // 3. `merge` CLI subcommand on JSON disjoint edits.
+    let base_p = dir.join("base.json");
+    let local_p = dir.join("local.json");
+    let remote_p = dir.join("remote.json");
+    let out_p = dir.join("merged.json");
+    fs::write(&base_p, r#"{"a":1,"b":2}"#).unwrap();
+    fs::write(&local_p, r#"{"a":10,"b":2}"#).unwrap();
+    fs::write(&remote_p, r#"{"a":1,"b":20}"#).unwrap();
+
+    let merge_out = bin_cmd()
+        .args([
+            "merge",
+            "--base",
+            base_p.to_str().unwrap(),
+            "--local",
+            local_p.to_str().unwrap(),
+            "--remote",
+            remote_p.to_str().unwrap(),
+            "--out",
+            out_p.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        merge_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merged_val: serde_json::Value = serde_json::from_slice(&fs::read(&out_p).unwrap()).unwrap();
+    assert_eq!(merged_val["a"], 10);
+    assert_eq!(merged_val["b"], 20);
+
+    let _ = fs::remove_dir_all(&dir);
+}

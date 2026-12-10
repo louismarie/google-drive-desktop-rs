@@ -86,6 +86,9 @@ pub enum GDriveError {
     #[error("simulated mid-download crash after {bytes_downloaded} byte(s)")]
     SimulatedDownloadCrash { bytes_downloaded: u64 },
 
+    #[error("simulated mid-migration crash after {files_migrated} file(s)")]
+    SimulatedMigrationCrash { files_migrated: usize },
+
     #[error("authentication error (status={status:?}): {message}")]
     Auth {
         status: Option<u16>,

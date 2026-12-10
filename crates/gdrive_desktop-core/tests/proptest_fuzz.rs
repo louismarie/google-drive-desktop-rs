@@ -2015,4 +2015,217 @@ proptest! {
             prop_assert!(validate_multi_account_isolation(&bad).is_err());
         }
     }
+
+    #[test]
+    fn prop_json_3way_disjoint_merge_commutative_and_lossless(
+        base_vals in prop::collection::vec(0i64..1000, 6),
+        local_val in 1000i64..2000,
+        remote_val in 2000i64..3000,
+        local_extra in "[a-z]{1,8}",
+        remote_extra in "[a-z]{1,8}",
+    ) {
+        use gdrive_desktop_core::{merge_json_3way, MergeOutcome};
+
+        let base = serde_json::json!({
+            "a": base_vals[0],
+            "b": base_vals[1],
+            "nested": {
+                "x": base_vals[2],
+                "y": base_vals[3],
+                "z": base_vals[4]
+            },
+            "keep": base_vals[5]
+        });
+        let mut local = base.clone();
+        local["a"] = serde_json::json!(local_val);
+        local["nested"]["x"] = serde_json::json!(local_val + 1);
+        local["local_added"] = serde_json::json!(local_extra);
+
+        let mut remote = base.clone();
+        remote["b"] = serde_json::json!(remote_val);
+        remote["nested"]["y"] = serde_json::json!(remote_val + 1);
+        remote["remote_added"] = serde_json::json!(remote_extra);
+
+        let b_bytes = serde_json::to_vec(&base).unwrap();
+        let l_bytes = serde_json::to_vec(&local).unwrap();
+        let r_bytes = serde_json::to_vec(&remote).unwrap();
+
+        let lr = merge_json_3way(&b_bytes, &l_bytes, &r_bytes);
+        let rl = merge_json_3way(&b_bytes, &r_bytes, &l_bytes);
+        prop_assert_eq!(lr.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(rl.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(&lr.merged_bytes, &rl.merged_bytes);
+
+        let merged: serde_json::Value =
+            serde_json::from_slice(lr.merged_bytes.as_ref().unwrap()).unwrap();
+        prop_assert_eq!(&merged["a"], &serde_json::json!(local_val));
+        prop_assert_eq!(&merged["b"], &serde_json::json!(remote_val));
+        prop_assert_eq!(&merged["nested"]["x"], &serde_json::json!(local_val + 1));
+        prop_assert_eq!(&merged["nested"]["y"], &serde_json::json!(remote_val + 1));
+        prop_assert_eq!(&merged["nested"]["z"], &serde_json::json!(base_vals[4]));
+        prop_assert_eq!(&merged["keep"], &serde_json::json!(base_vals[5]));
+    }
+
+    #[test]
+    fn prop_json_3way_arbitrary_never_panics_and_obeys_identities(
+        b_raw in ".*",
+        l_raw in ".*",
+        r_raw in ".*",
+    ) {
+        use gdrive_desktop_core::{merge_json_3way, MergeOutcome};
+
+        let _ = merge_json_3way(b_raw.as_bytes(), l_raw.as_bytes(), r_raw.as_bytes());
+        let valid = serde_json::json!({"k": b_raw, "v": l_raw});
+        let vb = serde_json::to_vec(&valid).unwrap();
+        let id = merge_json_3way(&vb, &vb, &vb);
+        prop_assert_eq!(id.outcome, MergeOutcome::CleanMerge);
+    }
+
+    #[test]
+    fn prop_csv_rfc4180_roundtrip_and_disjoint_merge(
+        cell_a in "[a-zA-Z0-9,\" \n]{0,24}",
+        cell_b in "[a-zA-Z0-9,\" \n]{0,24}",
+        cell_c in "[a-zA-Z0-9,\" \n]{0,24}",
+    ) {
+        use gdrive_desktop_core::{merge_csv_3way, CsvMergeConfig, MergeOutcome};
+
+        fn q(s: &str) -> String {
+            if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        }
+
+        let base = format!("id,c1,c2\n1,{},{}\n2,orig1,orig2\n", q(&cell_a), q(&cell_b));
+        let local = format!("id,c1,c2\n1,{},{}\n2,orig1,orig2\n", q(&cell_c), q(&cell_b));
+        let remote = format!("id,c1,c2\n1,{},{}\n2,orig1,{}\n", q(&cell_a), q(&cell_b), q(&cell_c));
+
+        let lr = merge_csv_3way(
+            base.as_bytes(),
+            local.as_bytes(),
+            remote.as_bytes(),
+            &CsvMergeConfig::default(),
+        );
+        let rl = merge_csv_3way(
+            base.as_bytes(),
+            remote.as_bytes(),
+            local.as_bytes(),
+            &CsvMergeConfig::default(),
+        );
+        prop_assert_eq!(lr.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(rl.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(&lr.merged_bytes, &rl.merged_bytes);
+    }
+
+    #[test]
+    fn prop_text_lcs_3way_identities_and_no_panic(
+        base_lines in prop::collection::vec("[a-z0-9 ]{0,12}", 0..16),
+        local_lines in prop::collection::vec("[a-z0-9 ]{0,12}", 0..16),
+        remote_lines in prop::collection::vec("[a-z0-9 ]{0,12}", 0..16),
+    ) {
+        use gdrive_desktop_core::{merge_text_3way, ConflictFallbackPolicy, MergeOutcome};
+
+        let b = base_lines.join("\n");
+        let l = local_lines.join("\n");
+        let r = remote_lines.join("\n");
+
+        // Identity laws: merge(B, B, R) == R, merge(B, L, B) == L, merge(B, X, X) == X.
+        let m1 = merge_text_3way(b.as_bytes(), b.as_bytes(), r.as_bytes(), ConflictFallbackPolicy::ConflictCopy);
+        prop_assert_eq!(m1.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(m1.merged_bytes.as_deref(), Some(r.as_bytes()));
+
+        let m2 = merge_text_3way(b.as_bytes(), l.as_bytes(), b.as_bytes(), ConflictFallbackPolicy::ConflictCopy);
+        prop_assert_eq!(m2.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(m2.merged_bytes.as_deref(), Some(l.as_bytes()));
+
+        let m3 = merge_text_3way(b.as_bytes(), l.as_bytes(), l.as_bytes(), ConflictFallbackPolicy::ConflictCopy);
+        prop_assert_eq!(m3.outcome, MergeOutcome::CleanMerge);
+        prop_assert_eq!(m3.merged_bytes.as_deref(), Some(l.as_bytes()));
+
+        // Arbitrary 3-way merge never panics under either policy.
+        let _ = merge_text_3way(b.as_bytes(), l.as_bytes(), r.as_bytes(), ConflictFallbackPolicy::InlineMarkers);
+    }
+
+    #[test]
+    fn prop_gdriveignore_never_panics_and_enforces_exact_max_size(
+        raw_rules in "[a-z0-9/*?!#_.\\-\n ]{0,80}",
+        rel_path in "[a-z0-9][a-z0-9_.-]{0,7}(/[a-z0-9][a-z0-9_.-]{0,7}){0,4}",
+        max_sz in 0u64..100_000u64,
+        file_sz in 0u64..200_000u64,
+    ) {
+        use gdrive_desktop_core::IgnoreMatcher;
+
+        if let Ok(mut matcher) = IgnoreMatcher::parse(&raw_rules) {
+            let _ = matcher.evaluate(&rel_path, false, Some(file_sz));
+            let _ = matcher.evaluate(&rel_path, true, None);
+            matcher.set_max_size_bytes(Some(max_sz));
+            let dec = matcher.evaluate(&rel_path, false, Some(file_sz));
+            if file_sz > max_sz {
+                prop_assert!(dec.ignored);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_migrate_mode_never_dehydrates_pinned_or_dirty(
+        file_count in 1usize..=4usize,
+        pin_mask in any::<u8>(),
+        dirty_mask in any::<u8>(),
+        budget in 0u64..8_192u64,
+    ) {
+        use gdrive_desktop_core::{
+            md5_hex, migrate_sync_mode, parse_cloud_stub, sha256_hex, DbItemRecord, DriveFile,
+            FileResidency, MigrateModeOptions, SyncDb,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mig_prop");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut db = SyncDb::open_in_memory().unwrap();
+
+        let mut opts = MigrateModeOptions::to_stream().with_evict_lru_bytes(budget);
+        let mut expected_pinned = Vec::new();
+        let mut expected_dirty = Vec::new();
+
+        for i in 0..file_count {
+            let fid = format!("f_{i}");
+            let rel = format!("dir_{i}/file_{i}.dat");
+            let data = vec![b'a' + (i as u8 % 26); 512 * (i + 1)];
+            let full = root.join(&rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, &data).unwrap();
+
+            let mut df = DriveFile::regular(&fid, format!("file_{i}.dat"), md5_hex(&data))
+                .with_size(data.len() as u64);
+            df.sha256_checksum = Some(sha256_hex(&data));
+            let mut rec = DbItemRecord::from_drive_file(&df, Some(rel.clone()), (i as i64 + 1) * 100, None);
+            rec.residency = FileResidency::Cached;
+            rec.cached_bytes = data.len() as u64;
+            rec.last_accessed_ns = (i as i64 + 1) * 100;
+
+            let is_pin = ((pin_mask >> (i % 8)) & 1) == 1;
+            let is_dirty = ((dirty_mask >> (i % 8)) & 1) == 1;
+            if is_dirty {
+                rec.locally_dirty = true;
+                expected_dirty.push((fid.clone(), rel.clone(), data.clone()));
+            } else if is_pin {
+                opts.pin_paths.push(format!("dir_{i}"));
+                expected_pinned.push((fid.clone(), rel.clone(), data.clone()));
+            }
+            db.upsert_item(&rec).unwrap();
+        }
+
+        let report = migrate_sync_mode(&root, &mut db, None, &opts).unwrap();
+        prop_assert!(report.completed);
+
+        // Invariant: EVERY pinned file and EVERY dirty file MUST remain materialized & byte-exact!
+        for (fid, rel, data) in expected_pinned.iter().chain(expected_dirty.iter()) {
+            let on_disk = std::fs::read(root.join(rel)).unwrap();
+            prop_assert!(parse_cloud_stub(&on_disk).is_none());
+            prop_assert_eq!(&on_disk, data);
+            prop_assert!(!report.dehydrated_file_ids.contains(fid));
+        }
+    }
 }

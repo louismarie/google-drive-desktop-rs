@@ -1070,6 +1070,7 @@ fn sync_single_account(
             },
             max_delete_percent: acct.max_delete_percent,
             allow_mass_delete: acct.allow_mass_delete,
+            ..SyncPlanConfig::default()
         };
 
         let mut client =

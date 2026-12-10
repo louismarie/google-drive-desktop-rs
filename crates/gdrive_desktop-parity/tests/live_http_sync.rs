@@ -1965,3 +1965,151 @@ fn live_pass7_search_share_trash_scrub_and_mass_delete_breaker() {
         "doc-body-content-2"
     );
 }
+
+#[test]
+fn live_pass9_semantic_merge_gdriveignore_and_migrate_mode_e2e() {
+    use gdrive_desktop_core::{parse_cloud_stub, MigrateModeOptions, SyncMode};
+
+    let server = LiveMockDriveServer::start().unwrap();
+    server.seed_file(
+        DriveFile::regular("f_cfg", "config.json", "").with_mime_type("application/json"),
+        br#"{"app":"drive","pool":4,"debug":false}"#.to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_tbl", "metrics.csv", "").with_mime_type("text/csv"),
+        b"id,owner,status\n1,alice,open\n2,bob,open\n".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_doc", "notes.md", "").with_mime_type("text/markdown"),
+        b"# Notes\n\n## Alpha\nline a\n\n## Beta\nline b\n".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("client_a");
+    let root_b = tmp.path().join("client_b");
+    let cfg_a = SyncPlanConfig {
+        semantic_auto_merge: true,
+        ..SyncPlanConfig::default()
+    };
+    let cfg_b = SyncPlanConfig {
+        semantic_auto_merge: true,
+        ..SyncPlanConfig::default()
+    };
+
+    let mut client_a = DiskSyncClient::open(
+        &root_a,
+        root_a.join(".gdrive-sync.db"),
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        cfg_a,
+    )
+    .unwrap();
+    let mut client_b = DiskSyncClient::open(
+        &root_b,
+        root_b.join(".gdrive-sync.db"),
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        cfg_b,
+    )
+    .unwrap();
+
+    // Initial convergence.
+    client_a.sync_once().unwrap();
+    client_b.sync_once().unwrap();
+
+    // 1. Disjoint concurrent edits across JSON, CSV, and Markdown -> ZERO `.conflict` copies!
+    fs::write(
+        root_a.join("config.json"),
+        br#"{"app":"drive","pool":16,"debug":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        root_a.join("metrics.csv"),
+        b"id,owner,status\n1,alice,done\n2,bob,open\n",
+    )
+    .unwrap();
+    fs::write(
+        root_a.join("notes.md"),
+        b"# Notes\n\n## Alpha\nline a from A\n\n## Beta\nline b\n",
+    )
+    .unwrap();
+    client_a.sync_once().unwrap();
+
+    fs::write(
+        root_b.join("config.json"),
+        br#"{"app":"drive","pool":4,"debug":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        root_b.join("metrics.csv"),
+        b"id,owner,status\n1,alice,open\n2,bob,done\n",
+    )
+    .unwrap();
+    fs::write(
+        root_b.join("notes.md"),
+        b"# Notes\n\n## Alpha\nline a\n\n## Beta\nline b from B\n",
+    )
+    .unwrap();
+    let rep_b = client_b.sync_once().unwrap();
+    assert_eq!(rep_b.conflicts_auto_merged, 3);
+    assert_eq!(rep_b.conflicts_preserved, 0);
+    assert!(client_b.list_conflicts(false).unwrap().is_empty());
+
+    // Client A pulls merged state and both match byte-for-byte.
+    client_a.sync_once().unwrap();
+    let merged_cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(root_a.join("config.json")).unwrap()).unwrap();
+    assert_eq!(merged_cfg["pool"], 16);
+    assert_eq!(merged_cfg["debug"], true);
+    let merged_csv = fs::read_to_string(root_a.join("metrics.csv")).unwrap();
+    assert!(merged_csv.contains("1,alice,done"));
+    assert!(merged_csv.contains("2,bob,done"));
+    let merged_md = fs::read_to_string(root_a.join("notes.md")).unwrap();
+    assert!(merged_md.contains("line a from A"));
+    assert!(merged_md.contains("line b from B"));
+
+    // 2. `.gdriveignore` + `max-size` skips ignored/oversized local files cleanly.
+    fs::write(
+        root_a.join(".gdriveignore"),
+        "*.tmp_ign\nbuild/\nmax-size: 512B\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root_a.join("build")).unwrap();
+    fs::write(root_a.join("skip.tmp_ign"), b"ignored").unwrap();
+    fs::write(root_a.join("build/artifact.o"), b"ignored-dir").unwrap();
+    fs::write(root_a.join("too_big.bin"), vec![0xAB; 600]).unwrap();
+    fs::write(root_a.join("small_ok.txt"), b"allowed").unwrap();
+    let ign_rep = client_a.sync_once().unwrap();
+    assert_eq!(ign_rep.uploads, 1);
+    assert!(ign_rep
+        .ignored_local_paths
+        .contains(&"skip.tmp_ign".to_string()));
+    assert!(ign_rep
+        .ignored_local_paths
+        .contains(&"too_big.bin".to_string()));
+
+    // 3. Crash-safe Mirror -> Stream (--pin config.json) -> Mirror online migration!
+    let mut crash_opts = MigrateModeOptions::to_stream().with_pin("config.json");
+    crash_opts.crash_after_files = Some(2);
+    assert!(matches!(
+        client_a.migrate_mode(&crash_opts),
+        Err(GDriveError::SimulatedMigrationCrash { files_migrated: 2 })
+    ));
+
+    let resumed = client_a
+        .migrate_mode(&MigrateModeOptions::to_stream().with_pin("config.json"))
+        .unwrap();
+    assert!(resumed.completed);
+    assert!(resumed.resumed_from_crash);
+    assert_eq!(client_a.sync_mode(), SyncMode::StreamFiles);
+    assert!(parse_cloud_stub(&fs::read(root_a.join("config.json")).unwrap()).is_none());
+    assert!(parse_cloud_stub(&fs::read(root_a.join("notes.md")).unwrap()).is_some());
+
+    let back = client_a
+        .migrate_mode(&MigrateModeOptions::to_mirror())
+        .unwrap();
+    assert!(back.completed);
+    assert_eq!(client_a.sync_mode(), SyncMode::Mirror);
+    assert_eq!(
+        fs::read_to_string(root_a.join("notes.md")).unwrap(),
+        merged_md
+    );
+}

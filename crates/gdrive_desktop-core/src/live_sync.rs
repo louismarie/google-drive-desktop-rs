@@ -2,6 +2,7 @@ use crate::cache::{
     parse_cloud_stub, plan_lru_eviction, render_cloud_stub, CacheEvictionReport, HydrationReport,
 };
 use crate::checksum::md5_hex;
+use crate::conflict_merge::{semantic_merge_3way, MergeOutcome, SemanticMergeConfig};
 use crate::db::{
     drive_token_key, AuditLogEntry, ConflictRecord, DbItemRecord, SyncDb, MY_DRIVE_TOKEN_KEY,
 };
@@ -11,6 +12,8 @@ use crate::http_drive::{
     write_bytes_atomically, DownloadResumeRequest, DriveHttpClient, FileMetadataPatch,
     UploadInitRequest,
 };
+use crate::ignore::IgnoreMatcher;
+use crate::migrate_mode::{migrate_sync_mode, MigrateModeOptions, ModeMigrationReport};
 use crate::model::{
     ConflictResolutionStrategy, DriveChange, DriveFile, DrivePermission, DriveRevision,
     FileResidency, PermissionGrantRequest, SharedDrive, StorageQuota, SyncMode, MIME_FOLDER,
@@ -62,6 +65,12 @@ pub struct LiveSyncReport {
     pub quota_resumed_drives: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_quota: Option<StorageQuota>,
+    #[serde(default)]
+    pub conflicts_auto_merged: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_merged_file_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_local_paths: Vec<String>,
 }
 
 /// Result returned by [`DiskSyncClient::resolve_conflict`].
@@ -117,6 +126,7 @@ pub struct DiskSyncClient {
     db: SyncDb,
     http: DriveHttpClient,
     config: SyncPlanConfig,
+    semantic_merge_config: SemanticMergeConfig,
 }
 
 impl DiskSyncClient {
@@ -129,7 +139,10 @@ impl DiskSyncClient {
     ) -> Result<Self, GDriveError> {
         let local_root = local_root.into();
         fs::create_dir_all(&local_root)?;
-        let db = SyncDb::open(db_path.as_ref())?;
+        let mut db = SyncDb::open(db_path.as_ref())?;
+        if db.get_sync_mode()?.is_none() {
+            db.set_sync_mode(config.sync_mode)?;
+        }
         let db_file_name = db_path
             .as_ref()
             .file_name()
@@ -140,6 +153,7 @@ impl DiskSyncClient {
             db,
             http,
             config,
+            semantic_merge_config: SemanticMergeConfig::default(),
         })
     }
 
@@ -176,6 +190,36 @@ impl DiskSyncClient {
     /// Sets explicit mass-delete override confirmation (`--allow-mass-delete`).
     pub fn set_allow_mass_delete(&mut self, allow: bool) {
         self.config.allow_mass_delete = allow;
+    }
+
+    /// Enables or disables automatic 3-way semantic conflict merging (JSON/CSV/Markdown) on
+    /// concurrent local + remote edits.
+    pub fn set_semantic_auto_merge(&mut self, enabled: bool) {
+        self.config.semantic_auto_merge = enabled;
+    }
+
+    /// Sets custom semantic merge options (CSV primary key, Markdown fallback policy, etc.).
+    pub fn set_semantic_merge_config(&mut self, cfg: SemanticMergeConfig) {
+        self.semantic_merge_config = cfg;
+    }
+
+    /// Returns the currently configured sync mode (`Mirror` vs `StreamFiles`).
+    pub fn sync_mode(&self) -> SyncMode {
+        self.config.sync_mode
+    }
+
+    /// Atomically and crash-safely migrates this synced account between Mirror and Stream Files
+    /// mode (with SHA-256/MD5 verification, CAS ingestion, `--pin` preservation, and optional
+    /// LRU budget eviction).
+    pub fn migrate_mode(
+        &mut self,
+        opts: &MigrateModeOptions,
+    ) -> Result<ModeMigrationReport, GDriveError> {
+        let report = migrate_sync_mode(&self.local_root, &mut self.db, Some(&self.http), opts)?;
+        if report.completed {
+            self.config.sync_mode = opts.target_mode;
+        }
+        Ok(report)
     }
 
     /// Executes a Google Drive API v3 `q=` search expression locally against SQLite WAL
@@ -1206,12 +1250,21 @@ impl DiskSyncClient {
         let local_files = local_scan.files;
         let local_id_to_rel = local_scan.id_to_rel;
         let skipped_special_entries = local_scan.skipped_special;
+        let ignored_local_paths = local_scan.ignored_paths;
         for skipped in &skipped_special_entries {
             self.db.append_audit_event(
                 "skipped_special_entry",
                 None,
                 Some(skipped),
                 "safely skipped non-regular filesystem entry (symlink, FIFO, socket, or device)",
+            )?;
+        }
+        for ignored in &ignored_local_paths {
+            self.db.append_audit_event(
+                "gdriveignore_skipped",
+                None,
+                Some(ignored),
+                "skipped local path matching .gdriveignore rule or max-size policy",
             )?;
         }
 
@@ -1279,6 +1332,8 @@ impl DiskSyncClient {
         let mut downloads = 0usize;
         let mut uploads = 0usize;
         let mut conflicts_preserved = 0usize;
+        let mut conflicts_auto_merged = 0usize;
+        let mut auto_merged_ids: BTreeSet<String> = BTreeSet::new();
         let mut readonly_violations = 0usize;
         let mut disk_path_by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut next_residency_map: BTreeMap<String, (FileResidency, u64, i64, bool)> =
@@ -1342,6 +1397,43 @@ impl DiskSyncClient {
                     );
 
                     let bytes = fs::read(&src_disk)?;
+
+                    // Attempt 3-way semantic structured conflict auto-merge (JSON/CSV/Markdown)
+                    // on concurrent EditEdit conflicts when enabled.
+                    if self.config.semantic_auto_merge && *reason == ConflictReason::EditEdit {
+                        if let Some(merged_uploaded) = self.try_semantic_auto_merge(
+                            file_id,
+                            original_name,
+                            &src_rel,
+                            &src_disk,
+                            &bytes,
+                            baseline_by_id.get(file_id),
+                            remote_files_map.get(file_id),
+                        )? {
+                            let merged_sz = merged_uploaded.size;
+                            disk_path_by_id.insert(file_id.clone(), src_disk.clone());
+                            remote_files_map.insert(merged_uploaded.id.clone(), merged_uploaded);
+                            let keep_residency = baseline_by_id
+                                .get(file_id)
+                                .map(|b| {
+                                    if b.residency == FileResidency::PinnedOffline {
+                                        FileResidency::PinnedOffline
+                                    } else {
+                                        FileResidency::Cached
+                                    }
+                                })
+                                .unwrap_or(FileResidency::Cached);
+                            next_residency_map.insert(
+                                file_id.clone(),
+                                (keep_residency, merged_sz, current_wall_ns(), false),
+                            );
+                            auto_merged_ids.insert(file_id.clone());
+                            conflicts_auto_merged += 1;
+                            uploads += 1;
+                            actions_executed += 1;
+                            continue;
+                        }
+                    }
 
                     if is_readonly_reason {
                         // Preserve user's edit safely inside `.gdrive-local-copies/` without ever
@@ -1810,6 +1902,11 @@ impl DiskSyncClient {
                     workspace,
                     ..
                 } => {
+                    if auto_merged_ids.contains(file_id) {
+                        // Already cleanly auto-merged & uploaded in pass 4a; skip remote overwrite!
+                        actions_executed += 1;
+                        continue;
+                    }
                     let dest = confine_relative_path(&self.local_root, local_path)?;
                     let mime_type = remote_files_map
                         .get(file_id)
@@ -2218,7 +2315,168 @@ impl DiskSyncClient {
             quota_paused_drives: quota_paused_drives_set.into_iter().collect(),
             quota_resumed_drives: quota_resumed_drives_set.into_iter().collect(),
             storage_quota: latest_storage_quota,
+            conflicts_auto_merged,
+            auto_merged_file_ids: auto_merged_ids.into_iter().collect(),
+            ignored_local_paths,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_semantic_auto_merge(
+        &mut self,
+        file_id: &str,
+        original_name: &str,
+        src_rel: &str,
+        src_disk: &Path,
+        local_bytes: &[u8],
+        base_meta: Option<&DbItemRecord>,
+        remote_meta: Option<&DriveFile>,
+    ) -> Result<Option<DriveFile>, GDriveError> {
+        let Some(base_rec) = base_meta else {
+            return Ok(None);
+        };
+        let Some(remote_file) = remote_meta else {
+            return Ok(None);
+        };
+        let mime_type = remote_file.mime_type.as_str();
+        // Quick format applicability check before doing any network revision fetches.
+        if self.semantic_merge_config.format == crate::conflict_merge::MergeFormat::Auto
+            && crate::conflict_merge::MergeFormat::detect(original_name, mime_type).is_none()
+        {
+            return Ok(None);
+        }
+
+        // 1. Fetch common base revision from Drive v3 revisions API.
+        let revisions = match self.http.list_revisions(file_id, Some(100)) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if revisions.is_empty() {
+            return Ok(None);
+        }
+
+        let base_rev = base_rec
+            .md5_checksum
+            .as_deref()
+            .and_then(|exp_md5| {
+                revisions.iter().rev().find(|rev| {
+                    rev.md5_checksum
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(exp_md5))
+                })
+            })
+            .or_else(|| {
+                if revisions.len() >= 2 {
+                    revisions.get(revisions.len().saturating_sub(2))
+                } else {
+                    revisions.first()
+                }
+            });
+        let Some(base_rev) = base_rev else {
+            return Ok(None);
+        };
+
+        let base_stage = sibling_stage_path(src_disk);
+        let remote_stage = sibling_stage_path(src_disk);
+
+        let base_bytes = match self.http.download_revision_to_path(
+            file_id,
+            &base_rev.id,
+            &base_stage,
+            base_rev.md5_checksum.as_deref(),
+        ) {
+            Ok(_) => {
+                let b = fs::read(&base_stage);
+                let _ = fs::remove_file(&base_stage);
+                match b {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Ok(None),
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&base_stage);
+                return Ok(None);
+            }
+        };
+
+        // 2. Fetch remote head bytes into a temporary stage file.
+        let remote_bytes = match self.http.download_file_to_path(
+            file_id,
+            &remote_stage,
+            remote_file.md5_checksum.as_deref(),
+        ) {
+            Ok(_) => {
+                let b = fs::read(&remote_stage);
+                let _ = fs::remove_file(&remote_stage);
+                match b {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Ok(None),
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&remote_stage);
+                return Ok(None);
+            }
+        };
+
+        // 3. Execute 3-way semantic structured auto-merge.
+        let merge_res = semantic_merge_3way(
+            original_name,
+            mime_type,
+            &base_bytes,
+            local_bytes,
+            &remote_bytes,
+            &self.semantic_merge_config,
+        );
+
+        if merge_res.outcome != MergeOutcome::CleanMerge {
+            self.db.append_audit_event(
+                "semantic_conflict_fallback",
+                Some(file_id),
+                Some(src_rel),
+                &format!(
+                    "3-way {:?} merge had {:?} ({} conflict(s)); falling back to .conflict copy",
+                    merge_res.format,
+                    merge_res.outcome,
+                    merge_res.conflicts.len()
+                ),
+            )?;
+            return Ok(None);
+        }
+
+        let Some(merged_bytes) = merge_res.merged_bytes else {
+            return Ok(None);
+        };
+
+        // 4. Write merged content atomically and upload back to Drive v3 so both sides converge.
+        write_bytes_atomically(src_disk, &merged_bytes)?;
+        let init_req = UploadInitRequest {
+            file_id: Some(file_id.to_string()),
+            name: remote_file.name.clone(),
+            mime_type: remote_file.mime_type.clone(),
+            parent_id: remote_file.primary_parent().map(str::to_string),
+            drive_id: remote_file.drive_id.clone(),
+            total_size: merged_bytes.len() as u64,
+            convert: false,
+        };
+        let uploaded = self
+            .http
+            .upload_file_resumable(&mut self.db, &init_req, src_disk, None)?;
+
+        self.db.append_audit_event(
+            "semantic_conflict_auto_merged",
+            Some(file_id),
+            Some(src_rel),
+            &format!(
+                "cleanly auto-merged {:?} conflict (local_edits={}, remote_edits={}, merged_md5={:?})",
+                merge_res.format,
+                merge_res.changes_from_local,
+                merge_res.changes_from_remote,
+                merge_res.merged_md5
+            ),
+        )?;
+
+        Ok(Some(uploaded))
     }
 
     fn full_enumerate_remote(
@@ -2278,6 +2536,16 @@ impl DiskSyncClient {
         let disk_dirs = scanned.dirs;
         let skipped_special: Vec<String> = scanned.skipped_special.into_iter().collect();
         let unicode_guard = self.config.tree_config.unicode_normalization_guard;
+
+        // Load `.gdriveignore` rules from disk + inline config + `max_file_size_bytes`.
+        let mut ignore_matcher = IgnoreMatcher::load_from_root(&self.local_root)?;
+        if let Some(ref inline_rules) = self.config.ignore_rules_text {
+            ignore_matcher.add_rules_from_str("", inline_rules)?;
+        }
+        if let Some(max_sz) = self.config.max_file_size_bytes {
+            ignore_matcher.set_max_size_bytes(Some(max_sz));
+        }
+        let mut ignored_paths_set: BTreeSet<String> = BTreeSet::new();
 
         // Canonical NFC lookup maps so macOS APFS/HFS+ NFD directory listings match NFC SQLite
         // baseline paths without triggering delete + re-upload or rename ping-pong loops.
@@ -2393,6 +2661,16 @@ impl DiskSyncClient {
                     }
                 }
                 let (disk_size, disk_md5) = hash_file_streaming(&full_path)?;
+                if !ignore_matcher.is_empty()
+                    && ignore_matcher.is_ignored(actual_file_rel, false, Some(disk_size))
+                {
+                    // Previously synced baseline item now matches `.gdriveignore` / `max-size`:
+                    // preserve baseline metadata so remote is NEVER accidentally trashed while
+                    // skipping local edit upload.
+                    ignored_paths_set.insert(actual_file_rel.to_string());
+                    local_files.push(item.to_drive_file());
+                    continue;
+                }
                 let mut df = item.to_drive_file();
                 df.md5_checksum = Some(disk_md5);
                 df.size = disk_size;
@@ -2407,6 +2685,11 @@ impl DiskSyncClient {
             }
             let full_path = confine_relative_path(&self.local_root, rel)?;
             let (disk_size, disk_md5) = hash_file_streaming(&full_path)?;
+            if !ignore_matcher.is_empty() && ignore_matcher.is_ignored(rel, false, Some(disk_size))
+            {
+                ignored_paths_set.insert(rel.clone());
+                continue;
+            }
             let (parent_dir, file_name) = match rel.rsplit_once('/') {
                 Some((dir, name)) => (Some(dir), name),
                 None => (None, rel.as_str()),
@@ -2455,6 +2738,7 @@ impl DiskSyncClient {
             files: local_files,
             id_to_rel: local_id_to_rel,
             skipped_special,
+            ignored_paths: ignored_paths_set.into_iter().collect(),
         })
     }
 }
@@ -2469,6 +2753,7 @@ struct LocalDiskScan {
     files: Vec<DriveFile>,
     id_to_rel: BTreeMap<String, String>,
     skipped_special: Vec<String>,
+    ignored_paths: Vec<String>,
 }
 
 fn collect_deleted_drives(changes: &[DriveChange], freed_drives: &mut BTreeSet<Option<String>>) {

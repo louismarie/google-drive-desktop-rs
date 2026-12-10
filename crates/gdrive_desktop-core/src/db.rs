@@ -2,7 +2,7 @@ use crate::auth::redact_auth_patterns;
 use crate::error::GDriveError;
 use crate::model::{
     DriveFile, DriveLabelInfo, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole,
-    ShortcutDetails, StorageQuota,
+    ShortcutDetails, StorageQuota, SyncMode,
 };
 use crate::query::{parse_and_compile_query, SqlParam};
 use rusqlite::{
@@ -161,6 +161,27 @@ pub struct ConflictRecord {
     pub resolution_strategy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at_ns: Option<i64>,
+}
+
+/// Persistent crash-recovery journal for online Mirror <-> Stream mode migrations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModeMigrationJournal {
+    pub migration_id: String,
+    pub from_mode: SyncMode,
+    pub to_mode: SyncMode,
+    /// `"in_progress"`, `"completed"`, or `"rolled_back"`.
+    pub phase: String,
+    pub started_at_ns: i64,
+    pub updated_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_file_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_prefixes: Vec<String>,
+    #[serde(default)]
+    pub evict_lru: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_bytes: Option<u64>,
+    pub cas_dir: String,
 }
 
 /// Persistent per-drive upload pause triggered by `403 storageQuotaExceeded` or
@@ -488,6 +509,20 @@ impl SyncDb {
                 message TEXT NOT NULL,
                 paused_at_ns INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mode_migration_journal (
+                migration_id TEXT PRIMARY KEY,
+                from_mode TEXT NOT NULL,
+                to_mode TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                started_at_ns INTEGER NOT NULL,
+                updated_at_ns INTEGER NOT NULL,
+                completed_files_json TEXT NOT NULL DEFAULT '[]',
+                pinned_prefixes_json TEXT NOT NULL DEFAULT '[]',
+                evict_lru INTEGER NOT NULL DEFAULT 0,
+                max_cache_bytes INTEGER,
+                cas_dir TEXT NOT NULL
+            );
             ",
         )?;
         // Non-destructive migrations for pre-v0.4 SQLite DBs.
@@ -680,6 +715,154 @@ impl SyncDb {
             )
             .optional()?;
         Ok(val)
+    }
+
+    /// Persists the active sync mode (`Mirror` vs `StreamFiles`) in `account_meta`.
+    pub fn set_sync_mode(&mut self, mode: SyncMode) -> Result<(), GDriveError> {
+        let val = match mode {
+            SyncMode::Mirror => "mirror",
+            SyncMode::StreamFiles => "stream_files",
+        };
+        self.conn.execute(
+            "INSERT INTO account_meta (key, value) VALUES ('sync_mode', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![val],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the persisted sync mode from `account_meta`, if explicitly stored.
+    pub fn get_sync_mode(&self) -> Result<Option<SyncMode>, GDriveError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM account_meta WHERE key = 'sync_mode'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|s| match s.as_str() {
+            "stream_files" | "stream" => SyncMode::StreamFiles,
+            _ => SyncMode::Mirror,
+        }))
+    }
+
+    /// Atomically inserts or updates a crash-safe Mirror <-> Stream migration journal row.
+    pub fn upsert_migration_journal(
+        &mut self,
+        journal: &ModeMigrationJournal,
+    ) -> Result<(), GDriveError> {
+        let from_str = match journal.from_mode {
+            SyncMode::Mirror => "mirror",
+            SyncMode::StreamFiles => "stream_files",
+        };
+        let to_str = match journal.to_mode {
+            SyncMode::Mirror => "mirror",
+            SyncMode::StreamFiles => "stream_files",
+        };
+        let completed_json = serde_json::to_string(&journal.completed_file_ids)?;
+        let pinned_json = serde_json::to_string(&journal.pinned_prefixes)?;
+        let max_cache_i64 = journal
+            .max_cache_bytes
+            .map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+        self.conn.execute(
+            "INSERT INTO mode_migration_journal (
+                migration_id, from_mode, to_mode, phase, started_at_ns, updated_at_ns,
+                completed_files_json, pinned_prefixes_json, evict_lru, max_cache_bytes, cas_dir
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(migration_id) DO UPDATE SET
+                from_mode = excluded.from_mode,
+                to_mode = excluded.to_mode,
+                phase = excluded.phase,
+                updated_at_ns = excluded.updated_at_ns,
+                completed_files_json = excluded.completed_files_json,
+                pinned_prefixes_json = excluded.pinned_prefixes_json,
+                evict_lru = excluded.evict_lru,
+                max_cache_bytes = excluded.max_cache_bytes,
+                cas_dir = excluded.cas_dir",
+            params![
+                journal.migration_id,
+                from_str,
+                to_str,
+                journal.phase,
+                journal.started_at_ns,
+                journal.updated_at_ns,
+                completed_json,
+                pinned_json,
+                if journal.evict_lru { 1i64 } else { 0i64 },
+                max_cache_i64,
+                journal.cas_dir,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the active `'in_progress'` mode migration journal if a previous migration
+    /// was interrupted mid-flight (crash recovery).
+    pub fn get_active_migration_journal(
+        &self,
+    ) -> Result<Option<ModeMigrationJournal>, GDriveError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT migration_id, from_mode, to_mode, phase, started_at_ns, updated_at_ns,
+                        completed_files_json, pinned_prefixes_json, evict_lru, max_cache_bytes, cas_dir
+                 FROM mode_migration_journal
+                 WHERE phase = 'in_progress'
+                 ORDER BY updated_at_ns DESC
+                 LIMIT 1",
+                [],
+                row_to_migration_journal,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all mode migration journal entries in chronological order (`started_at_ns ASC`).
+    pub fn list_migration_journals(&self) -> Result<Vec<ModeMigrationJournal>, GDriveError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT migration_id, from_mode, to_mode, phase, started_at_ns, updated_at_ns,
+                    completed_files_json, pinned_prefixes_json, evict_lru, max_cache_bytes, cas_dir
+             FROM mode_migration_journal
+             ORDER BY started_at_ns ASC, migration_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_migration_journal)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Updates an item's SHA-256 checksum, residency, cached bytes, access timestamp, and dirty bit.
+    pub fn update_item_migration_state(
+        &mut self,
+        file_id: &str,
+        sha256_checksum: Option<&str>,
+        residency: FileResidency,
+        cached_bytes: u64,
+        last_accessed_ns: i64,
+        locally_dirty: bool,
+    ) -> Result<(), GDriveError> {
+        let cached_i64 = i64::try_from(cached_bytes).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "UPDATE items
+             SET sha256_checksum = COALESCE(?2, sha256_checksum),
+                 residency = ?3,
+                 cached_bytes = ?4,
+                 last_accessed_ns = ?5,
+                 locally_dirty = ?6
+             WHERE file_id = ?1",
+            params![
+                file_id,
+                sha256_checksum,
+                residency.as_str(),
+                cached_i64,
+                last_accessed_ns,
+                if locally_dirty { 1i64 } else { 0i64 },
+            ],
+        )?;
+        Ok(())
     }
 
     /// Lists persisted audit log entries in chronological insertion order (`id ASC`).
@@ -1776,6 +1959,39 @@ fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRecord> 
         resolved: resolved_i64 != 0,
         resolution_strategy: row.get(11)?,
         resolved_at_ns: row.get(12)?,
+    })
+}
+
+fn row_to_migration_journal(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModeMigrationJournal> {
+    let from_raw: String = row.get(1)?;
+    let to_raw: String = row.get(2)?;
+    let completed_raw: String = row.get(6)?;
+    let pinned_raw: String = row.get(7)?;
+    let evict_i64: i64 = row.get(8)?;
+    let max_cache_opt: Option<i64> = row.get(9)?;
+    let from_mode = match from_raw.as_str() {
+        "stream_files" | "stream" => SyncMode::StreamFiles,
+        _ => SyncMode::Mirror,
+    };
+    let to_mode = match to_raw.as_str() {
+        "stream_files" | "stream" => SyncMode::StreamFiles,
+        _ => SyncMode::Mirror,
+    };
+    let completed_file_ids =
+        serde_json::from_str::<Vec<String>>(&completed_raw).unwrap_or_default();
+    let pinned_prefixes = serde_json::from_str::<Vec<String>>(&pinned_raw).unwrap_or_default();
+    Ok(ModeMigrationJournal {
+        migration_id: row.get(0)?,
+        from_mode,
+        to_mode,
+        phase: row.get(3)?,
+        started_at_ns: row.get(4)?,
+        updated_at_ns: row.get(5)?,
+        completed_file_ids,
+        pinned_prefixes,
+        evict_lru: evict_i64 != 0,
+        max_cache_bytes: max_cache_opt.and_then(|v| u64::try_from(v).ok()),
+        cas_dir: row.get(10)?,
     })
 }
 

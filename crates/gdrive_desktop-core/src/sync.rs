@@ -1,4 +1,5 @@
 use crate::error::GDriveError;
+use crate::ignore::IgnoreMatcher;
 use crate::model::{
     can_add_child_in_parent, effective_capabilities, DriveFile, DriveItem, SharedDrive, SyncMode,
     MIME_SHORTCUT,
@@ -104,6 +105,16 @@ pub struct SyncPlanConfig {
     /// Explicit confirmation flag (`--allow-mass-delete`) overriding the circuit breaker.
     #[serde(default)]
     pub allow_mass_delete: bool,
+    /// Automatically perform 3-way semantic structured conflict merging (JSON/CSV/Markdown)
+    /// when both local and remote edit the same file since a common base revision.
+    #[serde(default)]
+    pub semantic_auto_merge: bool,
+    /// Optional inline `.gdriveignore` rule text evaluated during local scan & sync planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_rules_text: Option<String>,
+    /// Optional maximum file size policy in bytes (files strictly larger than this are ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_size_bytes: Option<u64>,
 }
 
 fn default_chunk_size() -> u64 {
@@ -118,6 +129,9 @@ impl Default for SyncPlanConfig {
             sync_mode: SyncMode::Mirror,
             max_delete_percent: None,
             allow_mass_delete: false,
+            semantic_auto_merge: false,
+            ignore_rules_text: None,
+            max_file_size_bytes: None,
         }
     }
 }
@@ -335,6 +349,8 @@ pub struct SyncPlan {
     pub local_tree: MaterializedTree,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_delete_breaker: Option<MassDeleteBreakerReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_paths: Vec<String>,
 }
 
 /// Formats a deterministic conflict-copy filename that preserves the original extension.
@@ -387,7 +403,16 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
     all_ids.extend(lmap.keys().copied());
     all_ids.extend(rmap.keys().copied());
 
+    let mut ignore_matcher = match snapshot.config.ignore_rules_text.as_deref() {
+        Some(raw) => IgnoreMatcher::parse(raw)?,
+        None => IgnoreMatcher::empty(),
+    };
+    if let Some(max_sz) = snapshot.config.max_file_size_bytes {
+        ignore_matcher.set_max_size_bytes(Some(max_sz));
+    }
+
     let mut actions = Vec::new();
+    let mut ignored_paths_set: BTreeSet<String> = BTreeSet::new();
 
     for id in all_ids {
         let base = bmap.get(id).copied();
@@ -425,6 +450,12 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
             // New local item not yet on remote.
             (None, Some(l), None) if !l.trashed => {
                 let local_path = materialized_path_for(&local_tree, id, &l.name);
+                if !ignore_matcher.is_empty()
+                    && ignore_matcher.is_ignored(&local_path, l.is_folder(), Some(l.size))
+                {
+                    ignored_paths_set.insert(local_path);
+                    continue;
+                }
                 if !can_add_child_in_parent(
                     l.primary_parent(),
                     l.drive_id.as_deref(),
@@ -670,6 +701,7 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
         remote_tree,
         local_tree,
         mass_delete_breaker,
+        ignored_paths: ignored_paths_set.into_iter().collect(),
     })
 }
 

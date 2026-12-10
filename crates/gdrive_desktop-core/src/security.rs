@@ -196,6 +196,8 @@ pub fn is_internal_or_transient_entry(
     extra_ignore_dirs: &[&str],
 ) -> bool {
     if extra_ignore_dirs.contains(&name)
+        || name == ".gdrive-cas"
+        || name == ".gdriveignore"
         || name.starts_with(".gdrive-dl-")
         || name.starts_with(".gdrive-stage-")
         || name.starts_with(".gdrive-state.json")
