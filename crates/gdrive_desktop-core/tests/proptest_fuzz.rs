@@ -221,6 +221,7 @@ proptest! {
             },
             root_mode: RootMode::Auto,
             case_insensitive,
+            unicode_normalization_guard: true,
         };
 
         let mat1 = tree.materialize(&cfg).expect("materialize succeeds");
@@ -1782,5 +1783,236 @@ proptest! {
         prop_assert_eq!(rep.tripped, expected_exceeds && !allow_override);
         prop_assert_eq!(rep.allowed_override, expected_exceeds && allow_override);
         prop_assert_eq!(rep.total_delete_count, total);
+    }
+
+    #[test]
+    fn prop_fastcdc_bounds_determinism_and_streaming_equivalence(
+        data in prop::collection::vec(any::<u8>(), 0..24_576),
+        min_pow in 6u32..=9u32,
+        avg_delta in 1u32..=2u32,
+        norm_level in 0u8..=3u8,
+        buf_cap in 128usize..2048usize,
+    ) {
+        use gdrive_desktop_core::{
+            fastcdc_chunk_bytes, fastcdc_chunk_reader, fastcdc_cut_boundaries, md5_hex, sha256_hex,
+            FastCdcConfig,
+        };
+        use std::io::{BufReader, Cursor};
+
+        let min_size = 1usize << min_pow;
+        let avg_size = 1usize << (min_pow + avg_delta);
+        let max_size = avg_size * 4;
+        let cfg = FastCdcConfig {
+            min_size,
+            avg_size,
+            max_size,
+            normalization_level: norm_level,
+        };
+
+        let bounds = fastcdc_cut_boundaries(&data, &cfg).expect("valid config");
+        let spans = fastcdc_chunk_bytes(&data, &cfg).expect("chunk bytes");
+        prop_assert_eq!(bounds.len(), spans.len());
+
+        let mut reconstructed = Vec::with_capacity(data.len());
+        let mut cursor_off = 0usize;
+        for (idx, span) in spans.iter().enumerate() {
+            prop_assert_eq!(span.offset as usize, cursor_off);
+            let is_last = idx + 1 == spans.len();
+            if !is_last {
+                prop_assert!(span.length >= cfg.min_size && span.length <= cfg.max_size);
+            } else {
+                prop_assert!(span.length > 0 && span.length <= cfg.max_size);
+            }
+            let slice = &data[cursor_off..cursor_off + span.length];
+            prop_assert_eq!(&span.sha256_hex, &sha256_hex(slice));
+            prop_assert_eq!(&span.md5_hex, &md5_hex(slice));
+            reconstructed.extend_from_slice(slice);
+            cursor_off += span.length;
+        }
+        prop_assert_eq!(cursor_off, data.len());
+        prop_assert_eq!(&reconstructed, &data);
+
+        // Streaming reader MUST produce identical chunk boundaries, MD5, and SHA-256!
+        let mut reader = BufReader::with_capacity(buf_cap, Cursor::new(&data));
+        let (stream_spans, total_len, s_md5, s_sha) =
+            fastcdc_chunk_reader(&mut reader, &cfg).expect("stream chunk");
+        prop_assert_eq!(total_len as usize, data.len());
+        prop_assert_eq!(s_md5, md5_hex(&data));
+        prop_assert_eq!(s_sha, sha256_hex(&data));
+        prop_assert_eq!(stream_spans, spans);
+    }
+
+    #[test]
+    fn prop_fastcdc_shift_invariance_under_arbitrary_insert(
+        seed in any::<u64>(),
+        insert_frac in 0usize..100usize,
+        insert_len in 1usize..=2048usize,
+        fill_byte in any::<u8>(),
+    ) {
+        use gdrive_desktop_core::{fastcdc_chunk_bytes, fastcdc_compare_chunks, FastCdcConfig};
+
+        let size = 256 * 1024usize;
+        let mut orig = Vec::with_capacity(size);
+        let mut st = seed ^ 0x517c_c1b7_2722_0a95;
+        while orig.len() < size {
+            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            orig.extend_from_slice(&z.to_le_bytes());
+        }
+        let pos = (size * insert_frac) / 100;
+        let mut edited = Vec::with_capacity(size + insert_len);
+        edited.extend_from_slice(&orig[..pos]);
+        edited.extend(std::iter::repeat_n(fill_byte, insert_len));
+        edited.extend_from_slice(&orig[pos..]);
+
+        let cfg = FastCdcConfig::new(512, 2048, 8192).expect("valid cfg");
+        let s1 = fastcdc_chunk_bytes(&orig, &cfg).expect("orig");
+        let s2 = fastcdc_chunk_bytes(&edited, &cfg).expect("edited");
+        let delta = fastcdc_compare_chunks(&s1, &s2);
+        // FastCDC re-synchronizes quickly under arbitrary byte-shifted inserts across all 2,000 seeds.
+        prop_assert!(
+            delta.byte_reuse_bps >= 8000,
+            "byte_reuse_bps={} too low for insert_len={} at pos={}",
+            delta.byte_reuse_bps,
+            insert_len,
+            pos
+        );
+    }
+
+    #[test]
+    fn prop_unicode_nfc_nfd_idempotence_and_bijective_pingpong_guard(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                Just("caf\u{00e9}"),
+                Just("cafe\u{0301}"),
+                Just("r\u{00e9}sum\u{00e9}"),
+                Just("re\u{0301}sume\u{0301}"),
+                Just("\u{1ec7}"),
+                Just("e\u{0302}\u{0323}"),
+                Just("e\u{0323}\u{0302}"),
+                Just("\u{d55c}\u{ae00}"),
+                Just("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"),
+                Just("\u{304c}\u{30d1}"),
+                Just("\u{304b}\u{3099}\u{30cf}\u{309a}"),
+                Just("plain"),
+            ],
+            1..=5,
+        ),
+        case_insensitive in any::<bool>(),
+    ) {
+        use gdrive_desktop_core::{
+            plan_sync_v3, to_nfc, to_nfd, unicode_canonical_eq, DriveFile, DriveTree,
+            SyncPlanConfig, SyncSnapshot, TreeConfig,
+        };
+
+        let raw = format!("{}.txt", tokens.join("_"));
+        let nfc = to_nfc(&raw);
+        let nfd = to_nfd(&raw);
+
+        // Idempotence & canonical equivalence invariants.
+        prop_assert_eq!(to_nfc(&nfc), nfc.clone());
+        prop_assert_eq!(to_nfd(&nfd), nfd.clone());
+        prop_assert_eq!(to_nfc(&nfd), nfc.clone());
+        prop_assert_eq!(to_nfd(&nfc), nfd.clone());
+        prop_assert!(unicode_canonical_eq(&raw, &nfc));
+        prop_assert!(unicode_canonical_eq(&nfc, &nfd));
+
+        // Sibling NFC + NFD files with distinct IDs MUST always materialize bijectively
+        // with zero macOS APFS NFD path collisions!
+        let files = vec![
+            DriveFile::regular("id_nfc", nfc.clone(), "m1"),
+            DriveFile::regular("id_nfd", nfd.clone(), "m2"),
+        ];
+        let cfg = TreeConfig {
+            case_insensitive,
+            unicode_normalization_guard: true,
+            ..TreeConfig::default()
+        };
+        let mat = DriveTree::from_files(&files, &[])
+            .materialize(&cfg)
+            .expect("materialize");
+        prop_assert!(mat.is_bijective());
+        prop_assert_eq!(mat.entries.len(), 2);
+        let p1 = to_nfd(&mat.entries["id_nfc"].local_path);
+        let p2 = to_nfd(&mat.entries["id_nfd"].local_path);
+        if case_insensitive {
+            prop_assert_ne!(p1.to_lowercase(), p2.to_lowercase());
+        } else {
+            prop_assert_ne!(p1, p2);
+        }
+
+        // Same fileId differing only between NFC and NFD across baseline/local/remote
+        // MUST emit ZERO sync actions (zero ping-pong)!
+        let plan = plan_sync_v3(&SyncSnapshot {
+            baseline: vec![DriveFile::regular("same_id", nfc.clone(), "h1")],
+            local: vec![DriveFile::regular("same_id", nfd, "h1")],
+            remote: vec![DriveFile::regular("same_id", nfc, "h1")],
+            shared_drives: Vec::new(),
+            config: SyncPlanConfig {
+                tree_config: cfg,
+                ..SyncPlanConfig::default()
+            },
+        })
+        .expect("plan");
+        prop_assert!(plan.actions.is_empty());
+    }
+
+    #[test]
+    fn prop_multi_account_toml_roundtrip_and_isolation(
+        count in 1usize..=5usize,
+        max_conc in 1usize..=8usize,
+        kinds in prop::collection::vec(any::<bool>(), 5),
+        stream_flags in prop::collection::vec(any::<bool>(), 5),
+    ) {
+        use gdrive_desktop_core::{
+            parse_accounts_toml, render_accounts_toml, validate_multi_account_isolation,
+            AccountConfig, AccountKind, MultiAccountConfig, OrchestratorConfig,
+        };
+
+        let mut accounts = Vec::with_capacity(count);
+        for i in 0..count {
+            let kind = if kinds[i] {
+                AccountKind::Workspace
+            } else {
+                AccountKind::Personal
+            };
+            let mut acct = AccountConfig::new(
+                format!("acct-{i}"),
+                kind,
+                format!("http://127.0.0.1:{}", 18000 + i),
+                format!("/tmp/gd_prop_root_{i}"),
+            );
+            acct.stream_files = stream_flags[i];
+            acct.max_delete_percent = Some((i as u8 * 15).min(100));
+            accounts.push(acct);
+        }
+
+        let cfg = MultiAccountConfig {
+            orchestrator: OrchestratorConfig {
+                max_concurrent_accounts: max_conc,
+                state_dir: Some("/tmp/gd_prop_state".into()),
+            },
+            accounts,
+        };
+
+        let rendered = render_accounts_toml(&cfg);
+        let parsed = parse_accounts_toml(&rendered).expect("valid toml roundtrip");
+        prop_assert_eq!(&parsed, &cfg);
+        prop_assert_eq!(
+            validate_multi_account_isolation(&parsed)
+                .expect("isolated")
+                .len(),
+            count
+        );
+
+        // If we overlap any two accounts' roots, isolation MUST reject!
+        if count >= 2 {
+            let mut bad = cfg.clone();
+            bad.accounts[1].local_root = bad.accounts[0].local_root.join("nested");
+            prop_assert!(validate_multi_account_isolation(&bad).is_err());
+        }
     }
 }

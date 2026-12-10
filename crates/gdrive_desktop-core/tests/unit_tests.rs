@@ -2853,3 +2853,155 @@ fn test_scrub_detects_bitrot_truncation_missing_and_protects_dirty() {
     // Dirty file MUST remain completely untouched!
     assert_eq!(fs::read(root.join("dirty.bin")).unwrap(), dirty_bytes);
 }
+
+#[test]
+fn fastcdc_10mib_insert_4kib_exceeds_95pct_dedup_and_exact_hashes() {
+    use gdrive_desktop_core::{
+        fastcdc_chunk_reader, fastcdc_compare_chunks, md5_hex, sha256_hex, CasStore, FastCdcConfig,
+    };
+    use std::io::{BufReader, Cursor};
+    use tempfile::TempDir;
+
+    let ten_mib = 10 * 1024 * 1024usize;
+    let mut orig = Vec::with_capacity(ten_mib);
+    let mut s = 0xabcd_ef01_2345_6789u64;
+    while orig.len() < ten_mib {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        orig.extend_from_slice(&z.to_le_bytes());
+    }
+
+    let mut modified = Vec::with_capacity(ten_mib + 4096);
+    modified.extend_from_slice(&orig[..3 * 1024 * 1024 + 55]);
+    modified.extend_from_slice(&vec![0x7Du8; 4096]);
+    modified.extend_from_slice(&orig[3 * 1024 * 1024 + 55..]);
+
+    let tmp = TempDir::new().unwrap();
+    let cas = CasStore::open(tmp.path()).unwrap();
+    let mut cdc = cas.open_cdc_store(FastCdcConfig::default()).unwrap();
+
+    let p1 = cdc.put_file("v1", &orig).unwrap();
+    let p2 = cdc.put_file("v2", &modified).unwrap();
+    assert!(p2.dedup_ratio_bps >= 9500);
+    assert_eq!(p1.file_md5_hex, md5_hex(&orig));
+    assert_eq!(p1.file_sha256_hex, sha256_hex(&orig));
+    assert_eq!(p2.file_md5_hex, md5_hex(&modified));
+    assert_eq!(p2.file_sha256_hex, sha256_hex(&modified));
+    assert_eq!(cdc.reconstruct_file("v1").unwrap(), orig);
+    assert_eq!(cdc.reconstruct_file("v2").unwrap(), modified);
+
+    let delta = fastcdc_compare_chunks(
+        &cdc.manifest("v1").unwrap().chunks,
+        &cdc.manifest("v2").unwrap().chunks,
+    );
+    assert!(delta.chunk_reuse_bps >= 9500);
+    assert!(delta.byte_reuse_bps >= 9500);
+
+    // Streaming reader equivalence check.
+    let mut reader = BufReader::with_capacity(4096, Cursor::new(&modified));
+    let (stream_spans, len, m, h) =
+        fastcdc_chunk_reader(&mut reader, &FastCdcConfig::default()).unwrap();
+    assert_eq!(len, modified.len() as u64);
+    assert_eq!(m, p2.file_md5_hex);
+    assert_eq!(h, p2.file_sha256_hex);
+    assert_eq!(stream_spans, cdc.manifest("v2").unwrap().chunks);
+}
+
+#[test]
+fn unicode_nfc_nfd_collision_disambiguation_and_zero_pingpong() {
+    use gdrive_desktop_core::{
+        plan_sync_v3, to_nfc, to_nfd, unicode_canonical_eq, DriveFile, DriveTree, SyncPlanConfig,
+        SyncSnapshot, TreeConfig,
+    };
+
+    assert!(unicode_canonical_eq("caf\u{00e9}.txt", "cafe\u{0301}.txt"));
+    assert!(unicode_canonical_eq(
+        "\u{d55c}\u{ae00}",
+        "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"
+    ));
+    assert_eq!(to_nfc("e\u{0302}\u{0323}"), "\u{1ec7}");
+    assert_eq!(to_nfc("e\u{0323}\u{0302}"), "\u{1ec7}");
+    assert_eq!(to_nfd("e\u{0302}\u{0323}"), to_nfd("e\u{0323}\u{0302}"));
+
+    let files = vec![
+        DriveFile::regular("id_1", "cafe\u{0301}.txt", "h1"),
+        DriveFile::regular("id_2", "caf\u{00e9}.txt", "h2"),
+    ];
+    let mat = DriveTree::from_files(&files, &[])
+        .materialize(&TreeConfig::default())
+        .unwrap();
+    assert!(mat.is_bijective());
+    assert_eq!(mat.unicode_collisions.len(), 1);
+    assert_eq!(mat.entries["id_2"].local_path, "caf\u{00e9}.txt");
+    assert_eq!(mat.entries["id_1"].local_path, "caf\u{00e9} (id_1).txt");
+
+    // macOS NFD vs baseline NFC must NOT emit RenameRemote ping-pong!
+    let plan = plan_sync_v3(&SyncSnapshot {
+        baseline: vec![DriveFile::regular("id_2", "caf\u{00e9}.txt", "h2")],
+        local: vec![DriveFile::regular("id_2", "cafe\u{0301}.txt", "h2")],
+        remote: vec![DriveFile::regular("id_2", "caf\u{00e9}.txt", "h2")],
+        shared_drives: Vec::new(),
+        config: SyncPlanConfig::default(),
+    })
+    .unwrap();
+    assert!(plan.actions.is_empty());
+}
+
+#[test]
+fn multi_account_toml_isolation_and_status_all_unit() {
+    use gdrive_desktop_core::{
+        collect_all_accounts_status, parse_accounts_toml, render_accounts_toml,
+        validate_multi_account_isolation, AccountConfig, AccountKind, MultiAccountConfig,
+        OAuthTokenSet, OrchestratorConfig, StatusAllOptions, SyncDb, TokenStore,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cfg = MultiAccountConfig {
+        orchestrator: OrchestratorConfig {
+            max_concurrent_accounts: 2,
+            state_dir: Some(state_dir.clone()),
+        },
+        accounts: vec![
+            AccountConfig::new(
+                "work",
+                AccountKind::Workspace,
+                "https://www.googleapis.com",
+                tmp.path().join("root_work"),
+            ),
+            AccountConfig::new(
+                "personal",
+                AccountKind::Personal,
+                "https://www.googleapis.com",
+                tmp.path().join("root_personal"),
+            ),
+        ],
+    };
+
+    let toml_text = render_accounts_toml(&cfg);
+    let parsed = parse_accounts_toml(&toml_text).unwrap();
+    assert_eq!(parsed, cfg);
+    assert_eq!(validate_multi_account_isolation(&parsed).unwrap().len(), 2);
+
+    // Seed isolated tokens & DBs and verify status --all.
+    for acct in &parsed.accounts {
+        let mut tok = OAuthTokenSet::new(format!("tok_{}", acct.id), None, 4_000_000_000);
+        tok.account_id = Some(acct.id.clone());
+        TokenStore::new(acct.resolved_token_path(Some(&state_dir)))
+            .save(&tok)
+            .unwrap();
+        let db_path = acct.resolved_db_path(Some(&state_dir));
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = SyncDb::open(&db_path).unwrap();
+        db.set_account_id(&acct.id).unwrap();
+    }
+
+    let status = collect_all_accounts_status(&parsed, &StatusAllOptions::default()).unwrap();
+    assert_eq!(status.total_accounts, 2);
+    assert_eq!(status.healthy_accounts, 2);
+    assert_eq!(status.errored_accounts, 0);
+}

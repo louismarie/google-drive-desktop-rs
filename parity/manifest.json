@@ -632,6 +632,156 @@
       "id": "126_pass7_enterprise_governance_e2e",
       "description": "Complete Pass 7 enterprise governance workflow combining Shared Drive q= search, share ACL grant/revoke, scrub auto-repair, mass-delete circuit breaker + override, and disambiguated trash restore",
       "fixture": "fixtures/126_pass7_enterprise_governance_e2e.json"
+    },
+    {
+      "id": "127_fastcdc_config_validation_and_bounds",
+      "description": "FastCDC config validation rejects invalid min/avg/max bounds and enforces strict min..=max chunk lengths",
+      "fixture": "fixtures/127_fastcdc_config_validation_and_bounds.json"
+    },
+    {
+      "id": "128_fastcdc_determinism_and_exact_reconstruction",
+      "description": "FastCDC produces deterministic chunk boundaries and byte-for-byte identical reconstruction with exact MD5 and SHA-256",
+      "fixture": "fixtures/128_fastcdc_determinism_and_exact_reconstruction.json"
+    },
+    {
+      "id": "129_fastcdc_shift_invariance_10mib_insert_4kib",
+      "description": "Inserting 4 KiB into a 10 MiB file keeps >95% of FastCDC chunks deduplicated with exact MD5 and SHA-256 reconstruction",
+      "fixture": "fixtures/129_fastcdc_shift_invariance_10mib_insert_4kib.json"
+    },
+    {
+      "id": "130_fastcdc_shift_invariance_10mib_modify_and_delete_4kib",
+      "description": "Modifying or deleting 4 KiB inside a 10 MiB file keeps >95% of FastCDC chunks deduplicated",
+      "fixture": "fixtures/130_fastcdc_shift_invariance_10mib_modify_and_delete_4kib.json"
+    },
+    {
+      "id": "131_fastcdc_prepend_shift_resynchronization",
+      "description": "Prepending 4 KiB at byte 0 of a 4 MiB file re-synchronizes Gear rolling hash and preserves >95% chunk deduplication",
+      "fixture": "fixtures/131_fastcdc_prepend_shift_resynchronization.json"
+    },
+    {
+      "id": "132_fastcdc_cas_stream_store_dedup_and_gc",
+      "description": "CdcChunkStore deduplicates physical chunks across versions and ref-counted GC reclaims only orphaned chunks",
+      "fixture": "fixtures/132_fastcdc_cas_stream_store_dedup_and_gc.json"
+    },
+    {
+      "id": "133_fastcdc_streaming_reader_equivalence",
+      "description": "Streaming FastCDC reader in O(max_size) RAM matches in-memory chunk boundaries, MD5, and SHA-256 100%",
+      "fixture": "fixtures/133_fastcdc_streaming_reader_equivalence.json"
+    },
+    {
+      "id": "134_fastcdc_chunk_bitrot_detection_and_isolation",
+      "description": "Single-bit flip in a stored FastCDC chunk triggers ChecksumMismatch while keeping healthy sibling files intact",
+      "fixture": "fixtures/134_fastcdc_chunk_bitrot_detection_and_isolation.json"
+    },
+    {
+      "id": "135_fastcdc_cow_delta_edit_and_cross_file_dedup",
+      "description": "Cross-file FastCDC deduplication across distinct headers/footers with strict copy-on-write edit isolation",
+      "fixture": "fixtures/135_fastcdc_cow_delta_edit_and_cross_file_dedup.json"
+    },
+    {
+      "id": "136_fastcdc_index_persistence_reload_roundtrip",
+      "description": "Atomic cdc-index.json persistence and reopen preserves exact chunk refcounts, dedup stats, and reconstruction",
+      "fixture": "fixtures/136_fastcdc_index_persistence_reload_roundtrip.json"
+    },
+    {
+      "id": "137_unicode_nfc_nfd_canonical_normalization_matrix",
+      "description": "Pure-Rust UAX #15 NFC/NFD canonical normalization across Latin, Vietnamese CCC reordering, Hangul, Kana, Cyrillic, and Greek",
+      "fixture": "fixtures/137_unicode_nfc_nfd_canonical_normalization_matrix.json"
+    },
+    {
+      "id": "138_unicode_nfc_nfd_sibling_disambiguation",
+      "description": "Distinct Drive fileIds colliding on Unicode NFC vs NFD names are deterministically disambiguated with zero silent overwrite",
+      "fixture": "fixtures/138_unicode_nfc_nfd_sibling_disambiguation.json"
+    },
+    {
+      "id": "139_unicode_nfc_nfd_combined_case_insensitive_macos_windows",
+      "description": "Combined case-insensitive and Unicode NFC/NFD guard keeps all 3 distinct Drive IDs bijective across macOS/Windows/Linux",
+      "fixture": "fixtures/139_unicode_nfc_nfd_combined_case_insensitive_macos_windows.json"
+    },
+    {
+      "id": "140_unicode_nfc_nfd_folder_and_descendant_isolation",
+      "description": "Sibling folders differing only in Unicode NFC vs NFD keep descendant trees strictly isolated with zero merging",
+      "fixture": "fixtures/140_unicode_nfc_nfd_folder_and_descendant_isolation.json"
+    },
+    {
+      "id": "141_unicode_nfc_nfd_rename_pingpong_prevention_macos_linux",
+      "description": "Three-way sync planner suppresses spurious NFC <-> NFD RenameRemote/RenameLocal ping-pong loops in both directions",
+      "fixture": "fixtures/141_unicode_nfc_nfd_rename_pingpong_prevention_macos_linux.json"
+    },
+    {
+      "id": "142_unicode_nfc_nfd_concurrent_equivalent_rename_convergence",
+      "description": "Concurrent macOS NFD and Linux NFC renames to canonically equivalent filenames converge with zero RenameRename conflict copies",
+      "fixture": "fixtures/142_unicode_nfc_nfd_concurrent_equivalent_rename_convergence.json"
+    },
+    {
+      "id": "143_unicode_nfc_nfd_genuine_rename_still_propagates",
+      "description": "Unicode normalization guard never suppresses genuine non-equivalent filename renames",
+      "fixture": "fixtures/143_unicode_nfc_nfd_genuine_rename_still_propagates.json"
+    },
+    {
+      "id": "144_unicode_nfc_nfd_two_client_live_disk_no_pingpong",
+      "description": "Live 2-client HTTP + SQLite WAL sync with simulated macOS APFS NFD disk filename converges with 0 actions and 0 duplicates",
+      "fixture": "fixtures/144_unicode_nfc_nfd_two_client_live_disk_no_pingpong.json"
+    },
+    {
+      "id": "145_unicode_nfc_nfd_shared_drive_root_collision_guard",
+      "description": "Shared Drives with canonically equivalent NFC vs NFD names are deterministically disambiguated under Shared Drives/",
+      "fixture": "fixtures/145_unicode_nfc_nfd_shared_drive_root_collision_guard.json"
+    },
+    {
+      "id": "146_multi_account_toml_parse_and_roundtrip",
+      "description": "Pure-Rust accounts.toml parser and renderer round-trip Google Workspace and Personal Drive account configs cleanly",
+      "fixture": "fixtures/146_multi_account_toml_parse_and_roundtrip.json"
+    },
+    {
+      "id": "147_multi_account_rejects_overlapping_roots_dbs_and_tokens",
+      "description": "Multi-account validator strictly rejects nested local roots, shared SQLite DBs, shared token files, duplicate IDs, and path traversal",
+      "fixture": "fixtures/147_multi_account_rejects_overlapping_roots_dbs_and_tokens.json"
+    },
+    {
+      "id": "148_multi_account_concurrent_sync_all_workspace_and_personal",
+      "description": "Concurrent bounded sync-all orchestrates 2 Workspace + 1 Personal accounts into strictly isolated roots and SQLite WAL DBs",
+      "fixture": "fixtures/148_multi_account_concurrent_sync_all_workspace_and_personal.json"
+    },
+    {
+      "id": "149_multi_account_strict_token_and_db_isolation_guard",
+      "description": "Runtime account_id ownership guards block cross-wired OAuth2 token files and cross-wired SQLite WAL DBs before any data access",
+      "fixture": "fixtures/149_multi_account_strict_token_and_db_isolation_guard.json"
+    },
+    {
+      "id": "150_multi_account_oauth_refresh_isolated_0600_tokens",
+      "description": "Account A refreshes 401 OAuth2 token into its own 0600 store while Account B remains strictly isolated with untouched 0600 token",
+      "fixture": "fixtures/150_multi_account_oauth_refresh_isolated_0600_tokens.json"
+    },
+    {
+      "id": "151_multi_account_fault_isolation_partial_failure",
+      "description": "Per-account fault containment ensures one failing account never aborts healthy sibling accounts during concurrent sync-all",
+      "fixture": "fixtures/151_multi_account_fault_isolation_partial_failure.json"
+    },
+    {
+      "id": "152_multi_account_unified_status_all_json",
+      "description": "Unified status --all --json aggregates items, Shared Drives, quota, and cache residency deterministically across all accounts",
+      "fixture": "fixtures/152_multi_account_unified_status_all_json.json"
+    },
+    {
+      "id": "153_multi_account_cli_sync_all_and_status_all_e2e",
+      "description": "Disk accounts.toml load -> sync-all -> status --all end-to-end orchestration workflow",
+      "fixture": "fixtures/153_multi_account_cli_sync_all_and_status_all_e2e.json"
+    },
+    {
+      "id": "154_multi_account_zero_secret_leak_audit",
+      "description": "Strict redaction audit proves zero access_token, refresh_token, or client_secret leakage across Debug, JSON reports, and SQLite DBs",
+      "fixture": "fixtures/154_multi_account_zero_secret_leak_audit.json"
+    },
+    {
+      "id": "155_scale_100000_item_tree_sqlite_and_q_search",
+      "description": "100,000-item Drive tree materialization (bijective), SQLite WAL bulk persistence, and indexed q= local search",
+      "fixture": "fixtures/155_scale_100000_item_tree_sqlite_and_q_search.json"
+    },
+    {
+      "id": "156_pass8_enterprise_full_stack_e2e",
+      "description": "Complete Pass 8 E2E workflow combining multi-account sync-all, NFC/NFD & Hangul collision/ping-pong guards, FastCDC 10 MiB dedup, and status --all --json",
+      "fixture": "fixtures/156_pass8_enterprise_full_stack_e2e.json"
     }
   ]
 }

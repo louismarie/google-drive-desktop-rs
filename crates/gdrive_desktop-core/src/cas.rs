@@ -147,6 +147,14 @@ impl CasStore {
         &self.root_dir
     }
 
+    /// Opens the FastCDC block-level deduplication layer rooted inside this CAS store.
+    pub fn open_cdc_store(
+        &self,
+        config: crate::cdc::FastCdcConfig,
+    ) -> Result<crate::cdc::CdcChunkStore, GDriveError> {
+        crate::cdc::CdcChunkStore::open(&self.root_dir, config)
+    }
+
     /// Atomically persists the CAS metadata index manifest (`cas-index.json`) to disk.
     pub fn save_index(&self) -> Result<(), GDriveError> {
         let snapshot = CasIndexSnapshot {

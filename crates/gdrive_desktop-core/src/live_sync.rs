@@ -20,6 +20,7 @@ use crate::scrub::{run_scrub, ScrubOptions, ScrubReport};
 use crate::security::{confine_relative_path, safe_walk_disk_entries};
 use crate::sync::{plan_sync_v3, ConflictReason, SyncAction, SyncPlanConfig, SyncSnapshot};
 use crate::tree::{sanitize_filename, split_stem_ext, DriveTree, MaterializedTree};
+use crate::unicode_norm::to_nfc;
 use crate::workspace::WorkspaceKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2276,6 +2277,24 @@ impl DiskSyncClient {
         let disk_files = scanned.files;
         let disk_dirs = scanned.dirs;
         let skipped_special: Vec<String> = scanned.skipped_special.into_iter().collect();
+        let unicode_guard = self.config.tree_config.unicode_normalization_guard;
+
+        // Canonical NFC lookup maps so macOS APFS/HFS+ NFD directory listings match NFC SQLite
+        // baseline paths without triggering delete + re-upload or rename ping-pong loops.
+        let mut disk_files_by_nfc: BTreeMap<String, &String> = BTreeMap::new();
+        let mut disk_dirs_by_nfc: BTreeMap<String, &String> = BTreeMap::new();
+        if unicode_guard {
+            for rel in &disk_files {
+                if !rel.is_ascii() {
+                    disk_files_by_nfc.entry(to_nfc(rel)).or_insert(rel);
+                }
+            }
+            for rel in &disk_dirs {
+                if !rel.is_ascii() {
+                    disk_dirs_by_nfc.entry(to_nfc(rel)).or_insert(rel);
+                }
+            }
+        }
 
         let mut baseline_by_path: BTreeMap<String, &DbItemRecord> = BTreeMap::new();
         let mut folder_path_to_meta: BTreeMap<String, (Option<String>, Option<String>)> =
@@ -2284,8 +2303,15 @@ impl DiskSyncClient {
         if !shared_drives.is_empty() {
             folder_path_to_meta.insert("My Drive".to_string(), (None, None));
             for sd in shared_drives {
-                let sd_root = format!("Shared Drives/{}", crate::tree::sanitize_filename(&sd.name));
-                folder_path_to_meta.insert(sd_root, (Some(sd.id.clone()), Some(sd.id.clone())));
+                let sd_name = sanitize_filename(&sd.name);
+                let sd_root = format!("Shared Drives/{sd_name}");
+                folder_path_to_meta
+                    .insert(sd_root.clone(), (Some(sd.id.clone()), Some(sd.id.clone())));
+                if unicode_guard && !sd_root.is_ascii() {
+                    folder_path_to_meta
+                        .entry(to_nfc(&sd_root))
+                        .or_insert((Some(sd.id.clone()), Some(sd.id.clone())));
+                }
             }
         }
 
@@ -2298,6 +2324,11 @@ impl DiskSyncClient {
                             rel.clone(),
                             (Some(item.file_id.clone()), item.drive_id.clone()),
                         );
+                        if unicode_guard && !rel.is_ascii() {
+                            folder_path_to_meta
+                                .entry(to_nfc(rel))
+                                .or_insert((Some(item.file_id.clone()), item.drive_id.clone()));
+                        }
                     }
                 }
             }
@@ -2305,6 +2336,7 @@ impl DiskSyncClient {
 
         let mut local_files = Vec::new();
         let mut local_id_to_rel = BTreeMap::new();
+        let mut matched_disk_files: BTreeSet<String> = BTreeSet::new();
 
         // 1. Inspect every previously synced (non-trashed) baseline item on disk.
         for item in baseline_items {
@@ -2315,25 +2347,40 @@ impl DiskSyncClient {
                 continue;
             };
             if item.mime_type == MIME_FOLDER {
-                if disk_dirs.contains(rel) {
-                    local_id_to_rel.insert(item.file_id.clone(), rel.clone());
+                let matched_dir = if disk_dirs.contains(rel) {
+                    Some(rel.as_str())
+                } else if unicode_guard && !rel.is_ascii() {
+                    disk_dirs_by_nfc.get(&to_nfc(rel)).map(|s| s.as_str())
+                } else {
+                    None
+                };
+                if let Some(actual_dir_rel) = matched_dir {
+                    local_id_to_rel.insert(item.file_id.clone(), actual_dir_rel.to_string());
                     local_files.push(item.to_drive_file());
                 }
                 continue;
             }
-            if !disk_files.contains(rel) {
+            let matched_file = if disk_files.contains(rel) {
+                Some(rel.as_str())
+            } else if unicode_guard && !rel.is_ascii() {
+                disk_files_by_nfc.get(&to_nfc(rel)).map(|s| s.as_str())
+            } else {
+                None
+            };
+            let Some(actual_file_rel) = matched_file else {
                 // File was removed locally -> omit from `local_files`.
                 continue;
-            }
+            };
 
-            local_id_to_rel.insert(item.file_id.clone(), rel.clone());
+            matched_disk_files.insert(actual_file_rel.to_string());
+            local_id_to_rel.insert(item.file_id.clone(), actual_file_rel.to_string());
             if WorkspaceKind::from_mime(&item.mime_type).is_some()
                 || item.mime_type == MIME_SHORTCUT
             {
                 // Virtual Workspace files and shortcuts preserve their remote metadata.
                 local_files.push(item.to_drive_file());
             } else {
-                let full_path = confine_relative_path(&self.local_root, rel)?;
+                let full_path = confine_relative_path(&self.local_root, actual_file_rel)?;
                 if item.residency == FileResidency::CloudStub {
                     // Check whether the file is still an unmodified Stream Files cloud stub.
                     let is_unchanged_stub = fs::read(&full_path)
@@ -2355,7 +2402,7 @@ impl DiskSyncClient {
 
         // 2. Discover brand-new local files not yet tracked in SQLite baseline.
         for rel in &disk_files {
-            if baseline_by_path.contains_key(rel) {
+            if baseline_by_path.contains_key(rel) || matched_disk_files.contains(rel) {
                 continue;
             }
             let full_path = confine_relative_path(&self.local_root, rel)?;
@@ -2365,7 +2412,15 @@ impl DiskSyncClient {
                 None => (None, rel.as_str()),
             };
             let (parent_id, drive_id) = parent_dir
-                .and_then(|dir| folder_path_to_meta.get(dir).cloned())
+                .and_then(|dir| {
+                    folder_path_to_meta.get(dir).cloned().or_else(|| {
+                        if unicode_guard && !dir.is_ascii() {
+                            folder_path_to_meta.get(&to_nfc(dir)).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                })
                 .unwrap_or((None, None));
 
             let hash = md5_hex(rel.as_bytes());

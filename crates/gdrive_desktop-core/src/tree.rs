@@ -4,6 +4,9 @@ use crate::model::{
     effective_capabilities, ChangeListPage, DriveFile, FileCapabilities, SharedDrive, MIME_SHORTCUT,
 };
 use crate::security::is_windows_reserved_device_name;
+use crate::unicode_norm::{
+    canonical_collision_key, is_nfc, to_nfc, unicode_canonical_eq, UnicodeCollisionRecord,
+};
 use crate::workspace::{
     apply_workspace_extension, build_workspace_placeholder, WorkspacePlaceholder, WorkspacePolicy,
 };
@@ -24,17 +27,38 @@ pub enum RootMode {
     Flat,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Configuration for materializing a Drive v3 ID-addressed tree onto a local virtual filesystem.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TreeConfig {
     #[serde(default)]
     pub workspace_policy: WorkspacePolicy,
     #[serde(default)]
     pub root_mode: RootMode,
-    /// When `true`, duplicate detection treats ASCII-case-equivalent filenames as collisions
+    /// When `true`, duplicate detection treats case-equivalent filenames as collisions
     /// (matches macOS APFS/HFS+ and Windows NTFS behavior).
     #[serde(default)]
     pub case_insensitive: bool,
+    /// When `true` (default), detects and deterministically disambiguates canonical Unicode
+    /// NFC (`\u{00e9}`) vs NFD (`e\u{0301}`) filename collisions across Drive folders so macOS
+    /// and Linux/Windows clients never silently overwrite distinct Drive IDs or enter rename
+    /// ping-pong loops.
+    #[serde(default = "default_true")]
+    pub unicode_normalization_guard: bool,
+}
+
+impl Default for TreeConfig {
+    fn default() -> Self {
+        Self {
+            workspace_policy: WorkspacePolicy::default(),
+            root_mode: RootMode::default(),
+            case_insensitive: false,
+            unicode_normalization_guard: true,
+        }
+    }
 }
 
 /// Why a Drive shortcut could not be resolved to an active target.
@@ -137,6 +161,9 @@ pub struct MaterializedTree {
     pub parent_cycles: Vec<Vec<String>>,
     /// Active files whose declared parent was missing or belonged to a different Shared Drive.
     pub orphaned_ids: BTreeSet<String>,
+    /// Canonical Unicode NFC vs NFD sibling collisions detected and disambiguated safely.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unicode_collisions: Vec<UnicodeCollisionRecord>,
 }
 
 impl MaterializedTree {
@@ -415,7 +442,9 @@ impl DriveTree {
 
         let mut entries: BTreeMap<String, MaterializedEntry> = BTreeMap::new();
         let mut path_to_id: BTreeMap<String, String> = BTreeMap::new();
-        let mut global_used_lower: BTreeSet<String> = BTreeSet::new();
+        let mut global_used_keys: BTreeSet<String> = BTreeSet::new();
+        let mut unicode_collisions: Vec<UnicodeCollisionRecord> = Vec::new();
+        let track_global_normalized = config.case_insensitive || config.unicode_normalization_guard;
 
         // Enqueue every drive root bucket first.
         let mut drive_scopes: BTreeSet<Option<&str>> = BTreeSet::new();
@@ -438,7 +467,9 @@ impl DriveTree {
             };
 
             // Precompute effective sanitized + Workspace-extended names for deterministic sorting.
-            let mut keyed: Vec<(String, &DriveFile)> = siblings
+            // When `unicode_normalization_guard` is active, normalize materialized base names to
+            // canonical NFC so macOS APFS/HFS+ and Linux/Windows agree on exact collision keys.
+            let mut keyed: Vec<(String, String, bool, &DriveFile)> = siblings
                 .drain(..)
                 .map(|file| {
                     let sanitized = sanitize_filename(&file.name);
@@ -447,40 +478,101 @@ impl DriveTree {
                         &file.mime_type,
                         &config.workspace_policy,
                     );
-                    (effective, file)
+                    if config.unicode_normalization_guard && !effective.is_ascii() {
+                        let already_nfc = is_nfc(&effective);
+                        let nfc = if already_nfc {
+                            effective.clone()
+                        } else {
+                            to_nfc(&effective)
+                        };
+                        (nfc, effective, !already_nfc, file)
+                    } else {
+                        (effective.clone(), effective, false, file)
+                    }
                 })
                 .collect();
 
-            keyed.sort_by(|(name_a, a), (name_b, b)| {
-                name_a.cmp(name_b).then_with(|| a.id.cmp(&b.id))
-            });
+            keyed.sort_by(
+                |(nfc_a, raw_a, non_nfc_a, a), (nfc_b, raw_b, non_nfc_b, b)| {
+                    nfc_a
+                        .cmp(nfc_b)
+                        .then_with(|| non_nfc_a.cmp(non_nfc_b))
+                        .then_with(|| raw_a.cmp(raw_b))
+                        .then_with(|| a.id.cmp(&b.id))
+                },
+            );
 
             let mut used_in_dir: BTreeSet<String> = BTreeSet::new();
+            let mut dir_winners: BTreeMap<String, (String, String)> = BTreeMap::new();
 
-            for (effective_name, file) in keyed {
+            for (canonical_base, _raw_effective, _was_non_nfc, file) in keyed {
+                let base_key = canonical_collision_key(
+                    &canonical_base,
+                    config.case_insensitive,
+                    config.unicode_normalization_guard,
+                );
+                let existing_winner = dir_winners.get(&base_key).cloned();
+
                 let mut local_name = pick_unique_sibling_name(
-                    &effective_name,
+                    &canonical_base,
                     &file.id,
                     &mut used_in_dir,
                     config.case_insensitive,
+                    config.unicode_normalization_guard,
                 );
+
+                // Record Unicode NFC/NFD collision whenever two distinct Drive IDs map to the
+                // same canonical non-ASCII key with different raw UTF-8 normalization forms.
+                if config.unicode_normalization_guard {
+                    if let Some((winner_id, winner_remote)) = existing_winner {
+                        let involves_unicode = !file.name.is_ascii() || !winner_remote.is_ascii();
+                        let nfc_nfd_diff = involves_unicode
+                            && winner_remote != file.name
+                            && (unicode_canonical_eq(&winner_remote, &file.name)
+                                || (config.case_insensitive
+                                    && canonical_collision_key(&winner_remote, true, true)
+                                        == canonical_collision_key(&file.name, true, true)));
+                        if nfc_nfd_diff {
+                            unicode_collisions.push(UnicodeCollisionRecord {
+                                canonical_nfc_name: canonical_base.clone(),
+                                winner_file_id: winner_id,
+                                winner_remote_name: winner_remote,
+                                disambiguated_file_id: file.id.clone(),
+                                disambiguated_remote_name: file.name.clone(),
+                                disambiguated_local_name: local_name.clone(),
+                            });
+                        }
+                    } else {
+                        dir_winners.insert(base_key, (file.id.clone(), file.name.clone()));
+                    }
+                }
 
                 // Combine with parent path and enforce global uniqueness (relevant in Flat mode
                 // when multiple drives share a root).
                 let mut local_path = join_posix_path(&parent_path, &local_name);
                 let mut extra_attempt: usize = 2;
-                let mut is_collision = if config.case_insensitive {
-                    !global_used_lower.insert(local_path.to_ascii_lowercase())
+                let mut is_collision = if track_global_normalized {
+                    let gkey = canonical_collision_key(
+                        &local_path,
+                        config.case_insensitive,
+                        config.unicode_normalization_guard,
+                    );
+                    !global_used_keys.insert(gkey)
                 } else {
                     path_to_id.contains_key(&local_path)
                 };
                 while is_collision {
                     local_name =
-                        disambiguate_with_id(&effective_name, &file.id, Some(extra_attempt));
+                        disambiguate_with_id(&canonical_base, &file.id, Some(extra_attempt));
                     local_path = join_posix_path(&parent_path, &local_name);
                     extra_attempt += 1;
-                    is_collision = if config.case_insensitive {
-                        !global_used_lower.insert(local_path.to_ascii_lowercase())
+                    is_collision = if track_global_normalized {
+                        let gkey = canonical_collision_key(
+                            &local_path,
+                            config.case_insensitive,
+                            config.unicode_normalization_guard,
+                        );
+                        !global_used_keys.insert(gkey)
                     } else {
                         path_to_id.contains_key(&local_path)
                     };
@@ -532,12 +624,15 @@ impl DriveTree {
             }
         }
 
+        unicode_collisions.sort();
+
         Ok(MaterializedTree {
             entries,
             path_to_id,
             shortcuts,
             parent_cycles: raw_cycles.into_iter().collect(),
             orphaned_ids,
+            unicode_collisions,
         })
     }
 
@@ -735,30 +830,42 @@ fn pick_unique_sibling_name(
     file_id: &str,
     used: &mut BTreeSet<String>,
     case_insensitive: bool,
+    unicode_normalization_guard: bool,
 ) -> String {
-    if insert_unique_key(used, effective_name, case_insensitive) {
+    if insert_unique_key(
+        used,
+        effective_name,
+        case_insensitive,
+        unicode_normalization_guard,
+    ) {
         return effective_name.to_string();
     }
     let first = disambiguate_with_id(effective_name, file_id, None);
-    if insert_unique_key(used, &first, case_insensitive) {
+    if insert_unique_key(used, &first, case_insensitive, unicode_normalization_guard) {
         return first;
     }
     let mut seq = 2usize;
     loop {
         let candidate = disambiguate_with_id(effective_name, file_id, Some(seq));
-        if insert_unique_key(used, &candidate, case_insensitive) {
+        if insert_unique_key(
+            used,
+            &candidate,
+            case_insensitive,
+            unicode_normalization_guard,
+        ) {
             return candidate;
         }
         seq += 1;
     }
 }
 
-fn insert_unique_key(used: &mut BTreeSet<String>, value: &str, case_insensitive: bool) -> bool {
-    let key = if case_insensitive {
-        value.to_ascii_lowercase()
-    } else {
-        value.to_string()
-    };
+fn insert_unique_key(
+    used: &mut BTreeSet<String>,
+    value: &str,
+    case_insensitive: bool,
+    unicode_normalization_guard: bool,
+) -> bool {
+    let key = canonical_collision_key(value, case_insensitive, unicode_normalization_guard);
     used.insert(key)
 }
 
@@ -865,26 +972,44 @@ fn build_drive_root_paths(
         }
     }
 
-    // Disambiguate Shared Drive folder names deterministically in case two Shared Drives share a name.
-    let mut keyed: Vec<(String, String)> = sd_ids
+    // Disambiguate Shared Drive folder names deterministically in case two Shared Drives share a name
+    // (including canonical Unicode NFC vs NFD equivalents such as "Équipe" vs "E\u{0301}quipe").
+    let mut keyed: Vec<(String, bool, String, String)> = sd_ids
         .into_iter()
         .map(|id| {
             let raw_name = shared_drives
                 .get(&id)
                 .map(|sd| sd.name.as_str())
                 .unwrap_or(id.as_str());
-            (sanitize_filename(raw_name), id)
+            let sanitized = sanitize_filename(raw_name);
+            if config.unicode_normalization_guard && !sanitized.is_ascii() {
+                let already_nfc = is_nfc(&sanitized);
+                let nfc = if already_nfc {
+                    sanitized.clone()
+                } else {
+                    to_nfc(&sanitized)
+                };
+                (nfc, !already_nfc, sanitized, id)
+            } else {
+                (sanitized.clone(), false, sanitized, id)
+            }
         })
         .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
 
     let mut used_sd_names: BTreeSet<String> = BTreeSet::new();
-    for (sd_name, sd_id) in keyed {
+    for (sd_name, _non_nfc, _raw_sd, sd_id) in keyed {
         let unique_name = pick_unique_sibling_name(
             &sd_name,
             &sd_id,
             &mut used_sd_names,
             config.case_insensitive,
+            config.unicode_normalization_guard,
         );
         out.insert(Some(sd_id), format!("Shared Drives/{unique_name}"));
     }

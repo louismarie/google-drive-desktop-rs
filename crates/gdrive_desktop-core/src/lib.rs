@@ -22,12 +22,14 @@
 pub mod auth;
 pub mod cache;
 pub mod cas;
+pub mod cdc;
 pub mod checksum;
 pub mod db;
 pub mod error;
 pub mod http_drive;
 pub mod live_sync;
 pub mod model;
+pub mod multi_account;
 pub mod observability;
 pub mod query;
 pub mod scrub;
@@ -36,6 +38,8 @@ pub mod simulator;
 pub mod sync;
 pub mod transfer;
 pub mod tree;
+pub mod unicode_norm;
+mod unicode_tables;
 pub mod vfs;
 pub mod watch;
 pub mod workspace;
@@ -50,6 +54,13 @@ pub use cache::{
 };
 pub use cas::{
     CasAttachResult, CasBlobEntry, CasFileBinding, CasGcReport, CasKey, CasStats, CasStore,
+};
+pub use cdc::{
+    fastcdc_chunk_bytes, fastcdc_chunk_reader, fastcdc_compare_chunks, fastcdc_cut_boundaries,
+    fastcdc_next_cut, CdcChunkEntry, CdcChunkManifest, CdcChunkSpan, CdcChunkStore, CdcDeltaReport,
+    CdcGcReport, CdcPutReport, CdcStoreStats, FastCdcConfig, DEFAULT_CDC_AVG_SIZE,
+    DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE, DEFAULT_CDC_NORMALIZATION_LEVEL,
+    MIN_CDC_CHUNK_SIZE,
 };
 pub use checksum::{md5_digest, md5_hex, sha256_digest, sha256_hex, Md5Hasher, Sha256Hasher};
 pub use db::{
@@ -79,6 +90,13 @@ pub use model::{
     MAX_DRIVE_PROPERTY_BYTES, MAX_DRIVE_PUBLIC_PROPERTIES, MAX_DRIVE_TOTAL_PROPERTIES, MIME_FOLDER,
     MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
     MIME_OCTET_STREAM, MIME_SHORTCUT,
+};
+pub use multi_account::{
+    collect_all_accounts_status, is_valid_account_id, load_accounts_toml, parse_accounts_toml,
+    render_accounts_toml, sync_all_accounts, validate_multi_account_isolation, AccountConfig,
+    AccountKind, AccountStatusEntry, AccountSyncOutcome, MultiAccountConfig,
+    MultiAccountStatusReport, MultiAccountSyncReport, OrchestratorConfig, ResolvedAccountPaths,
+    StatusAllOptions, SyncAllOptions,
 };
 pub use observability::{
     collect_sync_status, escape_prometheus_label, render_prometheus_metrics, run_doctor,
@@ -112,6 +130,10 @@ pub use tree::{
     disambiguate_with_id, sanitize_filename, split_stem_ext, BrokenShortcutReason,
     ChangeApplySummary, CrossDriveShortcutInfo, CrossDriveShortcutResolution, DriveTree,
     MaterializedEntry, MaterializedTree, RootMode, ShortcutResolution, TreeConfig,
+};
+pub use unicode_norm::{
+    canonical_collision_key, canonical_combining_class, detect_normalization_form, is_nfc, is_nfd,
+    to_nfc, to_nfd, unicode_canonical_eq, UnicodeCollisionRecord, UnicodeNormalizationForm,
 };
 pub use vfs::{
     DriveVfs, VfsAttr, VfsConfig, VfsDirEntry, VfsErrno, VfsError, VfsFlushReport,

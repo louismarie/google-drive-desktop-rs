@@ -524,3 +524,111 @@ fn cli_search_trash_scrub_and_mass_delete_plan_work() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_multi_account_status_all_json_and_overlap_rejection() {
+    use gdrive_desktop_core::{
+        md5_hex, render_accounts_toml, AccountConfig, AccountKind, DbItemRecord, DriveFile,
+        MultiAccountConfig, OAuthTokenSet, OrchestratorConfig, SyncDb, TokenStore,
+    };
+
+    let dir = fresh_temp_dir("multi_acct");
+    let state_dir = dir.join("state");
+    let root_w = dir.join("work_root");
+    let root_p = dir.join("pers_root");
+    fs::create_dir_all(&root_w).unwrap();
+    fs::create_dir_all(&root_p).unwrap();
+
+    let mut w = AccountConfig::new(
+        "work-co",
+        AccountKind::Workspace,
+        "http://127.0.0.1:9",
+        &root_w,
+    );
+    w.email = Some("dev@work.example".into());
+    let mut p = AccountConfig::new(
+        "personal",
+        AccountKind::Personal,
+        "http://127.0.0.1:9",
+        &root_p,
+    );
+    p.email = Some("dev@home.example".into());
+
+    let cfg = MultiAccountConfig {
+        orchestrator: OrchestratorConfig {
+            max_concurrent_accounts: 2,
+            state_dir: Some(state_dir.clone()),
+        },
+        accounts: vec![w.clone(), p.clone()],
+    };
+
+    // Seed isolated 0600 tokens & SQLite WAL DBs for both accounts.
+    for (acct, fname) in [(&w, "Roadmap.md"), (&p, "Notes.txt")] {
+        let mut tok = OAuthTokenSet::new(format!("secret_{}", acct.id), None, 4_000_000_000);
+        tok.account_id = Some(acct.id.clone());
+        TokenStore::new(acct.resolved_token_path(Some(&state_dir)))
+            .save(&tok)
+            .unwrap();
+        let db_path = acct.resolved_db_path(Some(&state_dir));
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = SyncDb::open(&db_path).unwrap();
+        db.set_account_id(&acct.id).unwrap();
+        let rec = DbItemRecord::from_drive_file(
+            &DriveFile::regular(format!("f_{}", acct.id), fname, md5_hex(b"hello")).with_size(5),
+            Some(fname.to_string()),
+            0,
+            None,
+        );
+        db.upsert_item(&rec).unwrap();
+    }
+
+    let cfg_path = dir.join("accounts.toml");
+    fs::write(&cfg_path, render_accounts_toml(&cfg)).unwrap();
+
+    // 1. `status --all --config accounts.toml --json`
+    let status_out = bin_cmd()
+        .args([
+            "status",
+            "--all",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["total_accounts"], 2);
+    assert_eq!(status_json["healthy_accounts"], 2);
+    assert_eq!(status_json["total_active_files"], 2);
+    let stdout_str = String::from_utf8_lossy(&status_out.stdout);
+    assert!(!stdout_str.contains("secret_work-co"));
+    assert!(!stdout_str.contains("secret_personal"));
+
+    // 2. Overlapping roots in `accounts.toml` MUST fail cleanly on `sync-all`!
+    let bad_path = dir.join("bad_accounts.toml");
+    let bad_cfg = MultiAccountConfig {
+        orchestrator: OrchestratorConfig::default(),
+        accounts: vec![
+            AccountConfig::new("a", AccountKind::Workspace, "http://127.0.0.1:9", &root_w),
+            AccountConfig::new(
+                "b",
+                AccountKind::Personal,
+                "http://127.0.0.1:9",
+                root_w.join("nested"),
+            ),
+        ],
+    };
+    fs::write(&bad_path, render_accounts_toml(&bad_cfg)).unwrap();
+    let bad_out = bin_cmd()
+        .args(["sync-all", "--config", bad_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}

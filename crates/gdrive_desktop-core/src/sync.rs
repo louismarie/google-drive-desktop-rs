@@ -7,6 +7,7 @@ use crate::tree::{
     disambiguate_with_id, sanitize_filename, split_stem_ext, DriveTree, MaterializedTree,
     ShortcutResolution, TreeConfig,
 };
+use crate::unicode_norm::unicode_canonical_eq;
 use crate::workspace::{build_workspace_placeholder, WorkspaceKind, WorkspacePlaceholder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -509,8 +510,11 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
                     });
                 } else if !r.trashed
                     && !l.trashed
-                    && (l.name != r.name
-                        || l.primary_parent() != r.primary_parent()
+                    && (names_differ(
+                        &l.name,
+                        &r.name,
+                        snapshot.config.tree_config.unicode_normalization_guard,
+                    ) || l.primary_parent() != r.primary_parent()
                         || l.drive_id != r.drive_id)
                 {
                     // Same content without baseline, but metadata diverged: converge deterministically to remote.
@@ -684,10 +688,11 @@ fn plan_three_way_item(
     actions: &mut Vec<SyncAction>,
 ) -> Result<(), GDriveError> {
     let caps = effective_capabilities(remote, shared_drives);
+    let unicode_guard = snapshot.config.tree_config.unicode_normalization_guard;
     let local_edited = content_differs(local, base);
     let remote_edited = content_differs(remote, base);
-    let local_renamed = local.name != base.name;
-    let remote_renamed = remote.name != base.name;
+    let local_renamed = names_differ(&local.name, &base.name, unicode_guard);
+    let remote_renamed = names_differ(&remote.name, &base.name, unicode_guard);
     let local_moved =
         local.primary_parent() != base.primary_parent() || local.drive_id != base.drive_id;
     let remote_moved =
@@ -894,7 +899,7 @@ fn plan_three_way_item(
                 });
             }
         }
-        (true, true) if local.name != remote.name => {
+        (true, true) if names_differ(&local.name, &remote.name, unicode_guard) => {
             let local_path = materialized_path_for(remote_tree, id, &remote.name);
             actions.push(SyncAction::PreserveConflictCopy {
                 file_id: id.to_string(),
@@ -1010,6 +1015,15 @@ fn plan_three_way_item(
     }
 
     Ok(())
+}
+
+#[inline]
+fn names_differ(a: &str, b: &str, unicode_normalization_guard: bool) -> bool {
+    if unicode_normalization_guard {
+        !unicode_canonical_eq(a, b)
+    } else {
+        a != b
+    }
 }
 
 fn content_differs(a: &DriveFile, b: &DriveFile) -> bool {

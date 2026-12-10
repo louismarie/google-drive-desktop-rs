@@ -2,16 +2,17 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
-    collect_sync_status, md5_hex, plan_sync_v3, render_prometheus_metrics, run_doctor, run_scrub,
-    safe_walk_disk_entries, ChangeListPage, ConflictResolutionStrategy, DiskSyncClient, DriveFile,
-    DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, MetricsCounters,
-    MetricsHttpServer, PermissionGrantRequest, PermissionRole, PermissionType, RootMode,
-    ScrubOptions, SharedDrive, ShortcutResolution, SyncAction, SyncDb, SyncMode, SyncPlan,
+    collect_all_accounts_status, collect_sync_status, load_accounts_toml, md5_hex, plan_sync_v3,
+    render_prometheus_metrics, run_doctor, run_scrub, safe_walk_disk_entries, sync_all_accounts,
+    ChangeListPage, ConflictResolutionStrategy, DiskSyncClient, DriveFile, DriveHttpClient,
+    DriveHttpConfig, DriveTree, MaterializedTree, MetricsCounters, MetricsHttpServer,
+    PermissionGrantRequest, PermissionRole, PermissionType, RootMode, ScrubOptions, SharedDrive,
+    ShortcutResolution, StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan,
     SyncPlanConfig, SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy,
     MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -263,11 +264,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Display production sync status (per-drive state, quota, cache residency, pending queues, conflicts)
+    /// Display production sync status (single account via `--local` OR unified multi-account via `--all --config`)
     Status {
-        /// Local sync root directory
+        /// Local sync root directory (required unless `--all` is passed)
         #[arg(long)]
-        local: PathBuf,
+        local: Option<PathBuf>,
         /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
         #[arg(long)]
         db: Option<PathBuf>,
@@ -277,6 +278,33 @@ enum Command {
         /// Optional OAuth2 Bearer access token
         #[arg(long)]
         bearer_token: Option<String>,
+        /// Query unified status across ALL accounts configured in `--config <accounts.toml>`
+        #[arg(long)]
+        all: bool,
+        /// Path to multi-account TOML config (`accounts.toml`) used with `--all`
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Refresh live `about` storageQuota for each account when using `--all`
+        #[arg(long)]
+        refresh_quota: bool,
+        /// Optional filter for specific account IDs when using `--all`
+        #[arg(long = "account")]
+        accounts: Vec<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Synchronize multiple Google Workspace & Personal Drive accounts concurrently from `accounts.toml`
+    SyncAll {
+        /// Path to multi-account TOML config (`accounts.toml`)
+        #[arg(long)]
+        config: PathBuf,
+        /// Override maximum concurrently syncing accounts
+        #[arg(long)]
+        max_concurrency: Option<usize>,
+        /// Optional filter for specific account IDs (repeatable)
+        #[arg(long = "account")]
+        accounts: Vec<String>,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -793,14 +821,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             db,
             drive_url,
             bearer_token,
+            all,
+            config,
+            refresh_quota,
+            accounts,
             json,
-        }) => cmd_status(
-            &local,
-            db.as_deref(),
-            drive_url.as_deref(),
-            bearer_token,
+        }) => {
+            if all {
+                let cfg_path =
+                    config.ok_or("`status --all` requires `--config <accounts.toml>`")?;
+                cmd_status_all(&cfg_path, refresh_quota, &accounts, json)
+            } else {
+                let local_dir = local.ok_or(
+                    "specify `--local <DIR>` for single-account status or `--all --config <accounts.toml>` for multi-account status",
+                )?;
+                cmd_status(
+                    &local_dir,
+                    db.as_deref(),
+                    drive_url.as_deref(),
+                    bearer_token,
+                    json,
+                )
+            }
+        }
+        Some(Command::SyncAll {
+            config,
+            max_concurrency,
+            accounts,
             json,
-        ),
+        }) => cmd_sync_all(&config, max_concurrency, &accounts, json),
         Some(Command::Doctor {
             local,
             db,
@@ -919,6 +968,7 @@ fn cmd_tree(
         },
         root_mode: RootMode::Auto,
         case_insensitive,
+        unicode_normalization_guard: true,
     };
     let materialized = tree.materialize(&cfg)?;
 
@@ -2273,6 +2323,107 @@ fn cmd_scrub(
             report.queued_rehydration_ids.len(),
             report.rehydrated_ids.len()
         );
+    }
+    Ok(())
+}
+
+fn cmd_sync_all(
+    config_path: &Path,
+    max_concurrency: Option<usize>,
+    accounts: &[String],
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = load_accounts_toml(config_path)?;
+    let opts = SyncAllOptions {
+        max_concurrency,
+        account_filter: accounts.iter().cloned().collect::<BTreeSet<_>>(),
+        ..SyncAllOptions::default()
+    };
+    let report = sync_all_accounts(&cfg, &opts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "SyncAll (configured={}, attempted={}, succeeded={}, failed={}, skipped={}, peak_concurrency={}/{})",
+            report.total_configured,
+            report.attempted,
+            report.succeeded,
+            report.failed,
+            report.skipped_disabled,
+            report.peak_concurrency_observed,
+            report.max_concurrent_accounts
+        );
+        for acct in &report.accounts {
+            if acct.ok {
+                let actions = acct
+                    .report
+                    .as_ref()
+                    .map(|r| r.actions_executed)
+                    .unwrap_or(0);
+                println!(
+                    "  [OK] {} ({}) actions_executed={}",
+                    acct.account_id,
+                    acct.kind.as_str(),
+                    actions
+                );
+            } else {
+                println!(
+                    "  [ERR] {} ({}) {}",
+                    acct.account_id,
+                    acct.kind.as_str(),
+                    acct.error.as_deref().unwrap_or("unknown error")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_status_all(
+    config_path: &Path,
+    refresh_quota: bool,
+    accounts: &[String],
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = load_accounts_toml(config_path)?;
+    let opts = StatusAllOptions {
+        refresh_quota,
+        account_filter: accounts.iter().cloned().collect::<BTreeSet<_>>(),
+    };
+    let report = collect_all_accounts_status(&cfg, &opts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "StatusAll (accounts={}, enabled={}, healthy={}, errored={}, total_items={}, conflicts={}, cache_bytes={})",
+            report.total_accounts,
+            report.enabled_accounts,
+            report.healthy_accounts,
+            report.errored_accounts,
+            report.total_items,
+            report.total_unresolved_conflicts,
+            report.total_cache_resident_bytes
+        );
+        for entry in &report.accounts {
+            if let Some(ref st) = entry.status {
+                println!(
+                    "  [OK] {} ({}) items={} active_files={} shared_drives={} conflicts={}",
+                    entry.account_id,
+                    entry.kind.as_str(),
+                    st.total_items,
+                    st.active_files,
+                    st.shared_drives.len(),
+                    st.unresolved_conflicts
+                );
+            } else {
+                println!(
+                    "  [ERR] {} ({}) {}",
+                    entry.account_id,
+                    entry.kind.as_str(),
+                    entry.error.as_deref().unwrap_or("unavailable")
+                );
+            }
+        }
     }
     Ok(())
 }
