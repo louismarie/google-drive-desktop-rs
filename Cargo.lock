@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "gdrive_desktop-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "clap",
  "gdrive_desktop-core",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "gdrive_desktop-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "notify",
  "proptest",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "gdrive_desktop-parity"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "clap",
  "gdrive_desktop-core",

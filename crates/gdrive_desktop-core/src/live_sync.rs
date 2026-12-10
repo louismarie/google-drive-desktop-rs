@@ -21,6 +21,9 @@ use crate::model::{
 };
 use crate::scrub::{run_scrub, ScrubOptions, ScrubReport};
 use crate::security::{confine_relative_path, safe_walk_disk_entries};
+use crate::shared_drive_acl::{
+    intersect_capabilities, PermissionDeniedReadOnly, SharedDriveAclGuard, SharedDriveOperation,
+};
 use crate::sync::{plan_sync_v3, ConflictReason, SyncAction, SyncPlanConfig, SyncSnapshot};
 use crate::tree::{sanitize_filename, split_stem_ext, DriveTree, MaterializedTree};
 use crate::unicode_norm::to_nfc;
@@ -71,6 +74,8 @@ pub struct LiveSyncReport {
     pub auto_merged_file_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored_local_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_denied_actions: Vec<PermissionDeniedReadOnly>,
 }
 
 /// Result returned by [`DiskSyncClient::resolve_conflict`].
@@ -658,6 +663,15 @@ impl DiskSyncClient {
 
         self.db
             .mark_conflict_resolved(&conflict.conflict_id, strategy.as_str())?;
+        if let Ok(mut telem) = self.db.load_sync_telemetry() {
+            telem.conflicts_resolved_total = telem.conflicts_resolved_total.saturating_add(1);
+            let entry = telem
+                .conflicts_resolved_by_strategy
+                .entry(strategy.as_str().to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            let _ = self.db.save_sync_telemetry(&telem);
+        }
         self.db.append_audit_event(
             "conflict_resolved",
             Some(&conflict.file_id),
@@ -1268,7 +1282,24 @@ impl DiskSyncClient {
             )?;
         }
 
-        // 3. Plan deterministic three-way sync actions (with Shared Drive capability enforcement).
+        // 3. Plan deterministic three-way sync actions (with Shared Drive capability & 403 suppression enforcement).
+        let mut acl_tracker = self.db.load_acl_suppression_tracker()?;
+        for file in remote_files_map.values_mut() {
+            if let Some(down) = acl_tracker.downgraded_capabilities(&file.id) {
+                if let Some(explicit) = file.capabilities {
+                    // If server explicitly delivered upgraded capabilities, clear lifted suppressions;
+                    // otherwise keep narrowed capabilities to guarantee zero infinite 403 retry loops.
+                    let lifted = acl_tracker.reconcile_with_fresh_capabilities(&file.id, explicit);
+                    if !lifted {
+                        file.capabilities = Some(intersect_capabilities(explicit, down));
+                    }
+                } else {
+                    file.capabilities = Some(down);
+                }
+            }
+        }
+        let mut acl_guard = SharedDriveAclGuard::new(&shared_drives, acl_tracker);
+
         let baseline_drive_files: Vec<DriveFile> = baseline_items
             .iter()
             .map(DbItemRecord::to_drive_file)
@@ -1280,6 +1311,7 @@ impl DiskSyncClient {
             shared_drives: shared_drives.clone(),
             config: self.config.clone(),
         };
+        let mut permission_denied_actions = acl_guard.evaluate_snapshot(&snapshot)?;
         let plan = plan_sync_v3(&snapshot)?;
         if let Some(ref breaker) = plan.mass_delete_breaker {
             if breaker.tripped {
@@ -1331,6 +1363,9 @@ impl DiskSyncClient {
         let mut actions_executed = 0usize;
         let mut downloads = 0usize;
         let mut uploads = 0usize;
+        let mut bytes_uploaded_round = 0u64;
+        let mut bytes_downloaded_round = 0u64;
+        let mut sync_errors_round: BTreeMap<String, u64> = BTreeMap::new();
         let mut conflicts_preserved = 0usize;
         let mut conflicts_auto_merged = 0usize;
         let mut auto_merged_ids: BTreeSet<String> = BTreeSet::new();
@@ -1429,6 +1464,7 @@ impl DiskSyncClient {
                             );
                             auto_merged_ids.insert(file_id.clone());
                             conflicts_auto_merged += 1;
+                            bytes_uploaded_round = bytes_uploaded_round.saturating_add(merged_sz);
                             uploads += 1;
                             actions_executed += 1;
                             continue;
@@ -1501,6 +1537,8 @@ impl DiskSyncClient {
                             None,
                         ) {
                             Ok(uploaded) => {
+                                bytes_uploaded_round =
+                                    bytes_uploaded_round.saturating_add(uploaded.size);
                                 tracked_copy_id = Some(uploaded.id.clone());
                                 disk_path_by_id.insert(uploaded.id.clone(), conflict_disk.clone());
                                 remote_files_map.insert(uploaded.id.clone(), uploaded);
@@ -1658,18 +1696,52 @@ impl DiskSyncClient {
                         }
                     }
                     Err(err) if is_permission_denied_error(&err) => {
-                        // Server refused trash (403): restore canonical remote file to disk!
-                        if let Ok(fresh_meta) = self.http.get_file_metadata(file_id) {
-                            if let Some(rel) = baseline_by_id
-                                .get(file_id)
-                                .and_then(|r| r.local_rel_path.as_deref())
+                        // Server refused trash (403): record in persistent ACL suppression tracker
+                        // to prevent infinite 403 retry loops, and restore canonical remote file!
+                        let rel_opt = baseline_by_id
+                            .get(file_id)
+                            .and_then(|r| r.local_rel_path.clone());
+                        let fallback_file =
+                            remote_files_map.get(file_id).cloned().unwrap_or_else(|| {
+                                DriveFile::regular(file_id.clone(), file_id.clone(), "")
+                            });
+                        let act = acl_guard.handle_reactive_403(
+                            &fallback_file,
+                            rel_opt.as_deref().unwrap_or(file_id.as_str()),
+                            SharedDriveOperation::Trash,
+                            &err.to_string(),
+                            current_epoch_secs(),
+                        );
+                        permission_denied_actions.push(act);
+                        *sync_errors_round
+                            .entry("permission_denied".to_string())
+                            .or_insert(0) += 1;
+                        if let Ok(mut fresh_meta) = self.http.get_file_metadata(file_id) {
+                            if let Some(down) = acl_guard.tracker().downgraded_capabilities(file_id)
                             {
+                                fresh_meta.capabilities = Some(match fresh_meta.capabilities {
+                                    Some(c) => intersect_capabilities(c, down),
+                                    None => down,
+                                });
+                            }
+                            if let Some(ref rel) = rel_opt {
                                 let dest = confine_relative_path(&self.local_root, rel)?;
-                                self.http.download_file_to_path(
+                                let dl = self.http.download_file_to_path(
                                     file_id,
                                     &dest,
                                     fresh_meta.md5_checksum.as_deref(),
                                 )?;
+                                bytes_downloaded_round =
+                                    bytes_downloaded_round.saturating_add(dl.bytes_written);
+                                next_residency_map.insert(
+                                    file_id.clone(),
+                                    (
+                                        FileResidency::Cached,
+                                        dl.bytes_written,
+                                        current_wall_ns(),
+                                        false,
+                                    ),
+                                );
                                 downloads += 1;
                             }
                             remote_files_map.insert(fresh_meta.id.clone(), fresh_meta);
@@ -1678,9 +1750,9 @@ impl DiskSyncClient {
                         self.db.append_audit_event(
                             "server_403_readonly_fallback",
                             Some(file_id),
-                            None,
+                            rel_opt.as_deref(),
                             &format!(
-                                "server rejected trash with 403; restored canonical file: {err}"
+                                "server rejected trash with 403; suppressed retry loop and restored canonical file: {err}"
                             ),
                         )?;
                     }
@@ -1731,6 +1803,7 @@ impl DiskSyncClient {
                     crash_after_upload_chunks,
                 ) {
                     Ok(uploaded) => {
+                        bytes_uploaded_round = bytes_uploaded_round.saturating_add(uploaded.size);
                         let tracked_path =
                             if planned_write_paths.contains(src_rel) && disk_path.exists() {
                                 // Free `src_rel` cleanly for incoming remote download at the same name;
@@ -1777,6 +1850,22 @@ impl DiskSyncClient {
                             &bytes,
                         )?;
                         let _ = fs::remove_file(&disk_path);
+                        let pseudo = DriveFile {
+                            drive_id: drive_id.clone(),
+                            ..DriveFile::regular(file_id.clone(), name.clone(), "")
+                        };
+                        let mut act = acl_guard.handle_reactive_403(
+                            &pseudo,
+                            src_rel,
+                            SharedDriveOperation::CreateChild,
+                            &err.to_string(),
+                            current_epoch_secs(),
+                        );
+                        act.preserved_local_copy_path = Some(copy_rel.clone());
+                        permission_denied_actions.push(act);
+                        *sync_errors_round
+                            .entry("permission_denied".to_string())
+                            .or_insert(0) += 1;
                         conflicts_preserved += 1;
                         readonly_violations += 1;
                         self.db.append_audit_event(
@@ -1838,6 +1927,8 @@ impl DiskSyncClient {
                             ws.export_mime_type.as_deref(),
                             &dest,
                         )?;
+                        bytes_downloaded_round =
+                            bytes_downloaded_round.saturating_add(dl.bytes_written);
                         next_residency_map.insert(
                             file_id.clone(),
                             (
@@ -1858,6 +1949,8 @@ impl DiskSyncClient {
                             let dl =
                                 self.http
                                     .download_file_to_path(file_id, &dest, expected_md5)?;
+                            bytes_downloaded_round =
+                                bytes_downloaded_round.saturating_add(dl.bytes_written);
                             next_residency_map.insert(
                                 file_id.clone(),
                                 (
@@ -1882,6 +1975,8 @@ impl DiskSyncClient {
                         let dl = self
                             .http
                             .download_file_to_path(file_id, &dest, expected_md5)?;
+                        bytes_downloaded_round =
+                            bytes_downloaded_round.saturating_add(dl.bytes_written);
                         next_residency_map.insert(
                             file_id.clone(),
                             (
@@ -1921,6 +2016,8 @@ impl DiskSyncClient {
                             ws.export_mime_type.as_deref(),
                             &dest,
                         )?;
+                        bytes_downloaded_round =
+                            bytes_downloaded_round.saturating_add(dl.bytes_written);
                         next_residency_map.insert(
                             file_id.clone(),
                             (
@@ -1952,6 +2049,8 @@ impl DiskSyncClient {
                         let dl = self
                             .http
                             .download_file_to_path(file_id, &dest, expected_md5)?;
+                        bytes_downloaded_round =
+                            bytes_downloaded_round.saturating_add(dl.bytes_written);
                         let keep_residency = baseline_by_id
                             .get(file_id)
                             .map(|b| {
@@ -2062,6 +2161,8 @@ impl DiskSyncClient {
                         crash_after_upload_chunks,
                     ) {
                         Ok(updated) => {
+                            bytes_uploaded_round =
+                                bytes_uploaded_round.saturating_add(updated.size);
                             if let Some(entry) = next_residency_map.get_mut(file_id) {
                                 entry.3 = false;
                             }
@@ -2098,8 +2199,8 @@ impl DiskSyncClient {
                         }
                         Err(err) if is_permission_denied_error(&err) => {
                             // Server dynamically revoked edit permission (403): preserve user edit
-                            // safely in `.gdrive-local-copies/`, restore canonical remote file, and
-                            // update cached metadata so future syncs know it is read-only!
+                            // safely in `.gdrive-local-copies/`, restore canonical remote file,
+                            // record in ACL suppression tracker so future syncs NEVER loop on 403!
                             let bytes = fs::read(&disk_path)?;
                             let orig_name = remote_meta
                                 .as_ref()
@@ -2112,10 +2213,45 @@ impl DiskSyncClient {
                                 &copy_name,
                                 &bytes,
                             )?;
-                            if let Ok(fresh_meta) = self.http.get_file_metadata(file_id) {
+                            let fallback_file = remote_meta.clone().unwrap_or_else(|| {
+                                DriveFile::regular(file_id.clone(), orig_name.to_string(), "")
+                            });
+                            let mut act = acl_guard.handle_reactive_403(
+                                &fallback_file,
+                                src_rel,
+                                SharedDriveOperation::EditContent,
+                                &err.to_string(),
+                                current_epoch_secs(),
+                            );
+                            act.preserved_local_copy_path = Some(copy_rel.clone());
+                            permission_denied_actions.push(act);
+                            *sync_errors_round
+                                .entry("permission_denied".to_string())
+                                .or_insert(0) += 1;
+                            if let Ok(mut fresh_meta) = self.http.get_file_metadata(file_id) {
+                                if let Some(down) =
+                                    acl_guard.tracker().downgraded_capabilities(file_id)
+                                {
+                                    fresh_meta.capabilities = Some(match fresh_meta.capabilities {
+                                        Some(c) => intersect_capabilities(c, down),
+                                        None => down,
+                                    });
+                                }
                                 let expected = fresh_meta.md5_checksum.as_deref();
-                                self.http
+                                let dl = self
+                                    .http
                                     .download_file_to_path(file_id, &disk_path, expected)?;
+                                bytes_downloaded_round =
+                                    bytes_downloaded_round.saturating_add(dl.bytes_written);
+                                next_residency_map.insert(
+                                    file_id.clone(),
+                                    (
+                                        FileResidency::Cached,
+                                        dl.bytes_written,
+                                        current_wall_ns(),
+                                        false,
+                                    ),
+                                );
                                 remote_files_map.insert(fresh_meta.id.clone(), fresh_meta);
                                 downloads += 1;
                             }
@@ -2146,14 +2282,52 @@ impl DiskSyncClient {
                             remote_files_map.insert(updated.id.clone(), updated);
                         }
                         Err(err) if is_permission_denied_error(&err) => {
-                            if let Ok(fresh_meta) = self.http.get_file_metadata(file_id) {
+                            let cur_rel = local_id_to_rel
+                                .get(file_id)
+                                .cloned()
+                                .or_else(|| {
+                                    baseline_by_id
+                                        .get(file_id)
+                                        .and_then(|r| r.local_rel_path.clone())
+                                })
+                                .unwrap_or_else(|| file_id.clone());
+                            let fallback_file =
+                                remote_files_map.get(file_id).cloned().unwrap_or_else(|| {
+                                    DriveFile::regular(file_id.clone(), to_name.clone(), "")
+                                });
+                            let act = acl_guard.handle_reactive_403(
+                                &fallback_file,
+                                &cur_rel,
+                                SharedDriveOperation::Rename,
+                                &err.to_string(),
+                                current_epoch_secs(),
+                            );
+                            permission_denied_actions.push(act);
+                            *sync_errors_round
+                                .entry("permission_denied".to_string())
+                                .or_insert(0) += 1;
+                            if let Ok(cur_disk) = confine_relative_path(&self.local_root, &cur_rel)
+                            {
+                                if cur_disk.exists() {
+                                    disk_path_by_id.insert(file_id.clone(), cur_disk);
+                                }
+                            }
+                            if let Ok(mut fresh_meta) = self.http.get_file_metadata(file_id) {
+                                if let Some(down) =
+                                    acl_guard.tracker().downgraded_capabilities(file_id)
+                                {
+                                    fresh_meta.capabilities = Some(match fresh_meta.capabilities {
+                                        Some(c) => intersect_capabilities(c, down),
+                                        None => down,
+                                    });
+                                }
                                 remote_files_map.insert(fresh_meta.id.clone(), fresh_meta);
                             }
                             readonly_violations += 1;
                             self.db.append_audit_event(
                                 "server_403_readonly_fallback",
                                 Some(file_id),
-                                None,
+                                Some(&cur_rel),
                                 &format!("server rejected rename with 403: {err}"),
                             )?;
                         }
@@ -2179,14 +2353,52 @@ impl DiskSyncClient {
                             remote_files_map.insert(updated.id.clone(), updated);
                         }
                         Err(err) if is_permission_denied_error(&err) => {
-                            if let Ok(fresh_meta) = self.http.get_file_metadata(file_id) {
+                            let cur_rel = local_id_to_rel
+                                .get(file_id)
+                                .cloned()
+                                .or_else(|| {
+                                    baseline_by_id
+                                        .get(file_id)
+                                        .and_then(|r| r.local_rel_path.clone())
+                                })
+                                .unwrap_or_else(|| file_id.clone());
+                            let fallback_file =
+                                remote_files_map.get(file_id).cloned().unwrap_or_else(|| {
+                                    DriveFile::regular(file_id.clone(), file_id.clone(), "")
+                                });
+                            let act = acl_guard.handle_reactive_403(
+                                &fallback_file,
+                                &cur_rel,
+                                SharedDriveOperation::MoveWithinDrive,
+                                &err.to_string(),
+                                current_epoch_secs(),
+                            );
+                            permission_denied_actions.push(act);
+                            *sync_errors_round
+                                .entry("permission_denied".to_string())
+                                .or_insert(0) += 1;
+                            if let Ok(cur_disk) = confine_relative_path(&self.local_root, &cur_rel)
+                            {
+                                if cur_disk.exists() {
+                                    disk_path_by_id.insert(file_id.clone(), cur_disk);
+                                }
+                            }
+                            if let Ok(mut fresh_meta) = self.http.get_file_metadata(file_id) {
+                                if let Some(down) =
+                                    acl_guard.tracker().downgraded_capabilities(file_id)
+                                {
+                                    fresh_meta.capabilities = Some(match fresh_meta.capabilities {
+                                        Some(c) => intersect_capabilities(c, down),
+                                        None => down,
+                                    });
+                                }
                                 remote_files_map.insert(fresh_meta.id.clone(), fresh_meta);
                             }
                             readonly_violations += 1;
                             self.db.append_audit_event(
                                 "server_403_readonly_fallback",
                                 Some(file_id),
-                                None,
+                                Some(&cur_rel),
                                 &format!("server rejected move with 403: {err}"),
                             )?;
                         }
@@ -2286,6 +2498,38 @@ impl DiskSyncClient {
 
         self.db
             .commit_sync_state_tx(&records, &shared_drives, &next_tokens)?;
+        self.db.save_acl_suppression_tracker(acl_guard.tracker())?;
+
+        // Persist cumulative Prometheus sync telemetry counters atomically in SQLite WAL.
+        if let Ok(mut telem) = self.db.load_sync_telemetry() {
+            telem.bytes_uploaded_total = telem
+                .bytes_uploaded_total
+                .saturating_add(bytes_uploaded_round);
+            telem.bytes_downloaded_total = telem
+                .bytes_downloaded_total
+                .saturating_add(bytes_downloaded_round);
+            if conflicts_auto_merged > 0 {
+                let merged_u64 = conflicts_auto_merged as u64;
+                telem.conflicts_resolved_total =
+                    telem.conflicts_resolved_total.saturating_add(merged_u64);
+                let e = telem
+                    .conflicts_resolved_by_strategy
+                    .entry("semantic_auto_merge".to_string())
+                    .or_insert(0);
+                *e = e.saturating_add(merged_u64);
+            }
+            if !permission_denied_actions.is_empty() {
+                telem.shared_drive_acl_denied_total = telem
+                    .shared_drive_acl_denied_total
+                    .saturating_add(permission_denied_actions.len() as u64);
+            }
+            for (kind, cnt) in &sync_errors_round {
+                telem.sync_errors_total = telem.sync_errors_total.saturating_add(*cnt);
+                let e = telem.sync_errors_by_kind.entry(kind.clone()).or_insert(0);
+                *e = e.saturating_add(*cnt);
+            }
+            let _ = self.db.save_sync_telemetry(&telem);
+        }
 
         // Refresh cached storageQuota after mutations (best-effort).
         if let Ok(about) = self.http.get_about() {
@@ -2318,6 +2562,7 @@ impl DiskSyncClient {
             conflicts_auto_merged,
             auto_merged_file_ids: auto_merged_ids.into_iter().collect(),
             ignored_local_paths,
+            permission_denied_actions,
         })
     }
 
@@ -2853,5 +3098,12 @@ fn current_wall_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
         .unwrap_or(0)
 }

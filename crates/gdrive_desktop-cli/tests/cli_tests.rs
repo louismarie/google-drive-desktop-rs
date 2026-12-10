@@ -752,3 +752,206 @@ fn cli_migrate_mode_and_merge_subcommands() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_vault_init_and_vault_verify_pass_wrong_key_and_tamper() {
+    use gdrive_desktop_core::EncryptedVault;
+
+    let dir = fresh_temp_dir("cli_vault_pass10");
+    let enc_dir = dir.join("remote_encrypted");
+    fs::create_dir_all(&enc_dir).unwrap();
+
+    // 1. `vault-init` creates non-secret `.gdrive-vault.json`.
+    let init_out = bin_cmd()
+        .args([
+            "vault-init",
+            "--local",
+            dir.to_str().unwrap(),
+            "--folder",
+            "Secrets/Vault",
+            "--passphrase",
+            "cli-vault-pass-2026!",
+            "--encoding",
+            "base32",
+            "--chunking",
+            "fastcdc",
+            "--kdf-iterations",
+            "1000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    assert_eq!(init_json["encrypted_prefix"], "Secrets/Vault");
+    let manifest_raw = fs::read_to_string(dir.join("Secrets/Vault/.gdrive-vault.json")).unwrap();
+    assert!(!manifest_raw.contains("cli-vault-pass-2026!"));
+
+    // Seed one encrypted file in enc_dir.
+    let manifest = serde_json::from_str(&manifest_raw).unwrap();
+    let vault = EncryptedVault::unlock(manifest, "cli-vault-pass-2026!").unwrap();
+    let enc_name = vault.encrypt_filename("passwords.txt").unwrap();
+    let (ct, _) = vault.encrypt_bytes(b"super-secret-credentials").unwrap();
+    fs::write(enc_dir.join(&enc_name), &ct).unwrap();
+
+    // 2. `vault-verify` with right passphrase succeeds!
+    let ok_out = bin_cmd()
+        .args([
+            "vault-verify",
+            "--local",
+            dir.to_str().unwrap(),
+            "--folder",
+            "Secrets/Vault",
+            "--passphrase",
+            "cli-vault-pass-2026!",
+            "--encrypted-dir",
+            enc_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["valid"], true);
+    assert_eq!(ok_json["files_valid"], 1);
+
+    // 3. `vault-verify` with wrong passphrase MUST fail with non-zero exit code!
+    let bad_pass = bin_cmd()
+        .args([
+            "vault-verify",
+            "--local",
+            dir.to_str().unwrap(),
+            "--folder",
+            "Secrets/Vault",
+            "--passphrase",
+            "wrong-passphrase",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_pass.status.success());
+
+    // 4. Flip 1 bit in ciphertext -> `vault-verify` MUST fail!
+    let mut tampered = ct;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    fs::write(enc_dir.join(&enc_name), &tampered).unwrap();
+    let bad_tamper = bin_cmd()
+        .args([
+            "vault-verify",
+            "--local",
+            dir.to_str().unwrap(),
+            "--folder",
+            "Secrets/Vault",
+            "--passphrase",
+            "cli-vault-pass-2026!",
+            "--encrypted-dir",
+            enc_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_tamper.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_throttle_schedule_pause_resume_and_prometheus_metrics() {
+    use gdrive_desktop_core::validate_prometheus_text_format;
+
+    let dir = fresh_temp_dir("cli_throttle_metrics_pass10");
+
+    // 1. Set daytime/off-peak schedule persistently in SQLite WAL.
+    let sched = bin_cmd()
+        .args([
+            "throttle",
+            "set-schedule",
+            "--local",
+            dir.to_str().unwrap(),
+            "--daytime-upload-bps",
+            "100000",
+            "--daytime-download-bps",
+            "500000",
+            "--offpeak-upload-bps",
+            "2000000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sched.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sched.stderr)
+    );
+    let sched_json: serde_json::Value = serde_json::from_slice(&sched.stdout).unwrap();
+    assert_eq!(sched_json["window_count"], 3);
+
+    // 2. Pause persistently and verify `throttle status` + `metrics` both report paused=1.
+    let pause = bin_cmd()
+        .args([
+            "throttle",
+            "pause",
+            "--local",
+            dir.to_str().unwrap(),
+            "--reason",
+            "video-call",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pause.status.success());
+
+    let status = bin_cmd()
+        .args([
+            "throttle",
+            "status",
+            "--local",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(st_json["paused"], true);
+    assert_eq!(st_json["pause_reason"], "video-call");
+
+    let metrics_out = bin_cmd()
+        .args(["metrics", "--local", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(metrics_out.status.success());
+    let prom = String::from_utf8(metrics_out.stdout).unwrap();
+    assert!(validate_prometheus_text_format(&prom).unwrap() >= 25);
+    assert!(prom.contains("gdrive_sync_bytes_uploaded_total 0"));
+    assert!(prom.contains("gdrive_sync_conflicts_resolved_total 0"));
+    assert!(prom.contains("gdrive_cas_dedup_ratio 0.000000"));
+    assert!(prom.contains("gdrive_sync_errors_total 0"));
+    assert!(prom.contains("gdrive_throttle_paused 1"));
+
+    // 3. Resume and confirm paused=0.
+    let resume = bin_cmd()
+        .args([
+            "throttle",
+            "resume",
+            "--local",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(resume.status.success());
+    let res_json: serde_json::Value = serde_json::from_slice(&resume.stdout).unwrap();
+    assert_eq!(res_json["paused"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}

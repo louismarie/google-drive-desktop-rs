@@ -2113,3 +2113,190 @@ fn live_pass9_semantic_merge_gdriveignore_and_migrate_mode_e2e() {
         merged_md
     );
 }
+
+#[test]
+fn live_pass10_zero_knowledge_vault_and_shared_drive_acl_e2e() {
+    use gdrive_desktop_core::{
+        verify_zero_knowledge_no_leak, EncryptedFolderOverlay, EncryptedVault, FastCdcConfig,
+        FilenameEncoding, SharedDrive, SharedDriveRole, UploadInitRequest, VaultChunkingMode,
+        VaultInitOptions, LOCAL_COPIES_DIR_NAME,
+    };
+
+    let server = LiveMockDriveServer::start().unwrap();
+    server.register_shared_drive(
+        SharedDrive::new("sd_viewer", "HR Policies").with_role(SharedDriveRole::Reader),
+    );
+    let mut hr_doc = DriveFile::regular("f_hr", "Handbook.md", "");
+    hr_doc.drive_id = Some("sd_viewer".into());
+    server.seed_file(hr_doc, b"# HR Handbook v1".to_vec());
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("client");
+    let db_path = root.join(".gdrive-sync.db");
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // 1. Encrypt subfolder file and upload opaque ciphertext + encrypted filename to Drive v3 HTTP.
+    let opts = VaultInitOptions {
+        filename_encoding: FilenameEncoding::Base32,
+        chunking_mode: VaultChunkingMode::FastCdc,
+        chunk_size_bytes: 1024,
+        kdf_iterations: 1_000,
+        fastcdc_config: Some(FastCdcConfig {
+            min_size: 256,
+            avg_size: 1024,
+            max_size: 4096,
+            normalization_level: 1,
+        }),
+        explicit_salt: Some([0x77u8; 32]),
+        vault_id: None,
+    };
+    let (vault, manifest) =
+        EncryptedVault::init_new("My Drive/Vault", "live-zk-pass!", &opts).unwrap();
+    let mut overlay = EncryptedFolderOverlay::new();
+    overlay.mount(vault).unwrap();
+    let secret = b"ZERO_KNOWLEDGE_BOARD_MINUTES_2026_CONFIDENTIAL";
+    let enc_obj = overlay
+        .encrypt_for_drive("My Drive/Vault/BoardMinutes.txt", secret)
+        .unwrap();
+
+    let ct_file = tmp.path().join("ct.bin");
+    fs::write(&ct_file, &enc_obj.ciphertext).unwrap();
+    let http_up = fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY);
+    let uploaded = http_up
+        .upload_file_resumable(
+            client.db_mut(),
+            &UploadInitRequest {
+                file_id: None,
+                name: enc_obj.remote_name.clone(),
+                mime_type: "application/octet-stream".into(),
+                parent_id: None,
+                drive_id: None,
+                total_size: enc_obj.ciphertext.len() as u64,
+                convert: false,
+            },
+            &ct_file,
+            None,
+        )
+        .unwrap();
+
+    let server_bytes = server.get_content(&uploaded.id).unwrap();
+    let server_file = server.snapshot_files().get(&uploaded.id).cloned().unwrap();
+    verify_zero_knowledge_no_leak(
+        "My Drive/Vault",
+        &format!("My Drive/Vault/{}", server_file.name),
+        &server_bytes,
+        "My Drive/Vault/BoardMinutes.txt",
+        secret,
+    )
+    .unwrap();
+
+    // Peer unlocks with right passphrase -> exact plaintext; wrong passphrase -> rejected.
+    let peer = EncryptedVault::unlock(manifest.clone(), "live-zk-pass!").unwrap();
+    assert!(EncryptedVault::unlock(manifest, "wrong-pass!").is_err());
+    let (pt, _) = peer.decrypt_bytes(&server_bytes).unwrap();
+    assert_eq!(pt, secret);
+
+    // 2. Edit + delete inside Viewer Shared Drive -> PermissionDeniedReadOnly, draft preserved, 0 HTTP 403s!
+    let hr_path = root.join("Shared Drives/HR Policies/Handbook.md");
+    fs::write(&hr_path, b"# Unauthorized Draft").unwrap();
+    let rep1 = client.sync_once().unwrap();
+    assert_eq!(rep1.permission_denied_actions.len(), 1);
+    assert_eq!(server.permission_denied_count(), 0);
+    assert_eq!(fs::read(&hr_path).unwrap(), b"# HR Handbook v1");
+    assert_eq!(
+        fs::read(
+            root.join(LOCAL_COPIES_DIR_NAME)
+                .join("Shared Drives/HR Policies/Handbook (conflict copy f_hr).md")
+        )
+        .unwrap(),
+        b"# Unauthorized Draft"
+    );
+
+    // Local delete in Viewer Shared Drive -> restored cleanly, remote NOT trashed, 0 HTTP 403s!
+    fs::remove_file(&hr_path).unwrap();
+    let rep2 = client.sync_once().unwrap();
+    assert_eq!(rep2.permission_denied_actions.len(), 1);
+    assert_eq!(server.permission_denied_count(), 0);
+    assert_eq!(fs::read(&hr_path).unwrap(), b"# HR Handbook v1");
+    assert!(!server.snapshot_files().get("f_hr").unwrap().trashed);
+}
+
+#[test]
+fn live_pass10_scheduled_throttle_and_prometheus_metrics_scrape_e2e() {
+    use gdrive_desktop_core::{
+        collect_sync_status, collect_sync_telemetry, render_full_prometheus_metrics,
+        validate_prometheus_text_format, CasStore, FileResidency, MetricsCounters,
+        PrometheusMetricsExporter, ScheduledThrottler, SyncDb, ThrottleScheduleConfig,
+        TransferDirection,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("obs_root");
+    let db_path = root.join(".gdrive-sync.db");
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. Configure scheduled throttler + pause in SQLite WAL, verify reload across restart.
+    let mut db = SyncDb::open(&db_path).unwrap();
+    let sched = ThrottleScheduleConfig::daytime_workhours_preset(
+        Some(128_000),
+        Some(512_000),
+        None,
+        None,
+        0,
+    )
+    .unwrap();
+    let t1 = ScheduledThrottler::new(sched).unwrap();
+    let paused = t1.pause_all(Some("backup-window".into()), 1_700_000_000, None);
+    db.save_throttle_state(&paused).unwrap();
+    drop(db);
+
+    let mut db2 = SyncDb::open(&db_path).unwrap();
+    let t2 = ScheduledThrottler::from_persisted(db2.load_throttle_state().unwrap(), 1_700_000_005)
+        .unwrap();
+    assert!(t2
+        .reserve_at(TransferDirection::Upload, 1024, 0, 1_700_000_005)
+        .is_paused());
+    let snap = t2.status_at(1_700_000_005);
+
+    // 2. Seed CAS dedup + telemetry and scrape live HTTP /metrics.
+    let mut cas = CasStore::open(&root.join(".gdrive-cas")).unwrap();
+    cas.put_and_attach("a", &[0x99u8; 4096], FileResidency::Cached, 100)
+        .unwrap();
+    cas.put_and_attach("b", &[0x99u8; 4096], FileResidency::Cached, 100)
+        .unwrap();
+    let mut telem = collect_sync_telemetry(&db2, Some(&snap), Some(&cas.stats()), None).unwrap();
+    telem.bytes_uploaded_total = 262_144;
+    telem.conflicts_resolved_total = 3;
+    telem.sync_errors_total = 1;
+    let status = collect_sync_status(&root, &db_path, &mut db2, None).unwrap();
+    let body = render_full_prometheus_metrics(&status, &MetricsCounters::default(), &telem);
+
+    let exporter = PrometheusMetricsExporter::start("127.0.0.1:0", body, Some(1)).unwrap();
+    let mut stream = TcpStream::connect(exporter.local_addr()).unwrap();
+    write!(
+        stream,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    exporter.wait();
+
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    let payload = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    assert!(validate_prometheus_text_format(payload).unwrap() >= 25);
+    assert!(payload.contains("gdrive_sync_bytes_uploaded_total 262144"));
+    assert!(payload.contains("gdrive_sync_conflicts_resolved_total 3"));
+    assert!(payload.contains("gdrive_cas_dedup_ratio 0.500000"));
+    assert!(payload.contains("gdrive_sync_errors_total 1"));
+    assert!(payload.contains("gdrive_throttle_paused 1"));
+}

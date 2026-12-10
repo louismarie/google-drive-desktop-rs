@@ -198,6 +198,8 @@ pub fn is_internal_or_transient_entry(
     if extra_ignore_dirs.contains(&name)
         || name == ".gdrive-cas"
         || name == ".gdriveignore"
+        || name == ".gdrive-vault.json"
+        || name == ".gdrive-throttle.json"
         || name.starts_with(".gdrive-dl-")
         || name.starts_with(".gdrive-stage-")
         || name.starts_with(".gdrive-state.json")

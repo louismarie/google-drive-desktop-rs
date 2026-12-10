@@ -932,6 +932,166 @@
       "id": "186_pass9_full_stack_collaboration_and_migration_e2e",
       "description": "Complete Pass 9 E2E combining .gdriveignore filtering, 3-way JSON/CSV/Markdown auto-merge, and crash-safe Mirror<->Stream migration",
       "fixture": "fixtures/186_pass9_full_stack_collaboration_and_migration_e2e.json"
+    },
+    {
+      "id": "187_crypt_rfc8439_chacha20_poly1305_and_kdf_vectors",
+      "description": "Pure-Rust RFC 8439 ChaCha20/Poly1305/AEAD, RFC 4231 HMAC-SHA256, RFC 5869 HKDF-SHA256, and RFC 6070 PBKDF2 vectors match bit-for-bit",
+      "fixture": "fixtures/187_crypt_rfc8439_chacha20_poly1305_and_kdf_vectors.json"
+    },
+    {
+      "id": "188_crypt_deterministic_filename_base32_and_hex_roundtrip",
+      "description": "Deterministic SIV reversible URL-safe Base32 and Hex filename & nested vault path encryption round-trips ASCII/Unicode/emoji with zero leakage",
+      "fixture": "fixtures/188_crypt_deterministic_filename_base32_and_hex_roundtrip.json"
+    },
+    {
+      "id": "189_crypt_filename_tamper_wrong_key_and_truncation_rejected",
+      "description": "Encrypted filename decryption strictly rejects wrong passphrase, single-character tampering, missing prefix, and truncation",
+      "fixture": "fixtures/189_crypt_filename_tamper_wrong_key_and_truncation_rejected.json"
+    },
+    {
+      "id": "190_crypt_chunked_streaming_fixed_roundtrip_and_empty_file",
+      "description": "Streaming O(1)-RAM fixed-chunk authenticated encryption/decryption round-trips 0-byte, 1-byte, boundary, and multi-chunk payloads identically",
+      "fixture": "fixtures/190_crypt_chunked_streaming_fixed_roundtrip_and_empty_file.json"
+    },
+    {
+      "id": "191_crypt_fastcdc_chunked_authenticated_encryption_roundtrip",
+      "description": "FastCDC rolling-hash chunked authenticated encryption produces fresh per-file nonces and verifies exact SHA-256 round-trip decryption",
+      "fixture": "fixtures/191_crypt_fastcdc_chunked_authenticated_encryption_roundtrip.json"
+    },
+    {
+      "id": "192_crypt_fastcdc_keyed_convergent_zero_knowledge_dedup",
+      "description": "Keyed-convergent FastCDC chunked encryption preserves >90% encrypted chunk reuse across mid-file edits while rejecting wrong keys",
+      "fixture": "fixtures/192_crypt_fastcdc_keyed_convergent_zero_knowledge_dedup.json"
+    },
+    {
+      "id": "193_crypt_single_bit_flip_header_ciphertext_and_tag_rejected",
+      "description": "Single-bit flips in stream header, flags, nonce, header MAC, chunk length, ciphertext, or Poly1305 tag are strictly rejected",
+      "fixture": "fixtures/193_crypt_single_bit_flip_header_ciphertext_and_tag_rejected.json"
+    },
+    {
+      "id": "194_crypt_truncation_reordering_trailing_and_wrong_passphrase",
+      "description": "Stream decryption strictly rejects wrong passphrase, truncated streams, forged final flags, reordered chunks, and trailing bytes",
+      "fixture": "fixtures/194_crypt_truncation_reordering_trailing_and_wrong_passphrase.json"
+    },
+    {
+      "id": "195_crypt_vault_init_verify_cli_and_no_secret_in_manifest",
+      "description": "vault_init & vault_verify lifecycle guarantees zero passphrase in .gdrive-vault.json, rejects wrong passphrases, and catches on-disk tampering",
+      "fixture": "fixtures/195_crypt_vault_init_verify_cli_and_no_secret_in_manifest.json"
+    },
+    {
+      "id": "196_crypt_folder_overlay_designated_subfolders_and_isolation",
+      "description": "EncryptedFolderOverlay mounts multiple designated Drive subfolders, rejects overlapping mounts, and passes zero-knowledge leakage verification",
+      "fixture": "fixtures/196_crypt_folder_overlay_designated_subfolders_and_isolation.json"
+    },
+    {
+      "id": "197_crypt_live_http_drive_zero_knowledge_roundtrip",
+      "description": "Live HTTP Drive v3 server stores strictly opaque encrypted filenames and ciphertext while same-passphrase peers decrypt cleanly and attackers fail",
+      "fixture": "fixtures/197_crypt_live_http_drive_zero_knowledge_roundtrip.json"
+    },
+    {
+      "id": "198_crypt_debug_redaction_and_high_iteration_kdf_hardening",
+      "description": "EncryptedVault Debug impl redacts all key material, rejects weak KDF iterations (<1000), and verifies production 100,000-iteration PBKDF2",
+      "fixture": "fixtures/198_crypt_debug_redaction_and_high_iteration_kdf_hardening.json"
+    },
+    {
+      "id": "199_acl_workspace_roles_five_tier_capability_matrix",
+      "description": "Workspace Shared Drive 5-tier role matrix (viewer, commenter, contributor, contentManager, organizer) matches exact Drive v3 capabilities and aliases",
+      "fixture": "fixtures/199_acl_workspace_roles_five_tier_capability_matrix.json"
+    },
+    {
+      "id": "200_acl_viewer_local_edit_and_delete_permission_denied_readonly",
+      "description": "Local edit and delete inside a viewer Shared Drive emit deterministic PermissionDeniedReadOnly, preserve local draft, and restore canonical file",
+      "fixture": "fixtures/200_acl_viewer_local_edit_and_delete_permission_denied_readonly.json"
+    },
+    {
+      "id": "201_acl_commenter_create_edit_rename_delete_blocked_zero_loop",
+      "description": "Local create, edit, rename, and delete inside a commenter Shared Drive emit PermissionDeniedReadOnly across all mutations with zero retry loop",
+      "fixture": "fixtures/201_acl_commenter_create_edit_rename_delete_blocked_zero_loop.json"
+    },
+    {
+      "id": "202_acl_contributor_allows_edit_blocks_trash_delete_and_move",
+      "description": "Contributor (writer) Shared Drive permits create, edit, and rename while deterministically blocking trash, delete, and move",
+      "fixture": "fixtures/202_acl_contributor_allows_edit_blocks_trash_delete_and_move.json"
+    },
+    {
+      "id": "203_acl_content_manager_allows_move_trash_blocks_permanent_delete",
+      "description": "Content Manager (fileOrganizer) Shared Drive permits move and trash while blocking permanent delete and cross-drive move",
+      "fixture": "fixtures/203_acl_content_manager_allows_move_trash_blocks_permanent_delete.json"
+    },
+    {
+      "id": "204_acl_organizer_full_capabilities_and_cross_drive_move",
+      "description": "Organizer Shared Drive permits full mutations and cross-drive move while still guarding read-only destination Shared Drives",
+      "fixture": "fixtures/204_acl_organizer_full_capabilities_and_cross_drive_move.json"
+    },
+    {
+      "id": "205_acl_restricted_subfolder_inheritance_and_cycle_safety",
+      "description": "Restricted read-only ancestor folder inherits protection down nested subfolders and terminates safely on cyclic parent graphs",
+      "fixture": "fixtures/205_acl_restricted_subfolder_inheritance_and_cycle_safety.json"
+    },
+    {
+      "id": "206_acl_live_http_viewer_commenter_zero_403_loop_and_remote_integrity",
+      "description": "Live HTTP viewer/commenter local edits & deletes across 5 sync cycles emit PermissionDeniedReadOnly, preserve drafts, protect remote integrity, and send 0 HTTP 403s",
+      "fixture": "fixtures/206_acl_live_http_viewer_commenter_zero_403_loop_and_remote_integrity.json"
+    },
+    {
+      "id": "207_acl_live_http_dynamic_403_downgrade_suppression_across_restarts",
+      "description": "Mid-session contributor->viewer downgrade triggers at most 1 reactive 403, persists AclSuppressionTracker in SQLite WAL across restart, and never loops",
+      "fixture": "fixtures/207_acl_live_http_dynamic_403_downgrade_suppression_across_restarts.json"
+    },
+    {
+      "id": "208_acl_dynamic_role_upgrade_clears_suppression_automatically",
+      "description": "Re-promoting a suppressed user from viewer to contributor/organizer automatically clears persisted 403 suppression on fresh capabilities",
+      "fixture": "fixtures/208_acl_dynamic_role_upgrade_clears_suppression_automatically.json"
+    },
+    {
+      "id": "209_throttle_daytime_vs_offpeak_schedule_windows_and_weekends",
+      "description": "Scheduled token-bucket throttler enforces workday daytime peak, overnight off-peak, and weekend rate windows deterministically",
+      "fixture": "fixtures/209_throttle_daytime_vs_offpeak_schedule_windows_and_weekends.json"
+    },
+    {
+      "id": "210_throttle_midnight_wraparound_and_utc_offset_windows",
+      "description": "Overnight wrap-around windows (22:00-06:00) and signed UTC offsets accurately resolve weekday transitions across midnight",
+      "fixture": "fixtures/210_throttle_midnight_wraparound_and_utc_offset_windows.json"
+    },
+    {
+      "id": "211_throttle_burst_replenishment_and_window_transition_capping",
+      "description": "Token-bucket burst absorption, linear refill rate, and off-peak-to-peak ceiling clamping operate accurately without sleeps",
+      "fixture": "fixtures/211_throttle_burst_replenishment_and_window_transition_capping.json"
+    },
+    {
+      "id": "212_throttle_persistent_pause_resume_across_sqlite_and_json_restart",
+      "description": "Directional (upload/download) and global pause/resume state persists identically across restarts in SQLite WAL and atomic JSON",
+      "fixture": "fixtures/212_throttle_persistent_pause_resume_across_sqlite_and_json_restart.json"
+    },
+    {
+      "id": "213_throttle_timed_auto_resume_deadline_after_restart",
+      "description": "Timed pause deadline stays paused prior to expiry and automatically resumes across daemon restart once deadline elapses",
+      "fixture": "fixtures/213_throttle_timed_auto_resume_deadline_after_restart.json"
+    },
+    {
+      "id": "214_metrics_required_prometheus_series_and_cas_dedup_ratio",
+      "description": "Prometheus text-format exporter emits gdrive_sync_bytes_uploaded_total, gdrive_sync_conflicts_resolved_total, gdrive_cas_dedup_ratio, and gdrive_sync_errors_total",
+      "fixture": "fixtures/214_metrics_required_prometheus_series_and_cas_dedup_ratio.json"
+    },
+    {
+      "id": "215_metrics_prometheus_http_scrape_healthz_and_live_refresh",
+      "description": "PrometheusMetricsExporter serves HTTP /metrics (0.0.4) and /healthz with atomic live counter refreshes validated by format checker",
+      "fixture": "fixtures/215_metrics_prometheus_http_scrape_healthz_and_live_refresh.json"
+    },
+    {
+      "id": "216_metrics_live_sync_telemetry_persistence_in_sqlite_wal",
+      "description": "Live HTTP sync, conflict resolution, and Shared Drive ACL denials persist monotonic Prometheus telemetry counters in SQLite WAL",
+      "fixture": "fixtures/216_metrics_live_sync_telemetry_persistence_in_sqlite_wal.json"
+    },
+    {
+      "id": "217_metrics_prometheus_label_escaping_and_malformed_rejection",
+      "description": "Prometheus exporter safely escapes quotes/backslashes/newlines in labels and format validator rejects NaN, Inf, duplicate TYPE, and invalid names",
+      "fixture": "fixtures/217_metrics_prometheus_label_escaping_and_malformed_rejection.json"
+    },
+    {
+      "id": "218_pass10_full_stack_crypt_acl_throttle_metrics_e2e",
+      "description": "Complete Pass 10 E2E combining zero-knowledge encrypted Drive folder overlay, Workspace Shared Drives ACL role guards, scheduled throttler, and Prometheus /metrics scrape",
+      "fixture": "fixtures/218_pass10_full_stack_crypt_acl_throttle_metrics_e2e.json"
     }
   ]
 }

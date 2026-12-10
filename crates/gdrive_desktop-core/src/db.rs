@@ -1,10 +1,13 @@
 use crate::auth::redact_auth_patterns;
 use crate::error::GDriveError;
+use crate::metrics::SyncTelemetryState;
 use crate::model::{
     DriveFile, DriveLabelInfo, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole,
     ShortcutDetails, StorageQuota, SyncMode,
 };
 use crate::query::{parse_and_compile_query, SqlParam};
+use crate::shared_drive_acl::AclSuppressionTracker;
+use crate::throttle::PersistedThrottleState;
 use rusqlite::{
     params, params_from_iter, types::Value as SqliteValue, Connection, OptionalExtension,
 };
@@ -1628,6 +1631,100 @@ impl SyncDb {
         match raw {
             Some(s) => Ok(Some(serde_json::from_str(&s)?)),
             None => Ok(None),
+        }
+    }
+
+    /// Persists scheduled bandwidth throttler configuration and pause/resume state in SQLite WAL
+    /// so paused/scheduled state survives daemon restarts atomically.
+    pub fn save_throttle_state(
+        &mut self,
+        state: &PersistedThrottleState,
+    ) -> Result<(), GDriveError> {
+        state.schedule.validate()?;
+        let json = serde_json::to_string(state)?;
+        self.conn.execute(
+            "INSERT INTO account_meta (key, value) VALUES ('throttle_state_json', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Loads persisted scheduled bandwidth throttler state from SQLite WAL (defaults if unset).
+    pub fn load_throttle_state(&self) -> Result<PersistedThrottleState, GDriveError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM account_meta WHERE key = 'throttle_state_json'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => {
+                let st: PersistedThrottleState = serde_json::from_str(&s)?;
+                st.schedule.validate()?;
+                Ok(st)
+            }
+            None => Ok(PersistedThrottleState::default()),
+        }
+    }
+
+    /// Persists cumulative Prometheus sync telemetry counters/gauges in SQLite WAL.
+    pub fn save_sync_telemetry(&mut self, state: &SyncTelemetryState) -> Result<(), GDriveError> {
+        let json = serde_json::to_string(state)?;
+        self.conn.execute(
+            "INSERT INTO account_meta (key, value) VALUES ('sync_telemetry_json', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Loads persisted cumulative Prometheus sync telemetry from SQLite WAL (defaults if unset).
+    pub fn load_sync_telemetry(&self) -> Result<SyncTelemetryState, GDriveError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM account_meta WHERE key = 'sync_telemetry_json'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s)?),
+            None => Ok(SyncTelemetryState::default()),
+        }
+    }
+
+    /// Persists the Shared Drives ACL 403-suppression tracker in SQLite WAL so reactive 403
+    /// downgrades survive daemon restarts without re-entering 403 retry loops.
+    pub fn save_acl_suppression_tracker(
+        &mut self,
+        tracker: &AclSuppressionTracker,
+    ) -> Result<(), GDriveError> {
+        let json = serde_json::to_string(tracker)?;
+        self.conn.execute(
+            "INSERT INTO account_meta (key, value) VALUES ('acl_suppression_json', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted Shared Drives ACL 403-suppression tracker from SQLite WAL.
+    pub fn load_acl_suppression_tracker(&self) -> Result<AclSuppressionTracker, GDriveError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM account_meta WHERE key = 'acl_suppression_json'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s)?),
+            None => Ok(AclSuppressionTracker::default()),
         }
     }
 }

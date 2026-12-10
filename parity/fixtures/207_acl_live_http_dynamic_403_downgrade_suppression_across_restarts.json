@@ -1,0 +1,3 @@
+{
+  "kind": "acl_live_http_dynamic_403_downgrade_suppression_across_restarts"
+}

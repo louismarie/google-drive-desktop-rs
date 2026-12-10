@@ -44,14 +44,18 @@ pub struct ShortcutDetails {
 #[serde(rename_all = "camelCase")]
 pub enum SharedDriveRole {
     /// Viewer: read-only access to files in the Shared Drive.
+    #[serde(alias = "viewer")]
     Reader,
     /// Commenter: read + comment only; cannot mutate file content or structure.
     Commenter,
     /// Contributor (`writer`): can create/add, edit, and rename files, but cannot move or trash/delete.
+    #[serde(alias = "contributor")]
     Writer,
     /// Content manager (`fileOrganizer`): can create, edit, rename, move within drive, and trash.
+    #[serde(alias = "contentManager", alias = "content_manager")]
     FileOrganizer,
     /// Manager (`organizer`): full permissions including permanent delete and drive management.
+    #[serde(alias = "manager")]
     Organizer,
 }
 
@@ -62,7 +66,7 @@ impl SharedDriveRole {
     }
 
     /// Returns the Drive API v3 canonical string identifier for this role.
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Reader => "reader",
             Self::Commenter => "commenter",

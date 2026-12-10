@@ -1,8 +1,8 @@
 {
   "repo": "google-drive-desktop-rs",
   "upstream": "Google Drive for Desktop",
-  "passed": 186,
-  "total": 186,
+  "passed": 218,
+  "total": 218,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
@@ -10,7 +10,7 @@
       "id": "01_duplicate_names_disambiguation",
       "description": "Two Drive files with identical name in same folder mapped cleanly by fileId",
       "passed": true,
-      "elapsed_us": 83,
+      "elapsed_us": 69,
       "detail": "names=[\"Report.pdf\", \"Report (f2).pdf\"]"
     },
     {
@@ -24,1232 +24,1232 @@
       "id": "03_triple_duplicates_and_extensionless",
       "description": "Three duplicate sibling PDFs, extensionless Makefiles, and adversarial pre-existing disambiguated collision",
       "passed": true,
-      "elapsed_us": 186,
+      "elapsed_us": 145,
       "detail": "entries=7, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "04_shared_drives_isolation",
       "description": "My Drive and Shared Drives (Engineering, Finance) isolated cleanly with cross-drive orphan safety",
       "passed": true,
-      "elapsed_us": 89,
+      "elapsed_us": 76,
       "detail": "entries=6, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "05_workspace_placeholders_stubs",
       "description": "Google Workspace Docs/Sheets/Slides/Drawings/Forms mapped to .gdoc/.gsheet/.gslides/.gdraw/.gform JSON stubs",
       "passed": true,
-      "elapsed_us": 81,
+      "elapsed_us": 61,
       "detail": "entries=5, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "06_workspace_export_policy",
       "description": "Configurable Google Workspace export MIME mapping (.docx, .xlsx, .pdf) with stub fallback",
       "passed": true,
-      "elapsed_us": 70,
+      "elapsed_us": 45,
       "detail": "entries=4, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "07_shortcut_resolution",
       "description": "Single-hop and multi-hop Drive shortcut resolution plus missing and trashed target detection",
       "passed": true,
-      "elapsed_us": 115,
+      "elapsed_us": 72,
       "detail": "entries=6, bijective=true, shortcuts=4, cycles=0"
     },
     {
       "id": "08_shortcut_cycle_breaking",
       "description": "Self-loop, 3-node circular, and lasso shortcut graphs terminate deterministically with full cycle chain",
       "passed": true,
-      "elapsed_us": 78,
+      "elapsed_us": 53,
       "detail": "entries=5, bijective=true, shortcuts=5, cycles=0"
     },
     {
       "id": "09_remote_trash_vs_local_edit_v3",
       "description": "Drive v3 three-way sync protects locally edited file on remote trash while trashing unmodified local file",
       "passed": true,
-      "elapsed_us": 42,
+      "elapsed_us": 47,
       "detail": "actions=[\"conflict:f1:RemoteTrashedVsLocalEdit\", \"trash_local:f2\"]"
     },
     {
       "id": "10_edit_edit_conflict_preservation",
       "description": "Concurrent edit-edit conflict preserves local edits as conflict copy alongside remote update",
       "passed": true,
-      "elapsed_us": 28,
+      "elapsed_us": 18,
       "detail": "actions=[\"conflict:f1:EditEdit\", \"update_local:f1\"]"
     },
     {
       "id": "11_rename_and_move_by_file_id",
       "description": "Remote/local renames, folder moves, and cross-Shared-Drive moves tracked cleanly by fileId",
       "passed": true,
-      "elapsed_us": 124,
+      "elapsed_us": 98,
       "detail": "actions=[\"rename_remote:f_loc_ren\", \"move_local:f_rem_mov\", \"rename_local:f_rem_ren\", \"move_local:f_sd_mov\"]"
     },
     {
       "id": "12_changes_list_multipage_tokens",
       "description": "Multi-page Drive v3 changes.list pagination advancing startPageToken -> nextPageToken -> newStartPageToken",
       "passed": true,
-      "elapsed_us": 45,
+      "elapsed_us": 49,
       "detail": "pages=3, final_token=Some(\"15\"), active=3"
     },
     {
       "id": "13_os_illegal_filename_escaping",
       "description": "OS-illegal characters and Windows reserved device names sanitized while preserving remote name by fileId",
       "passed": true,
-      "elapsed_us": 69,
+      "elapsed_us": 101,
       "detail": "entries=7, bijective=true, shortcuts=0, cycles=0"
     },
     {
       "id": "14_resumable_upload_chunk_planner",
       "description": "Drive v3 resumable upload chunk planner enforcing 256 KiB alignment and exact Content-Range headers",
       "passed": true,
-      "elapsed_us": 10,
+      "elapsed_us": 11,
       "detail": "cases=3, total_chunks=6"
     },
     {
       "id": "15_parent_folder_cycle_recovery",
       "description": "Circular parent folder graph broken deterministically and trashed ancestor hides descendants",
       "passed": true,
-      "elapsed_us": 51,
+      "elapsed_us": 49,
       "detail": "entries=3, bijective=true, shortcuts=0, cycles=1"
     },
     {
       "id": "16_multiclient_crash_recovery",
       "description": "Multi-client crash-safe sync simulation with mid-sync crash injection proving convergence and zero data loss",
       "passed": true,
-      "elapsed_us": 517,
+      "elapsed_us": 351,
       "detail": "converged=true, crashes_recovered=2, active=3, conflicts=2"
     },
     {
       "id": "17_scale_5000_item_tree",
       "description": "5,000-item Drive tree materialization (Shared Drives, duplicates, Workspace docs, shortcuts) verified bijective and deterministic",
       "passed": true,
-      "elapsed_us": 107609,
-      "detail": "items=5000, bijective=true, materialize=49.72 ms"
+      "elapsed_us": 95425,
+      "detail": "items=5000, bijective=true, materialize=40.85 ms"
     },
     {
       "id": "18_sqlite_wal_persistence_and_tokens",
       "description": "SQLite WAL persistence of per-drive startPageTokens, ID-indexed metadata, and atomic transaction rollback",
       "passed": true,
-      "elapsed_us": 65050,
+      "elapsed_us": 50886,
       "detail": "wal=true, tokens=3, items=3, sessions=0, rollback_ok=true"
     },
     {
       "id": "19_sqlite_resumable_session_crash_survival",
       "description": "Pending resumable upload sessions survive SQLite DB close/reopen across crashes with offset progress tracking",
       "passed": true,
-      "elapsed_us": 71483,
+      "elapsed_us": 70230,
       "detail": "wal=true, tokens=1, items=0, sessions=2, rollback_ok=true"
     },
     {
       "id": "20_http_live_changes_multipage_and_shared_drives",
       "description": "Live HTTP Drive v3 changes.list multi-page pagination loop across My Drive and Shared Drives",
       "passed": true,
-      "elapsed_us": 3586,
+      "elapsed_us": 2239,
       "detail": "pages=3, changes=5, new_token=6, filtered_ok=true"
     },
     {
       "id": "21_http_resumable_upload_308_crash_recovery",
       "description": "Live HTTP 256 KiB chunked resumable upload with forced crash, 308 offset probe, resume, and MD5 verification",
       "passed": true,
-      "elapsed_us": 92795,
+      "elapsed_us": 161216,
       "detail": "crashed_ok=true, probes=1, 308s=3, md5_match=true"
     },
     {
       "id": "22_http_rate_limit_403_429_5xx_backoff",
       "description": "Automatic HTTP exponential backoff recovering from 403 userRateLimitExceeded, 429, and 503",
       "passed": true,
-      "elapsed_us": 6746,
+      "elapsed_us": 5464,
       "detail": "retries=3, faults_served=3"
     },
     {
       "id": "23_http_download_streaming_md5_verification",
       "description": "Streaming GET ?alt=media download with RFC 1321 MD5 verification, atomic rename, and corruption rejection",
       "passed": true,
-      "elapsed_us": 12068,
+      "elapsed_us": 18065,
       "detail": "clean_bytes=48, corrupt_rejected=true"
     },
     {
       "id": "24_http_workspace_stub_vs_office_export",
       "description": "Live HTTP Workspace /export?mimeType= (.docx/.xlsx/.pptx) vs .gdoc/.gsheet/.gslides JSON stub generation",
       "passed": true,
-      "elapsed_us": 238646,
+      "elapsed_us": 57244,
       "detail": "workspace_docs_verified=3"
     },
     {
       "id": "25_http_patch_rename_move_and_trash",
       "description": "Live HTTP PATCH /drive/v3/files/{fileId} rename, addParents/removeParents move, and trashed=true",
       "passed": true,
-      "elapsed_us": 1463,
+      "elapsed_us": 1151,
       "detail": "renamed=PublishedSpec.md, trashed_ok=true, changes=2"
     },
     {
       "id": "26_live_two_client_duplicate_filenames_disk",
       "description": "Two real on-disk clients with SQLite WAL DBs syncing duplicate sibling Report.pdf files over live HTTP without overwriting",
       "passed": true,
-      "elapsed_us": 464274,
+      "elapsed_us": 192582,
       "detail": "2 clients materialized Report.pdf + Report (f2).pdf cleanly"
     },
     {
       "id": "27_live_two_client_remote_trash_vs_local_edit",
       "description": "Two real on-disk clients preserving local edits as synced conflict copy when remote trashes file over live HTTP",
       "passed": true,
-      "elapsed_us": 160511,
+      "elapsed_us": 208743,
       "detail": "remote trash vs local edit preserved on both disks"
     },
     {
       "id": "28_live_two_client_shared_drives_and_shortcut_cycles",
       "description": "Two real on-disk clients syncing Shared Drives isolation, Workspace stub/export modes, and circular shortcut cycle termination over live HTTP",
       "passed": true,
-      "elapsed_us": 80389,
+      "elapsed_us": 136460,
       "detail": "stub_ok=true, cycle_ok=true, sd_token=true"
     },
     {
       "id": "29_watch_coalescer_debounce_and_atomic_saves",
       "description": "Watch event coalescer burst debouncing, atomic editor-save rename coalescing, transient swap/tmp suppression, and ephemeral cancellation",
       "passed": true,
-      "elapsed_us": 30,
+      "elapsed_us": 34,
       "detail": "batches=2, total_ops=2"
     },
     {
       "id": "30_live_watch_daemon_atomic_editor_save",
       "description": "Live WatchDaemon monitoring real disk directory during Vim/VSCode atomic temp-rename save and syncing cleanly to second client",
       "passed": true,
-      "elapsed_us": 317714,
+      "elapsed_us": 556678,
       "detail": "backend=os_native, uploads=1, reason=graceful_signal"
     },
     {
       "id": "31_live_watch_daemon_remote_poll_and_graceful_shutdown",
       "description": "Live WatchDaemon detecting remote Drive v3 changes on poll interval with zero echo uploads and graceful shutdown",
       "passed": true,
-      "elapsed_us": 228216,
+      "elapsed_us": 262394,
       "detail": "backend=os_native, downloads=1, uploads=0, polls=1"
     },
     {
       "id": "32_shared_drive_roles_reader_commenter_readonly",
       "description": "Shared Drive reader and commenter role enforcement protecting read-only files from unauthorized edits/trashes with zero data loss",
       "passed": true,
-      "elapsed_us": 78,
+      "elapsed_us": 85,
       "detail": "actions=[\"audit_readonly:f_del:trash\", \"download:f_del\", \"conflict:f_edit:ReadOnlyLocalEdit\", \"audit_readonly:f_edit:edit\", \"update_local:f_edit\"]"
     },
     {
       "id": "33_shared_drive_roles_writer_vs_file_organizer_vs_organizer",
       "description": "Complete 5-role Drive v3 capability matrix (reader, commenter, writer, fileOrganizer, organizer) verified against planner mutations",
       "passed": true,
-      "elapsed_us": 428,
+      "elapsed_us": 461,
       "detail": "roles_verified=5"
     },
     {
       "id": "34_live_http_readonly_shared_drive_zero_403_loop",
       "description": "Live HTTP read-only Shared Drive enforcement and dynamic server-side 403 downgrade recovery with local copy preservation and SQLite audit log",
       "passed": true,
-      "elapsed_us": 156004,
+      "elapsed_us": 157626,
       "detail": "http_403s=1, retries=0, audits=3"
     },
     {
       "id": "35_http_expired_page_token_410_full_resync",
       "description": "Live HTTP 410 Gone expired pageToken automatic full files.list resync protecting dirty local edits and resuming incremental changes.list",
       "passed": true,
-      "elapsed_us": 57674,
+      "elapsed_us": 134056,
       "detail": "status=410, scope=my_drive, resync=true, next_actions=0"
     },
     {
       "id": "36_http_invalid_page_token_400_shared_drive_resync",
       "description": "Live HTTP 400 invalidPageToken on Shared Drive triggering full resync across My Drive + Shared Drives and resuming incremental polling",
       "passed": true,
-      "elapsed_us": 74664,
+      "elapsed_us": 90423,
       "detail": "status=400, scope=sd_ops, resync=true, next_actions=0"
     },
     {
       "id": "37_security_malicious_api_path_traversal_confinement",
       "description": "Malicious Drive API filenames (../../etc/passwd, NUL/slash injection, Windows CON/PRN/AUX/COM1, all-dots) confined strictly inside local root",
       "passed": true,
-      "elapsed_us": 167525,
+      "elapsed_us": 100171,
       "detail": "malicious_files=8, all_confined=true"
     },
     {
       "id": "38_security_multiparent_and_circular_folder_graph",
       "description": "Adversarial multi-parent fallback, cross-drive parent isolation, self-loop folder, and 3-node circular folder graph deterministically broken",
       "passed": true,
-      "elapsed_us": 141,
+      "elapsed_us": 124,
       "detail": "entries=7, bijective=true, shortcuts=0, cycles=2"
     },
     {
       "id": "39_security_local_symlink_escape_and_fifo_safety",
       "description": "Local disk scanner safely skips escaping symlinks, cyclic directory symlinks, and POSIX FIFOs without escaping root or hanging",
       "passed": true,
-      "elapsed_us": 84881,
+      "elapsed_us": 77080,
       "detail": "uploads=1, skipped_special=3"
     },
     {
       "id": "40_scale_10000_item_tree_and_sqlite_wal",
       "description": "10,000-item Drive tree materialization plus atomic SQLite WAL bulk commit and reload verified bijective and deterministic",
       "passed": true,
-      "elapsed_us": 700900,
-      "detail": "items=10000, materialize=122.67 ms, sqlite_commit=336.73 ms, sqlite_read=40.30 ms"
+      "elapsed_us": 776123,
+      "detail": "items=10000, materialize=79.45 ms, sqlite_commit=526.21 ms, sqlite_read=29.12 ms"
     },
     {
       "id": "41_live_watch_daemon_poll_fallback_e2e",
       "description": "Live WatchDaemon running in deterministic PollWatcher fallback mode syncing local and remote changes cleanly over HTTP",
       "passed": true,
-      "elapsed_us": 173231,
+      "elapsed_us": 272466,
       "detail": "backend=poll_fallback, downloads=1, uploads=1, polls=1"
     },
     {
       "id": "42_stream_files_lru_eviction_and_pinning",
       "description": "Stream Files LRU cache eviction dehydrates oldest clean cached files to CloudStub while strictly protecting PinnedOffline and dirty files",
       "passed": true,
-      "elapsed_us": 182901,
+      "elapsed_us": 191269,
       "detail": "evicted=[\"f_clean_old\"], pinned=[\"f_pinned\"], dirty=[\"f_dirty\"], freed=400"
     },
     {
       "id": "43_stream_files_hydrate_md5_sha256_and_atomic_swap",
       "description": "Stream Files hydrate by fileId and relative path with streaming MD5 + SHA-256 verification, atomic swap, corruption guard, and WAL durability",
       "passed": true,
-      "elapsed_us": 141294,
+      "elapsed_us": 110952,
       "detail": "h1_sha256_ok=true, h2_sha256_ok=true, corrupt_rejected=true, wal_ok=true"
     },
     {
       "id": "44_stream_files_dirty_edit_protection_zero_loss",
       "description": "Stream Files evict-cache --limit-bytes 0 detects un-flagged on-disk MD5 drift and refuses to evict dirty or pinned files (zero data loss)",
       "passed": true,
-      "elapsed_us": 43726,
+      "elapsed_us": 97910,
       "detail": "evicted=[\"f_clean\"], dirty_survived=true, pinned_survived=true, db_flagged=true"
     },
     {
       "id": "45_workspace_export_full_matrix",
       "description": "Full Google Workspace export matrix (Docs docx/pdf/md, Sheets xlsx/csv/ods, Slides pptx/pdf, Drawings svg/png) verified over live HTTP",
       "passed": true,
-      "elapsed_us": 34567,
+      "elapsed_us": 108869,
       "detail": "matrix_exports_verified=10"
     },
     {
       "id": "46_workspace_stale_export_resync_on_version_bump",
       "description": "Automatic stale Google Workspace export re-sync triggered by remote version and modifiedTime bumps without binary md5Checksum",
       "passed": true,
-      "elapsed_us": 133054,
+      "elapsed_us": 134054,
       "detail": "r1_dl=2, r2_resync_dl=2, r3_noop=0"
     },
     {
       "id": "47_workspace_stub_roundtrip_and_convert_upload",
       "description": "Exact .gdoc/.gsheet/.gslides JSON shortcut stub round-trip plus live HTTP convert=true upload conversion hints",
       "passed": true,
-      "elapsed_us": 83147,
+      "elapsed_us": 79189,
       "detail": "stubs_ok=true, conversions=5/5, server_convert=5"
     },
     {
       "id": "48_http_range_download_crash_resume_part",
       "description": "Live HTTP resumable .part download via Range: bytes=<offset>- (206 Partial Content) surviving mid-download crash with MD5 + SHA-256 verification",
       "passed": true,
-      "elapsed_us": 138181,
+      "elapsed_us": 145490,
       "detail": "crashed_ok=true, resumed_from=32768, range_206=1, sha256_ok=true"
     },
     {
       "id": "49_http_range_download_version_change_restart",
       "description": "Mid-download remote version/md5 change detected during HTTP Range resume discards stale .part and cleanly restarts from byte 0",
       "passed": true,
-      "elapsed_us": 77771,
+      "elapsed_us": 79076,
       "detail": "restarted_on_v2=true, resumed_from=0, bytes=49152, sha256_ok=true"
     },
     {
       "id": "50_transfer_token_bucket_throttling_and_pool",
       "description": "Token-bucket upload/download bandwidth throttling and bounded concurrent transfer pool with deterministic keyed outputs",
       "passed": true,
-      "elapsed_us": 20607,
+      "elapsed_us": 33179,
       "detail": "bucket_ok=true, tasks=8, peak_concurrency=3/3, bytes=32768"
     },
     {
       "id": "51_http_rate_limit_403_429_503_deterministic_jitter",
       "description": "403 userRateLimitExceeded, 429, and 503 exponential backoff with deterministic jitter bounds and live HTTP recovery",
       "passed": true,
-      "elapsed_us": 6500,
+      "elapsed_us": 6776,
       "detail": "jitter_ok=true, d_a=330ms, retries=3, faults=3"
     },
     {
       "id": "52_oauth2_401_refresh_0600_storage",
       "description": "OAuth2 401 token refresh lifecycle with rotated token persisted atomically under 0600 Unix permissions and transparent retry",
       "passed": true,
-      "elapsed_us": 13222,
+      "elapsed_us": 4311,
       "detail": "refreshes=1, 401s=1, mode_0600_ok=true, files=1"
     },
     {
       "id": "53_oauth2_zero_secret_leak_redaction",
       "description": "Strict zero-secret-leak redaction across Debug output, HTTP/Auth error surfaces, and SQLite WAL audit_log",
       "passed": true,
-      "elapsed_us": 2540,
+      "elapsed_us": 2352,
       "detail": "debug_clean=true, err_clean=true, sqlite_clean=true"
     },
     {
       "id": "54_multi_account_and_shared_drive_isolation",
       "description": "Multi-account isolation with independent 0600 token stores, SQLite WAL DBs, and overlapping Shared Drive filenames",
       "passed": true,
-      "elapsed_us": 163469,
+      "elapsed_us": 169580,
       "detail": "accounts_isolated=true, alice_items=1, bob_items=1"
     },
     {
       "id": "55_stream_files_live_sync_and_cli_hydrate_evict",
       "description": "End-to-end Stream Files sync creating lightweight CloudStub placeholders with zero spurious uploads, on-demand hydrate, pin, and LRU eviction",
       "passed": true,
-      "elapsed_us": 154338,
+      "elapsed_us": 179057,
       "detail": "init_stubs=3, noop_uploads=0, evicted=[\"sf_0\"], pinned=1"
     },
     {
       "id": "56_transfer_resumable_download_sha256_corruption_guard",
       "description": "Streaming SHA-256 mismatch guard during Range download rejects corrupted transfer without clobbering existing clean file or leaving .part files",
       "passed": true,
-      "elapsed_us": 77881,
+      "elapsed_us": 260843,
       "detail": "sha256_rejected=true, clean_untouched=true, no_part_left=true"
     },
     {
       "id": "57_live_three_client_chaos_convergence",
       "description": "Three real on-disk clients syncing live HTTP across duplicate creations, Shared Drive edits, moves, trash/restore, 410 resync, and mid-upload crash converge with zero silent data loss",
       "passed": true,
-      "elapsed_us": 500675,
+      "elapsed_us": 670953,
       "detail": "converged_3way=true, zero_loss=true, 410_resync=true, probes=1, files=6"
     },
     {
       "id": "58_conflict_resolver_keep_local",
       "description": "Conflict resolver --strategy keep-local promotes preserved local edit to canonical path and Drive v3, removes conflict copy, and marks conflict resolved in SQLite WAL",
       "passed": true,
-      "elapsed_us": 111168,
+      "elapsed_us": 125234,
       "detail": "strategy=keep-local, before=1, after=0, uploaded=true, removed_copy=true"
     },
     {
       "id": "59_conflict_resolver_keep_remote",
       "description": "Conflict resolver --strategy keep-remote retains canonical Drive v3 file, removes local and remote conflict copy, and marks conflict resolved in SQLite WAL",
       "passed": true,
-      "elapsed_us": 66982,
+      "elapsed_us": 124782,
       "detail": "strategy=keep-remote, before=1, after=0, uploaded=false, removed_copy=true"
     },
     {
       "id": "60_conflict_resolver_keep_both",
       "description": "Conflict resolver --strategy keep-both keeps canonical and sibling conflict copy tracked cleanly on disk and Drive v3 and marks conflict resolved",
       "passed": true,
-      "elapsed_us": 61021,
+      "elapsed_us": 120610,
       "detail": "strategy=keep-both, before=1, after=0, uploaded=false, removed_copy=false"
     },
     {
       "id": "61_conflict_resolver_trashed_vs_local_edit",
       "description": "Conflict resolver --strategy keep-local on remote-trashed-vs-local-edit un-trashes canonical file on Drive v3 and restores local content cleanly",
       "passed": true,
-      "elapsed_us": 155421,
+      "elapsed_us": 65172,
       "detail": "strategy=keep-local, before=1, after=0, uploaded=true, removed_copy=true"
     },
     {
       "id": "62_revisions_list_and_history_metadata",
       "description": "Live HTTP Drive v3 GET /drive/v3/files/{id}/revisions paginated history listing with exact revision IDs, MD5 checksums, and byte sizes",
       "passed": true,
-      "elapsed_us": 793,
+      "elapsed_us": 980,
       "detail": "revisions=4, pages_served=2"
     },
     {
       "id": "63_revisions_point_in_time_restore_clean",
       "description": "Live HTTP point-in-time revision restore via GET /revisions/{revId}?alt=media updates local disk, pushes new Drive v3 head revision, and converges to second client",
       "passed": true,
-      "elapsed_us": 221994,
+      "elapsed_us": 136490,
       "detail": "restored=rev_1, bytes=16, backup=None, peer_synced=true"
     },
     {
       "id": "64_revisions_restore_dirty_file_backup_zero_loss",
       "description": "Point-in-time revision restore on a locally dirty file preserves unsynced local copy in .gdrive-local-copies/ before overwriting (zero silent data loss)",
       "passed": true,
-      "elapsed_us": 187929,
+      "elapsed_us": 341510,
       "detail": "restored=rev_1, bytes=32, backup=Some(\".gdrive-local-copies/Proposal (pre-restore rev_1).md\"), peer_synced=true"
     },
     {
       "id": "65_revisions_keep_forever_flag",
       "description": "Live HTTP PATCH /drive/v3/files/{id}/revisions/{revId} toggles keepForever=true/false and persists across revisions.list",
       "passed": true,
-      "elapsed_us": 52348,
+      "elapsed_us": 104287,
       "detail": "rev=rev_1, toggled_true=true, toggled_false=true"
     },
     {
       "id": "66_quota_403_storage_quota_exceeded_pause_and_resume",
       "description": "Live HTTP 403 storageQuotaExceeded pauses My Drive uploads without losing local edits, keeps downloads and deletions working, and auto-resumes uploads once space is freed",
       "passed": true,
-      "elapsed_us": 122039,
+      "elapsed_us": 104775,
       "detail": "paused_uploads=1, dl_while_paused=1, resumed=1, final_noop=true"
     },
     {
       "id": "67_quota_403_team_drive_file_limit_isolation",
       "description": "Live HTTP 403 teamDriveFileLimitExceeded pauses uploads only for the exhausted Shared Drive while My Drive uploads continue unaffected, resuming after delete",
       "passed": true,
-      "elapsed_us": 105224,
+      "elapsed_us": 90578,
       "detail": "sd_paused=true, my_drive_unaffected=true, resumed_uploads=1"
     },
     {
       "id": "68_quota_about_endpoint_and_status_json",
       "description": "Live HTTP GET /drive/v3/about?fields=storageQuota and status --json report per-drive state, quota usage, cache residency bytes, pending queues, and conflicts",
       "passed": true,
-      "elapsed_us": 126585,
+      "elapsed_us": 63622,
       "detail": "active=2, shared_drives=1, quota_usage=4096, cached_bytes=6144"
     },
     {
       "id": "69_doctor_sqlite_integrity_and_orphan_part_recovery",
       "description": "Doctor diagnostic runs SQLite WAL PRAGMA integrity_check, detects orphan .part files and stale download sessions, and repairs them safely with --repair",
       "passed": true,
-      "elapsed_us": 103972,
+      "elapsed_us": 39734,
       "detail": "sqlite=ok, found_parts=2, repaired_parts=2, healthy_after=true"
     },
     {
       "id": "70_doctor_shortcut_cycles_and_duplicate_name_audit",
       "description": "Doctor diagnostic audits circular shortcut chains, broken shortcuts, parent folder cycles, and sibling duplicate-name groups while confirming tree bijectivity",
       "passed": true,
-      "elapsed_us": 36383,
+      "elapsed_us": 37941,
       "detail": "bijective=true, dup_groups=1, sc_cycles=3, broken=1, parent_cycles=1"
     },
     {
       "id": "71_prometheus_metrics_exposition_and_http_endpoint",
       "description": "Prometheus 0.0.4 metrics renderer and live HTTP /metrics + /healthz exporter serve accurate item, cache residency, quota, conflict, and transfer metrics",
       "passed": true,
-      "elapsed_us": 26385,
+      "elapsed_us": 17037,
       "detail": "metrics_bytes=3227, active_files=3, healthz_ok=true"
     },
     {
       "id": "72_scale_20000_item_tree_and_sqlite_wal",
       "description": "20,000-item Drive tree materialization plus atomic SQLite WAL bulk commit and reload verified bijective and deterministic",
       "passed": true,
-      "elapsed_us": 1426340,
-      "detail": "items=20000, materialize=170.77 ms, sqlite_commit=811.52 ms, sqlite_read=85.13 ms"
+      "elapsed_us": 2853364,
+      "detail": "items=20000, materialize=172.70 ms, sqlite_commit=2212.15 ms, sqlite_read=82.73 ms"
     },
     {
       "id": "73_pass5_enterprise_workflow_e2e",
       "description": "End-to-end Pass 5 enterprise workflow combining conflict resolution, revision history/restore, storageQuotaExceeded recovery, status --json, doctor, and Prometheus metrics",
       "passed": true,
-      "elapsed_us": 92062,
+      "elapsed_us": 161993,
       "detail": "revs=4, restored_rev=rev_1, doctor_healthy=true, conflicts=0"
     },
     {
       "id": "74_vfs_lookup_getattr_readdir_disambiguation",
       "description": "POSIX VFS lookup, getattr, and readdir preserving exact bijective sibling disambiguation (Report.pdf / Report (f2).pdf)",
       "passed": true,
-      "elapsed_us": 310,
+      "elapsed_us": 363,
       "detail": "entries=[\"Report (f2).pdf\", \"Report.pdf\"], ino_f1=4, ino_f2=3"
     },
     {
       "id": "75_vfs_live_http_stream_hydration_and_cache_hit",
       "description": "Live POSIX VFS transparent Stream Files HTTP hydration on first read with MD5+SHA-256 verification and zero-HTTP CAS hit on second read",
       "passed": true,
-      "elapsed_us": 3285,
+      "elapsed_us": 18795,
       "detail": "hydrations=1, cas_hits=1, bytes=43"
     },
     {
       "id": "76_vfs_live_http_range_reads_partial_content",
       "description": "Live POSIX VFS RangeHttp mode issuing exact HTTP Range: bytes=start-end (206 Partial Content) reads including middle, tail, and past-EOF slices",
       "passed": true,
-      "elapsed_us": 1885,
+      "elapsed_us": 3022,
       "detail": "range_http_reads=3, server_206=2, mid=ABCDEFGHIJ"
     },
     {
       "id": "77_vfs_create_write_truncate_flush_live_roundtrip",
       "description": "Live POSIX VFS create, open, write, truncate, and flush round-trip uploading to Drive v3 while preserving stable inode across fileId assignment",
       "passed": true,
-      "elapsed_us": 11140,
+      "elapsed_us": 16068,
       "detail": "stable_ino=2, remote_id=srv_file_0001, bytes=17"
     },
     {
       "id": "78_vfs_rename_dedisambiguation_and_move_live",
       "description": "Live POSIX VFS rename of disambiguated sibling (Report (f2).pdf) and folder move via mkdir + rename propagating exact Drive v3 PATCH",
       "passed": true,
-      "elapsed_us": 1753,
+      "elapsed_us": 2197,
       "detail": "f2_renamed=Quarterly.pdf, f1_moved=Archive/Report_Old.pdf, bijective=true"
     },
     {
       "id": "79_vfs_unlink_rmdir_enotempty_and_live_trash",
       "description": "Live POSIX VFS unlink/rmdir enforcing EISDIR and ENOTEMPTY, trashing files/folders on Drive v3, and releasing CAS blob references",
       "passed": true,
-      "elapsed_us": 5833,
+      "elapsed_us": 8688,
       "detail": "rmdir_nonempty=Some(Enotempty), unlink_dir=Some(Eisdir), gc_reclaimed=1"
     },
     {
       "id": "80_vfs_readonly_shared_drive_eacces_enforcement",
       "description": "Live POSIX VFS enforcing EACCES on Reader and Commenter Shared Drives across open/write/truncate/create/mkdir/rename/unlink/rmdir with zero server 403s",
       "passed": true,
-      "elapsed_us": 5289,
+      "elapsed_us": 7844,
       "detail": "eacces_denials=8, server_403=0"
     },
     {
       "id": "81_vfs_shared_drive_writer_vs_file_organizer_rbac",
       "description": "Live POSIX VFS enforcing Drive v3 Writer (create/write/rename allowed; move/unlink/rmdir EACCES) vs FileOrganizer (move/unlink/rmdir allowed) RBAC",
       "passed": true,
-      "elapsed_us": 15040,
+      "elapsed_us": 13340,
       "detail": "writer_move=Some(Eacces), writer_unlink=Some(Eacces), server_403=0"
     },
     {
       "id": "82_vfs_workspace_stub_immutability_and_read",
       "description": "POSIX VFS projecting Google Docs/Sheets/Slides .gdoc/.gsheet/.gslides JSON stubs for read/range slicing while enforcing EACCES immutability on write/truncate",
       "passed": true,
-      "elapsed_us": 204,
+      "elapsed_us": 315,
       "detail": "stub_size=121, mode=0o444, write_err=Some(Eacces)"
     },
     {
       "id": "83_vfs_open_handle_flags_append_and_truncate",
       "description": "POSIX VFS open(read_only, read_write, append_only, write_truncate), read_fh/write_fh flag enforcement, and release invalidation",
       "passed": true,
-      "elapsed_us": 14134,
+      "elapsed_us": 4539,
       "detail": "after_append=12, after_trunc=5"
     },
     {
       "id": "84_vfs_two_client_live_http_roundtrip",
       "description": "Two independent POSIX VFS clients mounted over live Drive v3 HTTP server exchanging creates, writes, flushes, renames, and refreshes cleanly",
       "passed": true,
-      "elapsed_us": 41087,
+      "elapsed_us": 59137,
       "detail": "a_final_len=26, stable_ino=true"
     },
     {
       "id": "85_cas_deduplication_identical_blobs_md5_sha256",
       "description": "Content-addressed stream cache deduplicating 5 distinct Drive fileIds with identical content into 1 physical (md5, sha256) blob with exact refcount",
       "passed": true,
-      "elapsed_us": 7883,
+      "elapsed_us": 28701,
       "detail": "unique_blobs=1, refs=5, saved_bytes=16384"
     },
     {
       "id": "86_cas_cow_edit_isolation_shared_blob",
       "description": "CAS copy-on-write edit isolation ensuring writes/truncates to one file sharing a deduplicated blob never corrupt sibling files and split refcounts on commit",
       "passed": true,
-      "elapsed_us": 14791,
+      "elapsed_us": 31286,
       "detail": "cow_splits=1, orig_refs=1, new_refs=1"
     },
     {
       "id": "87_cas_gc_refcount_shared_pinned_and_dirty_safety",
       "description": "CAS reference-counted GC reclaiming unreferenced blobs, detaching clean cached files, and retaining shared blobs referenced by PinnedOffline or dirty files",
       "passed": true,
-      "elapsed_us": 41784,
+      "elapsed_us": 24189,
       "detail": "reclaimed=1, evicted=[\"f_clean_shared\"], shared_retained=1, protected_pinned=[\"f_pinned_shared\"], protected_dirty=[\"f_dirty\"]"
     },
     {
       "id": "88_cas_gc_lru_budget_eviction_and_restart_persistence",
       "description": "CAS deterministic LRU budget eviction deleting physical blobs at refcount 0, persisting cas-index.json, and verifying integrity across restart",
       "passed": true,
-      "elapsed_us": 39445,
+      "elapsed_us": 49007,
       "detail": "evicted=[\"f_old_1\", \"f_old_2\"], final_bytes=1024, verified_after_reopen=2"
     },
     {
       "id": "89_vfs_cas_integrated_dedup_cow_and_gc",
       "description": "Integrated live VFS + CAS workflow hydrating duplicate remote files to 1 physical blob, COW-editing one, protecting dirty file across gc(0), and flushing",
       "passed": true,
-      "elapsed_us": 24492,
+      "elapsed_us": 31347,
       "detail": "dedup_blobs=1, gc_evicted=[\"fb\"], gc_dirty_protected=[\"fa\"]"
     },
     {
       "id": "90_comments_list_pagination_and_replies",
       "description": "Live HTTP Drive v3 comments.list multi-page pagination with unresolved, resolved, deleted filtering, nested replies, and comments.create",
       "passed": true,
-      "elapsed_us": 3486,
+      "elapsed_us": 3290,
       "detail": "active=2, with_deleted=3, after_create=3, api_calls=9"
     },
     {
       "id": "91_workspace_export_with_comments_markdown_and_json",
       "description": "Live HTTP Workspace document export generating deterministic .comments.md and .comments.json sidecars preserving unresolved/resolved threads and replies",
       "passed": true,
-      "elapsed_us": 30205,
+      "elapsed_us": 32783,
       "detail": "md_comments=2, json_open_only=1"
     },
     {
       "id": "92_app_properties_and_properties_live_sync_and_delete",
       "description": "Live HTTP Drive v3 appProperties and public properties sync via diff_properties (upsert + JSON null delete), SQLite WAL persistence, and VFS getattr exposure",
       "passed": true,
-      "elapsed_us": 69655,
+      "elapsed_us": 72902,
       "detail": "app_props=2, pub_props=1, obsolete_deleted=true"
     },
     {
       "id": "93_app_properties_drive_v3_limits_validation",
       "description": "Drive API v3 custom properties validation enforcing exact 124-byte UTF-8 key+value limit, non-empty keys, and 30 appProperties / 30 public properties caps",
       "passed": true,
-      "elapsed_us": 39,
+      "elapsed_us": 24,
       "detail": "ok_124=true, err_125=true, err_utf8=true, ok_30_30=true, err_31=true"
     },
     {
       "id": "94_drive_labels_modify_and_sqlite_persistence",
       "description": "Live HTTP POST /drive/v3/files/{fileId}/modifyLabels adding/updating/removing structured Drive Labels, 403 enforcement on read-only drives, and SQLite WAL persistence",
       "passed": true,
-      "elapsed_us": 61897,
+      "elapsed_us": 77245,
       "detail": "labels_modified=2, ro_rejected=true, removed_clean=true"
     },
     {
       "id": "95_cross_drive_shortcut_file_capability_inheritance",
       "description": "Cross-drive My Drive shortcut pointing to Reader vs Writer Shared Drive files enforcing target canEdit on write while allowing shortcut unlink in My Drive",
       "passed": true,
-      "elapsed_us": 22700,
+      "elapsed_us": 14418,
       "detail": "ro_write=Some(Eacces), wr_flushed=true, target_preserved=true"
     },
     {
       "id": "96_cross_drive_shortcut_folder_traversal_and_rbac",
       "description": "Cross-drive My Drive shortcut pointing to Shared Drive folders supporting transparent VFS readdir/lookup and enforcing target folder canAddChildren on create/mkdir",
       "passed": true,
-      "elapsed_us": 5807,
+      "elapsed_us": 4737,
       "detail": "ro_create=Some(Eacces), org_created_drive=Some(\"sd_org\")"
     },
     {
       "id": "97_cross_drive_shortcut_multihop_cycle_and_dangling_safety",
       "description": "Multi-hop cross-drive shortcut resolution, cross-drive shortcut cycle detection (ELOOP), and dangling/trashed target safety (ENOENT) in DriveTree and VFS",
       "passed": true,
-      "elapsed_us": 310,
+      "elapsed_us": 284,
       "detail": "multihop_ok=true, cyc_errno=Some(Eloop), ghost_errno=Some(Enoent), trashed_errno=Some(Enoent)"
     },
     {
       "id": "98_vfs_malicious_names_and_ancestor_move_guards",
       "description": "Adversarial POSIX VFS guards rejecting invalid names (EINVAL), directory-into-descendant moves (EINVAL), file/dir rename mismatches, and cross-drive renames (EACCES)",
       "passed": true,
-      "elapsed_us": 232,
+      "elapsed_us": 203,
       "detail": "slash=Some(Einval), ancestor=Some(Einval), file_onto_dir=Some(Eisdir), cross_drive=Some(Eacces)"
     },
     {
       "id": "99_vfs_scale_5000_item_projection_lookup_readdir",
       "description": "5,000-item Drive tree projected into POSIX VFS verified bijective with deterministic readdir, resolve_path, lookup, and getattr",
       "passed": true,
-      "elapsed_us": 81083,
+      "elapsed_us": 62339,
       "detail": "entries=5000, total_inodes=5004, sample_ino=4880"
     },
     {
       "id": "100_pass6_full_virtual_drive_desktop_e2e",
       "description": "Complete Pass 6 end-to-end virtual-drive workflow combining live POSIX VFS, CAS dedup/COW/GC, Workspace comments export, appProperties/labels, and cross-drive shortcuts",
       "passed": true,
-      "elapsed_us": 29349,
+      "elapsed_us": 8996,
       "detail": "dedup_blobs=1, comments=1, ro_err=Some(Eacces), ws_err=Some(Eacces), flushes=2"
     },
     {
       "id": "101_vfs_cas_persistence_and_integrity_corruption_guard",
       "description": "CAS index restart persistence and disk bit-flip corruption detection returning typed ChecksumMismatch via verify_integrity",
       "passed": true,
-      "elapsed_us": 7527,
+      "elapsed_us": 2832,
       "detail": "ok_before=true, caught_checksum_mismatch=true"
     },
     {
       "id": "102_vfs_randomized_model_check_determinism",
       "description": "Multi-step POSIX VFS model-checking trace (create, write, read, truncate, rename, mkdir, rmdir, unlink, flush, gc) cross-verified against reference filesystem model",
       "passed": true,
-      "elapsed_us": 9015,
+      "elapsed_us": 3774,
       "detail": "dedup_ok=true, model_match=true, src_gone=true"
     },
     {
       "id": "103_query_basic_equality_and_boolean_algebra",
       "description": "Drive v3 q= local parser and SQLite WAL evaluator for =, !=, and, or, not, and parentheses precedence",
       "passed": true,
-      "elapsed_us": 3191,
+      "elapsed_us": 2521,
       "detail": "r1=[\"f1\", \"f2\"], r2=[\"f1\", \"f4\"], r3=[\"f3\"], r4=[\"f4\"]"
     },
     {
       "id": "104_query_contains_and_fulltext_search",
       "description": "Drive v3 q= name contains and fullText contains with strict SQLite LIKE wildcard escaping (%, _, \\) and case-insensitive matching",
       "passed": true,
-      "elapsed_us": 3143,
+      "elapsed_us": 1969,
       "detail": "pct=[\"f2\"], under=[\"f2\"], body=[\"f1\"], fallback=[\"f5\"]"
     },
     {
       "id": "105_query_in_parents_and_multiparent",
       "description": "Drive v3 q= 'folderId' in parents indexed lookup across primary and multi-parent Drive graphs plus negated parent membership",
       "passed": true,
-      "elapsed_us": 3167,
+      "elapsed_us": 1942,
       "detail": "eng=[\"f1\", \"f4\"], fin=[\"f1\", \"f2\", \"f5\"], both=[\"f1\"], fin_only=[\"f2\", \"f5\"]"
     },
     {
       "id": "106_query_owners_starred_and_shared_with_me",
       "description": "Drive v3 q= 'email' in owners (case-insensitive + Drive v3 User-object JSON), starred, sharedWithMe, and boolean shorthand predicates",
       "passed": true,
-      "elapsed_us": 2965,
+      "elapsed_us": 1850,
       "detail": "alice=[\"f1\", \"f4\", \"f_api\"], starred_shared=[\"f4\", \"f_api\"], shorthand=[\"f2\"]"
     },
     {
       "id": "107_query_modified_time_range_comparisons",
       "description": "Drive v3 q= modifiedTime <, <=, >, >= range queries with empty-timestamp exclusion on upper-bound checks",
       "passed": true,
-      "elapsed_us": 2745,
+      "elapsed_us": 1783,
       "detail": "after=[\"f1\", \"f2\", \"f4\"], before=[\"f3\"], window=[\"f1\", \"f2\"]"
     },
     {
       "id": "108_query_app_properties_and_properties_has",
       "description": "Drive v3 q= appProperties has { key='...' and value='...' }, reversed key/value order, key-only checks, and public properties has",
       "passed": true,
-      "elapsed_us": 3248,
+      "elapsed_us": 2273,
       "detail": "prod=[\"f1\", \"f4\"], rev=[\"f1\"], pub=[\"f1\"], neg=[\"f4\"]"
     },
     {
       "id": "109_query_complex_nested_compound_expression",
       "description": "Complex nested enterprise Drive v3 q= expression combining in parents, appProperties has, modifiedTime, sharedWithMe, mimeType, and not",
       "passed": true,
-      "elapsed_us": 2749,
+      "elapsed_us": 2333,
       "detail": "sql=[\"f1\", \"f2\", \"f4\"], ast=[\"f1\", \"f2\", \"f4\"]"
     },
     {
       "id": "110_query_sql_injection_and_malformed_rejection",
       "description": "Adversarial SQL injection payloads parameterized safely with zero SQL execution plus malformed/deeply-nested q= rejection via InvalidQuery",
       "passed": true,
-      "elapsed_us": 2774,
+      "elapsed_us": 2079,
       "detail": "all_rejected=true, items_intact=7"
     },
     {
       "id": "111_mass_delete_breaker_trips_on_local_deletes",
       "description": "Mass-delete safety circuit breaker trips when local deletions exceed --max-delete-percent, halting TrashRemote cleanly with audit log",
       "passed": true,
-      "elapsed_us": 114549,
+      "elapsed_us": 6931722,
       "detail": "tripped=true, remote_active=10/10, audit=true"
     },
     {
       "id": "112_mass_delete_breaker_trips_on_remote_deletes",
       "description": "Mass-delete safety circuit breaker trips when remote deletions exceed --max-delete-percent, halting TrashLocal so local disk stays intact",
       "passed": true,
-      "elapsed_us": 135117,
+      "elapsed_us": 319416,
       "detail": "tripped=true, local_intact=8/8"
     },
     {
       "id": "113_mass_delete_breaker_allows_under_threshold",
       "description": "Mass-delete safety circuit breaker permits routine deletions at or below --max-delete-percent without false trips",
       "passed": true,
-      "elapsed_us": 159632,
+      "elapsed_us": 121444,
       "detail": "remote_trashed=2/10, executed=2"
     },
     {
       "id": "114_mass_delete_breaker_explicit_override",
       "description": "Explicit --allow-mass-delete confirmation overrides a tripped circuit breaker, completes deletions, and persists audit confirmation",
       "passed": true,
-      "elapsed_us": 60270,
+      "elapsed_us": 166815,
       "detail": "first_tripped=true, remote_trashed=4, override_audit=true"
     },
     {
       "id": "115_trash_list_and_restore_clean",
       "description": "Live Drive v3 trash list and trash restore <file-id> untrashes item remotely, verifies MD5 bytes on disk, and updates SQLite WAL",
       "passed": true,
-      "elapsed_us": 48173,
+      "elapsed_us": 128085,
       "detail": "trashed=[\"f_rec\"], restored=RecoverMe.txt, bytes=26"
     },
     {
       "id": "116_trash_restore_duplicate_name_disambiguation",
       "description": "Restoring a trashed file colliding with a newer active sibling deterministically disambiguates the restored path with zero overwrite",
       "passed": true,
-      "elapsed_us": 83872,
+      "elapsed_us": 125096,
       "detail": "restored_path=Finance/Report (f_old).pdf, disambiguated=true, active_preserved=true"
     },
     {
       "id": "117_share_permissions_list_grant_user_group_domain_anyone",
       "description": "Live Drive v3 /files/{id}/permissions share grant and share list across user, group, domain, and anyone types and reader/commenter/writer/organizer roles",
       "passed": true,
-      "elapsed_us": 63375,
+      "elapsed_us": 96492,
       "detail": "perms_count=5, server_calls=5"
     },
     {
       "id": "118_share_permissions_revoke_and_owner_protection",
       "description": "Live Drive v3 share revoke deletes granted permission, returns 404 for unknown IDs, and enforces 403 protection against revoking file owner",
       "passed": true,
-      "elapsed_us": 76518,
+      "elapsed_us": 45265,
       "detail": "before=2, after=1, owner_403=true, missing_404=true"
     },
     {
       "id": "119_share_permissions_readonly_acl_enforcement",
       "description": "Live Drive v3 403 Forbidden enforcement for share grant on read-only Shared Drives plus strict client-side permission validation",
       "passed": true,
-      "elapsed_us": 74549,
+      "elapsed_us": 59956,
       "detail": "ro_403=true, validation_guards_ok=true"
     },
     {
       "id": "120_scrub_detects_bitrot_and_truncation",
       "description": "Bit-rot integrity scrubber detects single-bit flips (MD5/SHA-256 mismatch), truncated hydrated files, and missing disk payloads",
       "passed": true,
-      "elapsed_us": 137452,
+      "elapsed_us": 90588,
       "detail": "scanned=4, ok=1, findings={\"f_flip\": Sha256Mismatch, \"f_miss\": MissingOnDisk, \"f_trunc\": Truncated}"
     },
     {
       "id": "121_scrub_auto_rehydrate_and_pin_preservation",
       "description": "Scrubber --rehydrate repairs bit-rotted and truncated files cleanly from Drive v3 HTTP while preserving PinnedOffline residency",
       "passed": true,
-      "elapsed_us": 50724,
+      "elapsed_us": 172520,
       "detail": "rehydrated=[\"f_cache\", \"f_pin\"], post_healthy=true, pin_preserved=true"
     },
     {
       "id": "122_scrub_protects_dirty_edits_and_cas_corruption",
       "description": "Scrubber strictly protects locally_dirty unsynced edits while detecting and quarantining bit-rotted physical CAS blobs",
       "passed": true,
-      "elapsed_us": 36119,
+      "elapsed_us": 127425,
       "detail": "dirty_skipped=1, cas_corrupt=1, dirty_intact=true, queued=[\"f_clean\"]"
     },
     {
       "id": "123_cli_search_trash_share_scrub_end_to_end",
       "description": "Live end-to-end governance cycle exercising local q= search, share grant/list, scrub bit-rot auto-repair, circuit breaker, and trash restore",
       "passed": true,
-      "elapsed_us": 121167,
+      "elapsed_us": 133480,
       "detail": "found=1, perms=1, scrub_rehydrated=1, breaker_tripped=true, restored=f_tmp"
     },
     {
       "id": "124_query_sqlite_vs_ast_differential_equivalence",
       "description": "Differential verification across 26 Drive v3 q= expressions proving 100% identical match sets between SQLite WAL compiler and AST evaluator",
       "passed": true,
-      "elapsed_us": 4968,
+      "elapsed_us": 7966,
       "detail": "verified 26 queries 100% SQLite == AST oracle"
     },
     {
       "id": "125_scale_50000_item_tree_sqlite_and_q_search",
       "description": "50,000-item Drive tree materialization (bijective), SQLite WAL bulk persistence, and sub-millisecond indexed q= local search",
       "passed": true,
-      "elapsed_us": 2846487,
-      "detail": "entries=50000, bijective=true, mat=502.1ms, q_parent=99(1648us), q_appProp=99(1158us)"
+      "elapsed_us": 3241461,
+      "detail": "entries=50000, bijective=true, mat=689.5ms, q_parent=99(1281us), q_appProp=99(882us)"
     },
     {
       "id": "126_pass7_enterprise_governance_e2e",
       "description": "Complete Pass 7 enterprise governance workflow combining Shared Drive q= search, share ACL grant/revoke, scrub auto-repair, mass-delete circuit breaker + override, and disambiguated trash restore",
       "passed": true,
-      "elapsed_us": 152020,
+      "elapsed_us": 263308,
       "detail": "q_prod=2, share=1->0, scrub_repaired=true, breaker_tripped=true, restored=Shared Drives/Enterprise/Legal/Contract_2 (f_ent_2).pdf"
     },
     {
       "id": "127_fastcdc_config_validation_and_bounds",
       "description": "FastCDC config validation rejects invalid min/avg/max bounds and enforces strict min..=max chunk lengths",
       "passed": true,
-      "elapsed_us": 1123,
+      "elapsed_us": 1173,
       "detail": "rejected 4 invalid configs; 32 chunks strictly within [4096..=65536]"
     },
     {
       "id": "128_fastcdc_determinism_and_exact_reconstruction",
       "description": "FastCDC produces deterministic chunk boundaries and byte-for-byte identical reconstruction with exact MD5 and SHA-256",
       "passed": true,
-      "elapsed_us": 187526,
+      "elapsed_us": 252009,
       "detail": "4 varied payloads reconstructed byte-for-byte with exact MD5 + SHA-256"
     },
     {
       "id": "129_fastcdc_shift_invariance_10mib_insert_4kib",
       "description": "Inserting 4 KiB into a 10 MiB file keeps >95% of FastCDC chunks deduplicated with exact MD5 and SHA-256 reconstruction",
       "passed": true,
-      "elapsed_us": 2672067,
+      "elapsed_us": 2088940,
       "detail": "10 MiB + 4 KiB insert: 130/131 chunks reused (99.23% chunks, 98.93% bytes, only 111766 new bytes written)"
     },
     {
       "id": "130_fastcdc_shift_invariance_10mib_modify_and_delete_4kib",
       "description": "Modifying or deleting 4 KiB inside a 10 MiB file keeps >95% of FastCDC chunks deduplicated",
       "passed": true,
-      "elapsed_us": 265397,
+      "elapsed_us": 383153,
       "detail": "10 MiB 4 KiB modify reuse=99.24%, 4 KiB delete reuse=99.24%"
     },
     {
       "id": "131_fastcdc_prepend_shift_resynchronization",
       "description": "Prepending 4 KiB at byte 0 of a 4 MiB file re-synchronizes Gear rolling hash and preserves >95% chunk deduplication",
       "passed": true,
-      "elapsed_us": 69942,
+      "elapsed_us": 107404,
       "detail": "4 KiB prepend at byte 0 of 4 MiB file: 97.14% chunk reuse (96.94% bytes)"
     },
     {
       "id": "132_fastcdc_cas_stream_store_dedup_and_gc",
       "description": "CdcChunkStore deduplicates physical chunks across versions and ref-counted GC reclaims only orphaned chunks",
       "passed": true,
-      "elapsed_us": 136982,
+      "elapsed_us": 222396,
       "detail": "saved=250352 B before GC; GC freed 11792 B (1 chunks) while preserving v2 (28 chunks)"
     },
     {
       "id": "133_fastcdc_streaming_reader_equivalence",
       "description": "Streaming FastCDC reader in O(max_size) RAM matches in-memory chunk boundaries, MD5, and SHA-256 100%",
       "passed": true,
-      "elapsed_us": 56250,
+      "elapsed_us": 55887,
       "detail": "streaming reader (1337 B buffer) matched in-memory FastCDC across all 103 chunks"
     },
     {
       "id": "134_fastcdc_chunk_bitrot_detection_and_isolation",
       "description": "Single-bit flip in a stored FastCDC chunk triggers ChecksumMismatch while keeping healthy sibling files intact",
       "passed": true,
-      "elapsed_us": 180703,
+      "elapsed_us": 863294,
       "detail": "1-bit chunk flip caught with ChecksumMismatch while isolating healthy files"
     },
     {
       "id": "135_fastcdc_cow_delta_edit_and_cross_file_dedup",
       "description": "Cross-file FastCDC deduplication across distinct headers/footers with strict copy-on-write edit isolation",
       "passed": true,
-      "elapsed_us": 175758,
+      "elapsed_us": 235264,
       "detail": "cross-file dedup=91.86% across distinct headers/footers with strict COW isolation"
     },
     {
       "id": "136_fastcdc_index_persistence_reload_roundtrip",
       "description": "Atomic cdc-index.json persistence and reopen preserves exact chunk refcounts, dedup stats, and reconstruction",
       "passed": true,
-      "elapsed_us": 159198,
+      "elapsed_us": 218860,
       "detail": "reopened cdc-index.json cleanly: 15 unique chunks, 122049 B saved"
     },
     {
       "id": "137_unicode_nfc_nfd_canonical_normalization_matrix",
       "description": "Pure-Rust UAX #15 NFC/NFD canonical normalization across Latin, Vietnamese CCC reordering, Hangul, Kana, Cyrillic, and Greek",
       "passed": true,
-      "elapsed_us": 73,
+      "elapsed_us": 57,
       "detail": "verified 11 Unicode NFC/NFD pairs across Latin, Vietnamese CCC, Hangul, Kana, Cyrillic, Greek"
     },
     {
       "id": "138_unicode_nfc_nfd_sibling_disambiguation",
       "description": "Distinct Drive fileIds colliding on Unicode NFC vs NFD names are deterministically disambiguated with zero silent overwrite",
       "passed": true,
-      "elapsed_us": 53,
+      "elapsed_us": 45,
       "detail": "disambiguated NFC/NFD siblings: \"café.txt\" & \"café (f_a_nfd).txt\""
     },
     {
       "id": "139_unicode_nfc_nfd_combined_case_insensitive_macos_windows",
       "description": "Combined case-insensitive and Unicode NFC/NFD guard keeps all 3 distinct Drive IDs bijective across macOS/Windows/Linux",
       "passed": true,
-      "elapsed_us": 52,
+      "elapsed_us": 38,
       "detail": "all 3 case+NFC/NFD variants unique on macOS/Windows/Linux: [\"CAFÉ.PDF\", \"Café (f1).pdf\", \"café (f2).pdf\"]"
     },
     {
       "id": "140_unicode_nfc_nfd_folder_and_descendant_isolation",
       "description": "Sibling folders differing only in Unicode NFC vs NFD keep descendant trees strictly isolated with zero merging",
       "passed": true,
-      "elapsed_us": 50,
+      "elapsed_us": 36,
       "detail": "isolated NFC/NFD folder descendants: \"Résumés/alice.pdf\" vs \"Résumés (dir_nfd)/alice.pdf\""
     },
     {
       "id": "141_unicode_nfc_nfd_rename_pingpong_prevention_macos_linux",
       "description": "Three-way sync planner suppresses spurious NFC <-> NFD RenameRemote/RenameLocal ping-pong loops in both directions",
       "passed": true,
-      "elapsed_us": 52,
+      "elapsed_us": 36,
       "detail": "NFC <-> NFD baseline/local/remote yielded 0 actions in both directions (zero ping-pong)"
     },
     {
       "id": "142_unicode_nfc_nfd_concurrent_equivalent_rename_convergence",
       "description": "Concurrent macOS NFD and Linux NFC renames to canonically equivalent filenames converge with zero RenameRename conflict copies",
       "passed": true,
-      "elapsed_us": 28,
+      "elapsed_us": 19,
       "detail": "concurrent NFC vs NFD rename to canonically equivalent name converged with 0 conflicts"
     },
     {
       "id": "143_unicode_nfc_nfd_genuine_rename_still_propagates",
       "description": "Unicode normalization guard never suppresses genuine non-equivalent filename renames",
       "passed": true,
-      "elapsed_us": 23,
+      "elapsed_us": 15,
       "detail": "genuine Unicode rename propagated cleanly via RenameRemote"
     },
     {
       "id": "144_unicode_nfc_nfd_two_client_live_disk_no_pingpong",
       "description": "Live 2-client HTTP + SQLite WAL sync with simulated macOS APFS NFD disk filename converges with 0 actions and 0 duplicates",
       "passed": true,
-      "elapsed_us": 144172,
+      "elapsed_us": 151184,
       "detail": "2-client live HTTP/SQLite sync with simulated macOS NFD disk entry: 0 actions, 0 duplicates, 0 ping-pong"
     },
     {
       "id": "145_unicode_nfc_nfd_shared_drive_root_collision_guard",
       "description": "Shared Drives with canonically equivalent NFC vs NFD names are deterministically disambiguated under Shared Drives/",
       "passed": true,
-      "elapsed_us": 67,
+      "elapsed_us": 62,
       "detail": "disambiguated NFC/NFD Shared Drive roots: \"Shared Drives/Équipe (sd_nfd)/plan.md\" & \"Shared Drives/Équipe/plan.md\""
     },
     {
       "id": "146_multi_account_toml_parse_and_roundtrip",
       "description": "Pure-Rust accounts.toml parser and renderer round-trip Google Workspace and Personal Drive account configs cleanly",
       "passed": true,
-      "elapsed_us": 80,
+      "elapsed_us": 86,
       "detail": "parsed accounts.toml (Workspace + Personal) and verified exact round-trip"
     },
     {
       "id": "147_multi_account_rejects_overlapping_roots_dbs_and_tokens",
       "description": "Multi-account validator strictly rejects nested local roots, shared SQLite DBs, shared token files, duplicate IDs, and path traversal",
       "passed": true,
-      "elapsed_us": 27,
+      "elapsed_us": 33,
       "detail": "rejected nested local_root, shared db_path, shared token_path, duplicate ID, and traversal ID"
     },
     {
       "id": "148_multi_account_concurrent_sync_all_workspace_and_personal",
       "description": "Concurrent bounded sync-all orchestrates 2 Workspace + 1 Personal accounts into strictly isolated roots and SQLite WAL DBs",
       "passed": true,
-      "elapsed_us": 190664,
+      "elapsed_us": 234319,
       "detail": "3 accounts (2 Workspace + 1 Personal) synced cleanly with peak_concurrency=2/2"
     },
     {
       "id": "149_multi_account_strict_token_and_db_isolation_guard",
       "description": "Runtime account_id ownership guards block cross-wired OAuth2 token files and cross-wired SQLite WAL DBs before any data access",
       "passed": true,
-      "elapsed_us": 35285,
+      "elapsed_us": 73259,
       "detail": "blocked both cross-wired OAuth2 token store and cross-wired SQLite WAL DB"
     },
     {
       "id": "150_multi_account_oauth_refresh_isolated_0600_tokens",
       "description": "Account A refreshes 401 OAuth2 token into its own 0600 store while Account B remains strictly isolated with untouched 0600 token",
       "passed": true,
-      "elapsed_us": 203200,
+      "elapsed_us": 239888,
       "detail": "Account A 401-refreshed & persisted rotated 0600 token while Account B stayed isolated"
     },
     {
       "id": "151_multi_account_fault_isolation_partial_failure",
       "description": "Per-account fault containment ensures one failing account never aborts healthy sibling accounts during concurrent sync-all",
       "passed": true,
-      "elapsed_us": 193651,
+      "elapsed_us": 168220,
       "detail": "fault on acct-2-bad contained cleanly; acct-1 & acct-3 synced 100%"
     },
     {
       "id": "152_multi_account_unified_status_all_json",
       "description": "Unified status --all --json aggregates items, Shared Drives, quota, and cache residency deterministically across all accounts",
       "passed": true,
-      "elapsed_us": 129864,
+      "elapsed_us": 231026,
       "detail": "unified status --all --json: 3 accounts, 3 active files, 1 Shared Drives"
     },
     {
       "id": "153_multi_account_cli_sync_all_and_status_all_e2e",
       "description": "Disk accounts.toml load -> sync-all -> status --all end-to-end orchestration workflow",
       "passed": true,
-      "elapsed_us": 182798,
+      "elapsed_us": 194480,
       "detail": "accounts.toml disk round-trip -> sync_all -> unified status_all verified end-to-end"
     },
     {
       "id": "154_multi_account_zero_secret_leak_audit",
       "description": "Strict redaction audit proves zero access_token, refresh_token, or client_secret leakage across Debug, JSON reports, and SQLite DBs",
       "passed": true,
-      "elapsed_us": 178700,
+      "elapsed_us": 145611,
       "detail": "verified ZERO leakage of access_token, refresh_token, and client_secret across Debug, JSON reports, and SQLite DBs"
     },
     {
       "id": "155_scale_100000_item_tree_sqlite_and_q_search",
       "description": "100,000-item Drive tree materialization (bijective), SQLite WAL bulk persistence, and indexed q= local search",
       "passed": true,
-      "elapsed_us": 5863070,
-      "detail": "100,000 items bijective (941.7 ms), SQLite WAL commit (4224.1 ms), 2 indexed q= queries (2.06 ms total)"
+      "elapsed_us": 6580737,
+      "detail": "100,000 items bijective (1234.6 ms), SQLite WAL commit (4622.4 ms), 2 indexed q= queries (1.66 ms total)"
     },
     {
       "id": "156_pass8_enterprise_full_stack_e2e",
       "description": "Complete Pass 8 E2E workflow combining multi-account sync-all, NFC/NFD & Hangul collision/ping-pong guards, FastCDC 10 MiB dedup, and status --all --json",
       "passed": true,
-      "elapsed_us": 2346913,
+      "elapsed_us": 1981359,
       "detail": "Pass 8 E2E OK: 2 isolated accounts, NFC/NFD + Hangul 0 ping-pong, FastCDC 10 MiB dedup=99.30%, status_all=3 files"
     },
     {
       "id": "157_merge_json_disjoint_keys_clean",
       "description": "Recursive 3-way JSON merge cleanly merges disjoint nested edits, inserts, and deletes commutatively",
       "passed": true,
-      "elapsed_us": 101,
+      "elapsed_us": 72,
       "detail": "clean commutative JSON merge (local_edits=3, remote_edits=5)"
     },
     {
       "id": "158_merge_json_same_leaf_conflict_report",
       "description": "3-way JSON merge emits deterministic RFC 6901 JSON Pointer conflict reports on value, type, and edit-vs-delete collisions",
       "passed": true,
-      "elapsed_us": 17,
+      "elapsed_us": 11,
       "detail": "detected 3 deterministic JSON conflicts"
     },
     {
       "id": "159_merge_json_arrays_id_keyed_and_indexed",
       "description": "3-way JSON merge merges ID-keyed object arrays by item ID and equal-length arrays by index",
       "passed": true,
-      "elapsed_us": 49,
+      "elapsed_us": 30,
       "detail": "ID-keyed object arrays and equal-length indexed arrays merged cleanly"
     },
     {
       "id": "160_merge_json_convergent_edits_and_malformed_fallback",
       "description": "Identical concurrent JSON edits converge cleanly while malformed JSON and binary files return Unsupported safely",
       "passed": true,
-      "elapsed_us": 15,
+      "elapsed_us": 10,
       "detail": "convergent edits clean; malformed JSON & binary safely return Unsupported"
     },
     {
       "id": "161_merge_csv_primary_key_disjoint_rows_and_cells",
       "description": "3-way CSV primary-key merge cleanly merges disjoint cell updates, row inserts, and row deletes",
       "passed": true,
-      "elapsed_us": 59,
+      "elapsed_us": 41,
       "detail": "merged CSV (103 bytes) matches exact expected table"
     },
     {
       "id": "162_merge_csv_rfc4180_quoting_and_crlf_preservation",
       "description": "3-way CSV merge preserves RFC 4180 quoted commas, escaped quotes, embedded newlines, and CRLF endings",
       "passed": true,
-      "elapsed_us": 30,
+      "elapsed_us": 18,
       "detail": "preserved CRLF, embedded newlines, commas, and doubled quotes per RFC 4180"
     },
     {
       "id": "163_merge_csv_cell_conflict_edit_delete_and_dup_pk",
       "description": "3-way CSV merge detects same-cell divergence, row edit-vs-delete collisions, and duplicate primary keys",
       "passed": true,
-      "elapsed_us": 74,
+      "elapsed_us": 18,
       "detail": "detected cell divergence, row edit-vs-delete, and duplicate PK conflicts"
     },
     {
       "id": "164_merge_markdown_lcs_non_overlapping_hunks",
       "description": "Pure-Rust line-level LCS 3-way merge cleanly merges non-overlapping Markdown sections",
       "passed": true,
-      "elapsed_us": 30,
+      "elapsed_us": 14,
       "detail": "non-overlapping Markdown hunks merged cleanly (139 bytes)"
     },
     {
       "id": "165_merge_markdown_overlapping_inline_markers_vs_conflict_copy",
       "description": "Overlapping Markdown hunks emit standard LOCAL/REMOTE conflict markers or fall back cleanly to conflict-copy policy",
       "passed": true,
-      "elapsed_us": 19,
+      "elapsed_us": 13,
       "detail": "verified both InlineMarkers and ConflictCopy policies on overlapping Markdown hunks"
     },
     {
       "id": "166_merge_live_sync_json_csv_md_auto_converge_zero_conflict_copy",
       "description": "Live 2-client HTTP Drive v3 sync auto-merges concurrent JSON, CSV, and Markdown edits with zero .conflict duplicates",
       "passed": true,
-      "elapsed_us": 284357,
+      "elapsed_us": 230378,
       "detail": "auto_merged=3, conflicts_preserved=0, both clients converged byte-for-byte"
     },
     {
       "id": "167_merge_live_sync_true_conflict_falls_back_to_conflict_copy",
       "description": "Live 2-client HTTP Drive v3 sync falls back safely to .conflict copy when semantic merge detects a true leaf conflict",
       "passed": true,
-      "elapsed_us": 91568,
+      "elapsed_us": 176168,
       "detail": "true same-leaf JSON conflict fell back safely to conflict copy (conflict (conflict copy f_json).json)"
     },
     {
       "id": "168_migrate_mirror_to_stream_cas_integrity_verified",
       "description": "Mirror->Stream migration verifies 100% SHA-256/MD5 integrity, deduplicates blobs in CAS, and dehydrates clean files to CloudStubs",
       "passed": true,
-      "elapsed_us": 184615,
+      "elapsed_us": 75860,
       "detail": "verified=3, cas_blobs=2, deduped=1, freed=10240B"
     },
     {
       "id": "169_migrate_mirror_to_stream_pin_subtrees_preserved",
       "description": "Mirror->Stream migration with --pin preserves offline-available subtrees as PinnedOffline while dehydrating unpinned files",
       "passed": true,
-      "elapsed_us": 164286,
+      "elapsed_us": 67278,
       "detail": "pinned=2 subtree files offline; dehydrated=1 unpinned files"
     },
     {
       "id": "170_migrate_mirror_to_stream_evict_lru_budget_enforcement",
       "description": "Mirror->Stream migration with --evict-lru enforces deterministic disk cache budgets while strictly protecting pinned files",
       "passed": true,
-      "elapsed_us": 126457,
+      "elapsed_us": 114031,
       "detail": "LRU budget enforced: evicted=[\"f_mid\", \"f_old\"], pinned=[\"f_pin\"]"
     },
     {
       "id": "171_migrate_mirror_to_stream_dirty_and_corrupt_refusal",
       "description": "Mirror->Stream migration preserves dirty edits and refuses to dehydrate bit-rotted files failing SHA-256/MD5 verification",
       "passed": true,
-      "elapsed_us": 62405,
+      "elapsed_us": 77125,
       "detail": "preserved dirty edit and refused dehydration of bit-rotted file without deleting local bytes"
     },
     {
       "id": "172_migrate_stream_to_mirror_cas_and_http_hydration",
       "description": "Stream->Mirror migration materializes CAS-cached blobs locally and hydrates missing stubs via Drive v3 HTTP",
       "passed": true,
-      "elapsed_us": 112571,
+      "elapsed_us": 123880,
       "detail": "Stream->Mirror hydrated 1 from CAS + 1 from Drive v3 HTTP"
     },
     {
       "id": "173_migrate_mirror_to_stream_mid_crash_recovery",
       "description": "Simulated mid-migration crash during Mirror->Stream leaves WAL journal in_progress and resumes cleanly to completion",
       "passed": true,
-      "elapsed_us": 165846,
+      "elapsed_us": 80992,
       "detail": "recovered cleanly from mid Mirror->Stream crash via WAL migration journal"
     },
     {
       "id": "174_migrate_stream_to_mirror_mid_crash_recovery",
       "description": "Simulated mid-migration crash during Stream->Mirror recovers cleanly from WAL journal with 100% byte fidelity",
       "passed": true,
-      "elapsed_us": 180035,
+      "elapsed_us": 247365,
       "detail": "recovered cleanly from mid Stream->Mirror crash with 100% byte fidelity"
     },
     {
       "id": "175_migrate_roundtrip_mirror_stream_mirror_byte_exact",
       "description": "Full Mirror->Stream->Mirror round-trip preserves 100% byte-for-byte SHA-256 and MD5 identity across all files",
       "passed": true,
-      "elapsed_us": 96742,
+      "elapsed_us": 4637803,
       "detail": "Mirror -> Stream (pinned+dehydrated) -> Mirror round-trip verified 100% SHA-256/MD5 exact"
     },
     {
       "id": "176_migrate_mode_workflow_status_and_json_e2e",
       "description": "End-to-end Mirror<->Stream migration workflow verifies JSON report round-trip and SQLite status cache residency counters",
       "passed": true,
-      "elapsed_us": 140222,
+      "elapsed_us": 218989,
       "detail": "verified live Mirror <-> Stream workflow, JSON report round-trip, and status telemetry"
     },
     {
       "id": "177_migrate_mode_idempotent_noop_and_audit_trail",
       "description": "Re-running migrate-mode in target mode is an idempotent no-op and records full SQLite audit_log events",
       "passed": true,
-      "elapsed_us": 100466,
+      "elapsed_us": 68689,
       "detail": "second migrate-mode was clean idempotent no-op (3 audit events)"
     },
     {
       "id": "178_gdriveignore_wildcards_star_globstar_question_classes",
       "description": ".gdriveignore engine accurately matches *, **, ?, and character classes across nested paths",
       "passed": true,
-      "elapsed_us": 135,
+      "elapsed_us": 137,
       "detail": "verified *, ?, [...], [!...], and leading/middle/trailing **"
     },
     {
@@ -1263,7 +1263,7 @@
       "id": "180_gdriveignore_anchored_paths_comments_and_escapes",
       "description": ".gdriveignore engine honors anchored /paths, # comments, escaped \\#/\\!, and escaped trailing spaces",
       "passed": true,
-      "elapsed_us": 43,
+      "elapsed_us": 42,
       "detail": "verified anchored `/path`, `a/b`, `#` comments, `\\#`/`\\!`, and escaped trailing spaces"
     },
     {
@@ -1277,36 +1277,260 @@
       "id": "182_gdriveignore_nested_subdirectory_scoping",
       "description": "Root and nested subdirectory .gdriveignore files scope rules to their subtrees with child precedence",
       "passed": true,
-      "elapsed_us": 379,
+      "elapsed_us": 432,
       "detail": "verified root + nested subdirectory .gdriveignore scoping and child override"
     },
     {
       "id": "183_gdriveignore_sync_planner_and_live_scan_integration",
       "description": ".gdriveignore glob and max-size rules filter local scan and three-way sync planning cleanly",
       "passed": true,
-      "elapsed_us": 71937,
+      "elapsed_us": 44392,
       "detail": "planner & live sync uploaded only allowed files (ignored=3)"
     },
     {
       "id": "184_gdriveignore_existing_tracked_file_never_remote_trashed",
       "description": "Adding an already-synced file to .gdriveignore never triggers accidental remote deletion (TrashRemote)",
       "passed": true,
-      "elapsed_us": 89891,
+      "elapsed_us": 80970,
       "detail": "adding an already-synced file to .gdriveignore never trashed remote or uploaded edits"
     },
     {
       "id": "185_gdriveignore_adversarial_glob_linear_time_safety",
       "description": "Polynomial-time DP glob engine defeats pathological ReDoS wildcard and globstar patterns in milliseconds",
       "passed": true,
-      "elapsed_us": 20,
+      "elapsed_us": 22,
       "detail": "adversarial glob & 24x globstar completed in 0 ms (zero ReDoS)"
     },
     {
       "id": "186_pass9_full_stack_collaboration_and_migration_e2e",
       "description": "Complete Pass 9 E2E combining .gdriveignore filtering, 3-way JSON/CSV/Markdown auto-merge, and crash-safe Mirror<->Stream migration",
       "passed": true,
-      "elapsed_us": 373580,
+      "elapsed_us": 388580,
       "detail": "full Pass 9 E2E passed: .gdriveignore + 3-way JSON/CSV/MD auto-merge + crash-safe Mirror<->Stream migration"
+    },
+    {
+      "id": "187_crypt_rfc8439_chacha20_poly1305_and_kdf_vectors",
+      "description": "Pure-Rust RFC 8439 ChaCha20/Poly1305/AEAD, RFC 4231 HMAC-SHA256, RFC 5869 HKDF-SHA256, and RFC 6070 PBKDF2 vectors match bit-for-bit",
+      "passed": true,
+      "elapsed_us": 4165,
+      "detail": "RFC 8439 ChaCha20/Poly1305/AEAD + RFC 4231 HMAC + RFC 5869 HKDF + RFC 6070 PBKDF2 bit-exact"
+    },
+    {
+      "id": "188_crypt_deterministic_filename_base32_and_hex_roundtrip",
+      "description": "Deterministic SIV reversible URL-safe Base32 and Hex filename & nested vault path encryption round-trips ASCII/Unicode/emoji with zero leakage",
+      "passed": true,
+      "elapsed_us": 2599,
+      "detail": "Base32 & Hex deterministic SIV filenames and nested paths verified"
+    },
+    {
+      "id": "189_crypt_filename_tamper_wrong_key_and_truncation_rejected",
+      "description": "Encrypted filename decryption strictly rejects wrong passphrase, single-character tampering, missing prefix, and truncation",
+      "passed": true,
+      "elapsed_us": 1783,
+      "detail": "all 56 single-char tampers, wrong key, and truncations rejected"
+    },
+    {
+      "id": "190_crypt_chunked_streaming_fixed_roundtrip_and_empty_file",
+      "description": "Streaming O(1)-RAM fixed-chunk authenticated encryption/decryption round-trips 0-byte, 1-byte, boundary, and multi-chunk payloads identically",
+      "passed": true,
+      "elapsed_us": 1425,
+      "detail": "streaming O(1)-RAM fixed-chunk round-trip verified across 0B..10KB"
+    },
+    {
+      "id": "191_crypt_fastcdc_chunked_authenticated_encryption_roundtrip",
+      "description": "FastCDC rolling-hash chunked authenticated encryption produces fresh per-file nonces and verifies exact SHA-256 round-trip decryption",
+      "passed": true,
+      "elapsed_us": 6335,
+      "detail": "FastCDC authenticated stream round-trip (53 chunks, 64 KiB)"
+    },
+    {
+      "id": "192_crypt_fastcdc_keyed_convergent_zero_knowledge_dedup",
+      "description": "Keyed-convergent FastCDC chunked encryption preserves >90% encrypted chunk reuse across mid-file edits while rejecting wrong keys",
+      "passed": true,
+      "elapsed_us": 20241,
+      "detail": "keyed-convergent FastCDC reuse=98.0% (100/102 encrypted chunks)"
+    },
+    {
+      "id": "193_crypt_single_bit_flip_header_ciphertext_and_tag_rejected",
+      "description": "Single-bit flips in stream header, flags, nonce, header MAC, chunk length, ciphertext, or Poly1305 tag are strictly rejected",
+      "passed": true,
+      "elapsed_us": 1837,
+      "detail": "all 36 single-bit tampers across 4 chunks rejected"
+    },
+    {
+      "id": "194_crypt_truncation_reordering_trailing_and_wrong_passphrase",
+      "description": "Stream decryption strictly rejects wrong passphrase, truncated streams, forged final flags, reordered chunks, and trailing bytes",
+      "passed": true,
+      "elapsed_us": 3137,
+      "detail": "wrong passphrase, truncations, forged final flag, chunk swap, and trailing bytes rejected"
+    },
+    {
+      "id": "195_crypt_vault_init_verify_cli_and_no_secret_in_manifest",
+      "description": "vault_init & vault_verify lifecycle guarantees zero passphrase in .gdrive-vault.json, rejects wrong passphrases, and catches on-disk tampering",
+      "passed": true,
+      "elapsed_us": 7742,
+      "detail": "vault_init/vault_verify verified manifest secrecy, passphrase, and tamper catch"
+    },
+    {
+      "id": "196_crypt_folder_overlay_designated_subfolders_and_isolation",
+      "description": "EncryptedFolderOverlay mounts multiple designated Drive subfolders, rejects overlapping mounts, and passes zero-knowledge leakage verification",
+      "passed": true,
+      "elapsed_us": 2801,
+      "detail": "multi-vault EncryptedFolderOverlay isolated designated folders with zero plaintext leak"
+    },
+    {
+      "id": "197_crypt_live_http_drive_zero_knowledge_roundtrip",
+      "description": "Live HTTP Drive v3 server stores strictly opaque encrypted filenames and ciphertext while same-passphrase peers decrypt cleanly and attackers fail",
+      "passed": true,
+      "elapsed_us": 25078,
+      "detail": "live HTTP Drive stored opaque gdv1_oykf4ji437kma5ak2hetxlv6aegpces672ae7ldhb4ftkjhcmcrhp2ykzikvkpfwmacw3jrp6e (137 B); Client B decrypted exact 64 B; Client C rejected"
+    },
+    {
+      "id": "198_crypt_debug_redaction_and_high_iteration_kdf_hardening",
+      "description": "EncryptedVault Debug impl redacts all key material, rejects weak KDF iterations (<1000), and verifies production 100,000-iteration PBKDF2",
+      "passed": true,
+      "elapsed_us": 168362,
+      "detail": "Debug key redaction verified and 100,000-iteration PBKDF2-HMAC-SHA256 unlocked cleanly"
+    },
+    {
+      "id": "199_acl_workspace_roles_five_tier_capability_matrix",
+      "description": "Workspace Shared Drive 5-tier role matrix (viewer, commenter, contributor, contentManager, organizer) matches exact Drive v3 capabilities and aliases",
+      "passed": true,
+      "elapsed_us": 7,
+      "detail": "all 5 Workspace Shared Drive roles & Drive v3 aliases match exact capability matrix"
+    },
+    {
+      "id": "200_acl_viewer_local_edit_and_delete_permission_denied_readonly",
+      "description": "Local edit and delete inside a viewer Shared Drive emit deterministic PermissionDeniedReadOnly, preserve local draft, and restore canonical file",
+      "passed": true,
+      "elapsed_us": 16556,
+      "detail": "viewer edit & delete emitted PermissionDeniedReadOnly; draft saved at .gdrive-local-copies/Shared Drives/Corp ReadOnly/Handbook (conflict copy f_handbook).md"
+    },
+    {
+      "id": "201_acl_commenter_create_edit_rename_delete_blocked_zero_loop",
+      "description": "Local create, edit, rename, and delete inside a commenter Shared Drive emit PermissionDeniedReadOnly across all mutations with zero retry loop",
+      "passed": true,
+      "elapsed_us": 57,
+      "detail": "commenter blocked 3 mutations deterministically"
+    },
+    {
+      "id": "202_acl_contributor_allows_edit_blocks_trash_delete_and_move",
+      "description": "Contributor (writer) Shared Drive permits create, edit, and rename while deterministically blocking trash, delete, and move",
+      "passed": true,
+      "elapsed_us": 7,
+      "detail": "contributor allows edit/rename/create and blocks trash/delete/move"
+    },
+    {
+      "id": "203_acl_content_manager_allows_move_trash_blocks_permanent_delete",
+      "description": "Content Manager (fileOrganizer) Shared Drive permits move and trash while blocking permanent delete and cross-drive move",
+      "passed": true,
+      "elapsed_us": 3,
+      "detail": "contentManager allows move/trash and blocks permanentDelete/cross-drive move"
+    },
+    {
+      "id": "204_acl_organizer_full_capabilities_and_cross_drive_move",
+      "description": "Organizer Shared Drive permits full mutations and cross-drive move while still guarding read-only destination Shared Drives",
+      "passed": true,
+      "elapsed_us": 4,
+      "detail": "organizer permitted all ops while still guarding read-only destination Shared Drive"
+    },
+    {
+      "id": "205_acl_restricted_subfolder_inheritance_and_cycle_safety",
+      "description": "Restricted read-only ancestor folder inherits protection down nested subfolders and terminates safely on cyclic parent graphs",
+      "passed": true,
+      "elapsed_us": 6,
+      "detail": "restricted subfolder inheritance narrowed child to read-only; cyclic parents terminated safely"
+    },
+    {
+      "id": "206_acl_live_http_viewer_commenter_zero_403_loop_and_remote_integrity",
+      "description": "Live HTTP viewer/commenter local edits & deletes across 5 sync cycles emit PermissionDeniedReadOnly, preserve drafts, protect remote integrity, and send 0 HTTP 403s",
+      "passed": true,
+      "elapsed_us": 281108,
+      "detail": "5 sync cycles: HTTP 403s=0, denied_actions=2, draft preserved & remote untouched"
+    },
+    {
+      "id": "207_acl_live_http_dynamic_403_downgrade_suppression_across_restarts",
+      "description": "Mid-session contributor->viewer downgrade triggers at most 1 reactive 403, persists AclSuppressionTracker in SQLite WAL across restart, and never loops",
+      "passed": true,
+      "elapsed_us": 145446,
+      "detail": "dynamic downgrade + restart: total HTTP 403s=0 (zero retry loop), remote intact"
+    },
+    {
+      "id": "208_acl_dynamic_role_upgrade_clears_suppression_automatically",
+      "description": "Re-promoting a suppressed user from viewer to contributor/organizer automatically clears persisted 403 suppression on fresh capabilities",
+      "passed": true,
+      "elapsed_us": 11,
+      "detail": "role upgrade automatically cleared persisted 403 suppression"
+    },
+    {
+      "id": "209_throttle_daytime_vs_offpeak_schedule_windows_and_weekends",
+      "description": "Scheduled token-bucket throttler enforces workday daytime peak, overnight off-peak, and weekend rate windows deterministically",
+      "passed": true,
+      "elapsed_us": 5,
+      "detail": "workday_peak, offpeak_night, and weekend_offpeak rate windows matched deterministically"
+    },
+    {
+      "id": "210_throttle_midnight_wraparound_and_utc_offset_windows",
+      "description": "Overnight wrap-around windows (22:00-06:00) and signed UTC offsets accurately resolve weekday transitions across midnight",
+      "passed": true,
+      "elapsed_us": 2,
+      "detail": "midnight wrap-around window and UTC-5 timezone offset resolved accurately"
+    },
+    {
+      "id": "211_throttle_burst_replenishment_and_window_transition_capping",
+      "description": "Token-bucket burst absorption, linear refill rate, and off-peak-to-peak ceiling clamping operate accurately without sleeps",
+      "passed": true,
+      "elapsed_us": 2,
+      "detail": "burst replenishment and off-peak->peak ceiling clamp verified deterministically"
+    },
+    {
+      "id": "212_throttle_persistent_pause_resume_across_sqlite_and_json_restart",
+      "description": "Directional (upload/download) and global pause/resume state persists identically across restarts in SQLite WAL and atomic JSON",
+      "passed": true,
+      "elapsed_us": 39032,
+      "detail": "directional & global pause/resume persisted cleanly across SQLite WAL & JSON restarts"
+    },
+    {
+      "id": "213_throttle_timed_auto_resume_deadline_after_restart",
+      "description": "Timed pause deadline stays paused prior to expiry and automatically resumes across daemon restart once deadline elapses",
+      "passed": true,
+      "elapsed_us": 16462,
+      "detail": "timed pause stayed paused before deadline and auto-resumed cleanly after restart"
+    },
+    {
+      "id": "214_metrics_required_prometheus_series_and_cas_dedup_ratio",
+      "description": "Prometheus text-format exporter emits gdrive_sync_bytes_uploaded_total, gdrive_sync_conflicts_resolved_total, gdrive_cas_dedup_ratio, and gdrive_sync_errors_total",
+      "passed": true,
+      "elapsed_us": 13033,
+      "detail": "validated 19 Prometheus samples; CAS ratio=0.750000, CDC ratio=0.5000"
+    },
+    {
+      "id": "215_metrics_prometheus_http_scrape_healthz_and_live_refresh",
+      "description": "PrometheusMetricsExporter serves HTTP /metrics (0.0.4) and /healthz with atomic live counter refreshes validated by format checker",
+      "passed": true,
+      "elapsed_us": 880,
+      "detail": "live HTTP /metrics refresh + /healthz verified (17 valid samples)"
+    },
+    {
+      "id": "216_metrics_live_sync_telemetry_persistence_in_sqlite_wal",
+      "description": "Live HTTP sync, conflict resolution, and Shared Drive ACL denials persist monotonic Prometheus telemetry counters in SQLite WAL",
+      "passed": true,
+      "elapsed_us": 171098,
+      "detail": "SQLite WAL telemetry persisted: uploaded=117B, conflicts_resolved=1, acl_denied=1, samples=42"
+    },
+    {
+      "id": "217_metrics_prometheus_label_escaping_and_malformed_rejection",
+      "description": "Prometheus exporter safely escapes quotes/backslashes/newlines in labels and format validator rejects NaN, Inf, duplicate TYPE, and invalid names",
+      "passed": true,
+      "elapsed_us": 47,
+      "detail": "Prometheus label escaping valid and NaN/Inf/duplicate-TYPE/bad-name rejected"
+    },
+    {
+      "id": "218_pass10_full_stack_crypt_acl_throttle_metrics_e2e",
+      "description": "Complete Pass 10 E2E combining zero-knowledge encrypted Drive folder overlay, Workspace Shared Drives ACL role guards, scheduled throttler, and Prometheus /metrics scrape",
+      "passed": true,
+      "elapsed_us": 120037,
+      "detail": "Pass 10 full-stack E2E passed: zero-knowledge vault + Shared Drive ACL + throttler + Prometheus /metrics"
     }
   ]
 }

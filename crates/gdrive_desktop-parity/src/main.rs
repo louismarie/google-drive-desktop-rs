@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod pass10_eval;
 mod pass6_eval;
 mod pass7_eval;
 mod pass8_eval;
@@ -653,12 +654,21 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
                             match pass8_eval::eval_pass8_fixture(&kind_owned, fixture.clone()) {
                                 Some(res) => res,
                                 None => {
-                                    match pass9_eval::eval_pass9_fixture(&kind_owned, fixture) {
+                                    match pass9_eval::eval_pass9_fixture(
+                                        &kind_owned,
+                                        fixture.clone(),
+                                    ) {
                                         Some(res) => res,
-                                        None => {
-                                            Err(format!("unknown fixture kind: {kind_owned}")
-                                                .into())
-                                        }
+                                        None => match pass10_eval::eval_pass10_fixture(
+                                            &kind_owned,
+                                            fixture,
+                                        ) {
+                                            Some(res) => res,
+                                            None => {
+                                                Err(format!("unknown fixture kind: {kind_owned}")
+                                                    .into())
+                                            }
+                                        },
                                     }
                                 }
                             }
@@ -4299,6 +4309,36 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
             chunk_count,
             delta.chunk_reuse_bps as f64 / 100.0,
             delta.byte_reuse_bps as f64 / 100.0
+        );
+
+        // 2f. Zero-Knowledge ChaCha20-Poly1305 FastCDC 10 MiB encrypt + decrypt throughput benchmark!
+        let vault_opts = gdrive_desktop_core::VaultInitOptions {
+            kdf_iterations: 1_000,
+            explicit_salt: Some([0x5Au8; 32]),
+            ..gdrive_desktop_core::VaultInitOptions::default()
+        };
+        let (vault, _) =
+            gdrive_desktop_core::EncryptedVault::init_new("BenchVault", "bench-pass", &vault_opts)?;
+        let crypt_iters = 5usize;
+        let t_enc = Instant::now();
+        let mut last_ct = Vec::new();
+        for _ in 0..crypt_iters {
+            let (ct, _) = vault.encrypt_bytes(&payload)?;
+            last_ct = ct;
+        }
+        let enc_avg_ms = (t_enc.elapsed().as_secs_f64() * 1000.0) / (crypt_iters as f64);
+        let enc_mib_s = 10.0 / (enc_avg_ms / 1000.0);
+
+        let t_dec = Instant::now();
+        for _ in 0..crypt_iters {
+            let (pt, _) = vault.decrypt_bytes(&last_ct)?;
+            assert_eq!(pt.len(), ten_mib);
+        }
+        let dec_avg_ms = (t_dec.elapsed().as_secs_f64() * 1000.0) / (crypt_iters as f64);
+        let dec_mib_s = 10.0 / (dec_avg_ms / 1000.0);
+        println!(
+            "Zero-Knowledge ChaCha20-Poly1305 FastCDC 10 MiB: encrypt avg {:.2} ms ({:.0} MiB/sec) | decrypt avg {:.2} ms ({:.0} MiB/sec)",
+            enc_avg_ms, enc_mib_s, dec_avg_ms, dec_mib_s
         );
     }
 

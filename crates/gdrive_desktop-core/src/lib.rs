@@ -25,11 +25,13 @@ pub mod cas;
 pub mod cdc;
 pub mod checksum;
 pub mod conflict_merge;
+pub mod crypt;
 pub mod db;
 pub mod error;
 pub mod http_drive;
 pub mod ignore;
 pub mod live_sync;
+pub mod metrics;
 pub mod migrate_mode;
 pub mod model;
 pub mod multi_account;
@@ -37,8 +39,10 @@ pub mod observability;
 pub mod query;
 pub mod scrub;
 pub mod security;
+pub mod shared_drive_acl;
 pub mod simulator;
 pub mod sync;
+pub mod throttle;
 pub mod transfer;
 pub mod tree;
 pub mod unicode_norm;
@@ -71,6 +75,18 @@ pub use conflict_merge::{
     CsvMergeConfig, MergeFormat, MergeOutcome, SemanticConflict, SemanticMergeConfig,
     SemanticMergeResult,
 };
+pub use crypt::{
+    aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, base32_decode_nopad,
+    base32_encode_nopad, chacha20_block, chacha20_xor_in_place, constant_time_eq, hex_decode,
+    hex_encode, hkdf_sha256_expand_32, hkdf_sha256_extract, hmac_sha256, inspect_encrypted_header,
+    pbkdf2_hmac_sha256, poly1305_mac, vault_init, vault_verify, verify_zero_knowledge_no_leak,
+    DecryptedLocalObject, EncryptedDriveObject, EncryptedFolderOverlay, EncryptedStreamHeader,
+    EncryptedVault, FilenameEncoding, StreamCryptoStats, VaultChunkingMode, VaultInitOptions,
+    VaultInitReport, VaultManifest, VaultVerifiedFile, VaultVerifyReport, AEAD_TAG_LEN,
+    DEFAULT_VAULT_CHUNK_SIZE, DEFAULT_VAULT_KDF_ITERATIONS, ENCRYPTED_NAME_PREFIX,
+    MAX_VAULT_CHUNK_SIZE, MIN_VAULT_CHUNK_SIZE, MIN_VAULT_KDF_ITERATIONS, VAULT_HEADER_LEN,
+    VAULT_MANIFEST_FILENAME, VAULT_STREAM_MAGIC, VAULT_STREAM_VERSION,
+};
 pub use db::{
     drive_token_key, AuditLogEntry, CacheUsageSummary, ConflictRecord, DbItemRecord,
     ModeMigrationJournal, QuotaPauseRecord, ResumableDownloadSession, ResumableUploadSession,
@@ -92,6 +108,11 @@ pub use ignore::{
 pub use live_sync::{
     ConflictResolutionReport, DiskSyncClient, LiveSyncReport, RevisionRestoreReport,
     TrashRestoreReport, LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME,
+};
+pub use metrics::{
+    collect_sync_telemetry, compute_cas_dedup_ratio, render_full_prometheus_metrics,
+    render_sync_prometheus_metrics, validate_prometheus_text_format, PrometheusMetricsExporter,
+    SyncMetricsRegistry, SyncTelemetryState,
 };
 pub use migrate_mode::{
     migrate_sync_mode, path_matches_any_pin, MigrateModeOptions, ModeMigrationReport, CAS_DIR_NAME,
@@ -131,6 +152,12 @@ pub use security::{
     is_transient_editor_filename, is_windows_reserved_device_name, safe_walk_disk_entries,
     DiskScanEntries,
 };
+pub use shared_drive_acl::{
+    apply_readonly_preservation_on_disk, capability_allows_op, infer_role_from_capabilities,
+    intersect_capabilities, readonly_preserved_copy_rel_path, resolve_item_acl, AclGuardDecision,
+    AclSuppressionTracker, PermissionDeniedReadOnly, ResolvedItemAcl, SharedDriveAclGuard,
+    SharedDriveOperation, SuppressedAclEntry, WorkspaceSharedDriveRole,
+};
 pub use simulator::{
     ConvergenceReport, MockDriveServer, SimClient, SimOp, SyncRoundResult, SyncSimulator,
 };
@@ -138,6 +165,12 @@ pub use sync::{
     conflict_copy_name, disambiguate_local_names, evaluate_mass_delete_breaker, plan_drive_sync,
     plan_resumable_upload, plan_sync_v3, ConflictReason, MassDeleteBreakerReport, SyncAction,
     SyncPlan, SyncPlanConfig, SyncSnapshot, UploadChunk, DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY,
+};
+pub use throttle::{
+    format_hhmm, parse_hhmm, utc_epoch_to_local_weekday_minute, EffectiveBandwidthLimits,
+    PersistedThrottleState, ScheduleWindow, ScheduledThrottler, ThrottleDecision,
+    ThrottlePauseState, ThrottleScheduleConfig, ThrottleStatusSnapshot, TransferDirection, Weekday,
+    DEFAULT_THROTTLE_BURST_MS, MIN_THROTTLE_BURST_BYTES, MIN_THROTTLE_BURST_MS,
 };
 pub use transfer::{
     compute_backoff_duration_with_jitter, BoundedTransferPool, PoolExecutionReport, TokenBucket,

@@ -2,15 +2,18 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
-    collect_all_accounts_status, collect_sync_status, load_accounts_toml, md5_hex,
-    migrate_sync_mode, plan_sync_v3, render_prometheus_metrics, run_doctor, run_scrub,
-    safe_walk_disk_entries, semantic_merge_3way, sync_all_accounts, ChangeListPage,
-    ConflictFallbackPolicy, ConflictResolutionStrategy, CsvMergeConfig, DiskSyncClient, DriveFile,
-    DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, MergeFormat, MergeOutcome,
-    MetricsCounters, MetricsHttpServer, MigrateModeOptions, PermissionGrantRequest, PermissionRole,
-    PermissionType, RootMode, ScrubOptions, SemanticMergeConfig, SharedDrive, ShortcutResolution,
-    StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan, SyncPlanConfig,
-    SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy, MIME_OCTET_STREAM,
+    collect_all_accounts_status, collect_sync_status, collect_sync_telemetry, load_accounts_toml,
+    md5_hex, migrate_sync_mode, plan_sync_v3, render_full_prometheus_metrics, run_doctor,
+    run_scrub, safe_walk_disk_entries, semantic_merge_3way, sync_all_accounts, vault_init,
+    vault_verify, CasStore, ChangeListPage, ConflictFallbackPolicy, ConflictResolutionStrategy,
+    CsvMergeConfig, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, DriveTree,
+    FilenameEncoding, MaterializedTree, MergeFormat, MergeOutcome, MetricsCounters,
+    MetricsHttpServer, MigrateModeOptions, PermissionGrantRequest, PermissionRole, PermissionType,
+    RootMode, ScheduledThrottler, ScrubOptions, SemanticMergeConfig, SharedDrive,
+    ShortcutResolution, StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan,
+    SyncPlanConfig, SyncSnapshot, ThrottleScheduleConfig, TransferDirection, TreeConfig,
+    VaultChunkingMode, VaultInitOptions, WatchConfig, WatchDaemon, WorkspacePolicy, CAS_DIR_NAME,
+    DEFAULT_VAULT_CHUNK_SIZE, DEFAULT_VAULT_KDF_ITERATIONS, MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -460,6 +463,138 @@ enum Command {
         #[arg(long)]
         inline_markers: bool,
         /// Emit machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize a zero-knowledge client-side encrypted Drive subfolder overlay (.gdrive-vault.json)
+    VaultInit {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Designated subfolder relative to `--local` (e.g. `Secrets` or `My Drive/Finance/Vault`)
+        #[arg(long)]
+        folder: String,
+        /// Vault passphrase (or supply via `--passphrase-env`)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Environment variable containing the vault passphrase
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Deterministic encrypted filename encoding (`base32` or `hex`)
+        #[arg(long, default_value = "base32")]
+        encoding: String,
+        /// Chunking mode (`fastcdc` or `fixed`)
+        #[arg(long, default_value = "fastcdc")]
+        chunking: String,
+        /// Fixed chunk size in bytes (when `--chunking fixed`)
+        #[arg(long, default_value_t = DEFAULT_VAULT_CHUNK_SIZE)]
+        chunk_size: usize,
+        /// PBKDF2-HMAC-SHA256 iteration count (default 100000)
+        #[arg(long, default_value_t = DEFAULT_VAULT_KDF_ITERATIONS)]
+        kdf_iterations: u32,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a zero-knowledge encrypted Drive vault passphrase and optionally decrypt-verify all ciphertext files
+    VaultVerify {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Designated encrypted subfolder relative to `--local`
+        #[arg(long)]
+        folder: String,
+        /// Vault passphrase (or supply via `--passphrase-env`)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Environment variable containing the vault passphrase
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Optional directory of encrypted Drive ciphertext files to decrypt-verify for zero tampering
+        #[arg(long)]
+        encrypted_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage scheduled token-bucket bandwidth throttling windows and persistent pause/resume state
+    Throttle {
+        #[command(subcommand)]
+        action: ThrottleCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ThrottleCommand {
+    /// Inspect effective bandwidth limits, active schedule window, and persistent pause state
+    Status {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist a global or directional transfer pause surviving daemon restarts
+    Pause {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Transfer direction to pause (`all`, `upload`, or `download`)
+        #[arg(long, default_value = "all")]
+        direction: String,
+        /// Optional human-readable pause reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Optional timed auto-resume duration in seconds
+        #[arg(long)]
+        duration_secs: Option<u64>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume all paused transfers persistently in SQLite WAL
+    Resume {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure daytime (Mon-Fri 09:00-18:00) and off-peak bandwidth caps persistently in SQLite WAL
+    SetSchedule {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Daytime upload cap in bytes/sec (0 or omitted = unlimited)
+        #[arg(long)]
+        daytime_upload_bps: Option<u64>,
+        /// Daytime download cap in bytes/sec (0 or omitted = unlimited)
+        #[arg(long)]
+        daytime_download_bps: Option<u64>,
+        /// Off-peak upload cap in bytes/sec (0 or omitted = unlimited)
+        #[arg(long)]
+        offpeak_upload_bps: Option<u64>,
+        /// Off-peak download cap in bytes/sec (0 or omitted = unlimited)
+        #[arg(long)]
+        offpeak_download_bps: Option<u64>,
+        /// Local UTC offset in minutes (-720..=+840, default 0 = UTC)
+        #[arg(long, default_value_t = 0)]
+        utc_offset_minutes: i16,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1047,9 +1182,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             inline_markers,
             json,
         ),
+        Some(Command::VaultInit {
+            local,
+            folder,
+            passphrase,
+            passphrase_env,
+            encoding,
+            chunking,
+            chunk_size,
+            kdf_iterations,
+            json,
+        }) => cmd_vault_init(
+            &local,
+            &folder,
+            passphrase,
+            passphrase_env,
+            &encoding,
+            &chunking,
+            chunk_size,
+            kdf_iterations,
+            json,
+        ),
+        Some(Command::VaultVerify {
+            local,
+            folder,
+            passphrase,
+            passphrase_env,
+            encrypted_dir,
+            json,
+        }) => cmd_vault_verify(
+            &local,
+            &folder,
+            passphrase,
+            passphrase_env,
+            encrypted_dir.as_deref(),
+            json,
+        ),
+        Some(Command::Throttle { action }) => cmd_throttle(action),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `vault-init`, `vault-verify`, `throttle`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -1701,7 +1873,23 @@ fn cmd_metrics(
         None => None,
     };
     let status = collect_sync_status(local_dir, &resolved_db, &mut db, http.as_ref())?;
-    let body = render_prometheus_metrics(&status, &MetricsCounters::default());
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let throttle_snap = db
+        .load_throttle_state()
+        .ok()
+        .and_then(|st| ScheduledThrottler::from_persisted(st, now_secs).ok())
+        .map(|t| t.status_at(now_secs));
+    let cas_dir = local_dir.join(CAS_DIR_NAME);
+    let cas_stats = if cas_dir.is_dir() {
+        CasStore::open(&cas_dir).ok().map(|s| s.stats())
+    } else {
+        None
+    };
+    let telemetry = collect_sync_telemetry(&db, throttle_snap.as_ref(), cas_stats.as_ref(), None)?;
+    let body = render_full_prometheus_metrics(&status, &MetricsCounters::default(), &telemetry);
     if let Some(addr) = listen_addr {
         let server = MetricsHttpServer::start(addr, body, max_requests)?;
         eprintln!("Serving Prometheus metrics at {}", server.metrics_url());
@@ -2706,4 +2894,239 @@ fn cmd_merge(
         .into());
     }
     Ok(())
+}
+
+fn resolve_vault_passphrase(
+    passphrase: Option<String>,
+    passphrase_env: Option<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(p) = passphrase {
+        if p.is_empty() {
+            return Err("vault passphrase must not be empty".into());
+        }
+        return Ok(p);
+    }
+    if let Some(var) = passphrase_env {
+        let val = std::env::var(&var)
+            .map_err(|_| format!("environment variable {var:?} for vault passphrase is not set"))?;
+        if val.is_empty() {
+            return Err(format!("environment variable {var:?} is empty").into());
+        }
+        return Ok(val);
+    }
+    Err("provide either `--passphrase <SECRET>` or `--passphrase-env <ENV_VAR>`".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_vault_init(
+    local_dir: &Path,
+    folder: &str,
+    passphrase: Option<String>,
+    passphrase_env: Option<String>,
+    encoding_str: &str,
+    chunking_str: &str,
+    chunk_size: usize,
+    kdf_iterations: u32,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let secret = resolve_vault_passphrase(passphrase, passphrase_env)?;
+    let opts = VaultInitOptions {
+        filename_encoding: FilenameEncoding::parse_str(encoding_str)?,
+        chunking_mode: VaultChunkingMode::parse_str(chunking_str)?,
+        chunk_size_bytes: chunk_size,
+        kdf_iterations,
+        ..VaultInitOptions::default()
+    };
+    let report = vault_init(local_dir, folder, &secret, &opts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "VaultInit (vault_id={}, prefix={}, encoding={}, chunking={}, kdf_iterations={}, manifest={})",
+            report.vault_id,
+            report.encrypted_prefix,
+            report.filename_encoding.as_str(),
+            report.chunking_mode.as_str(),
+            report.kdf_iterations,
+            report.manifest_path
+        );
+    }
+    Ok(())
+}
+
+fn cmd_vault_verify(
+    local_dir: &Path,
+    folder: &str,
+    passphrase: Option<String>,
+    passphrase_env: Option<String>,
+    encrypted_dir: Option<&Path>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let secret = resolve_vault_passphrase(passphrase, passphrase_env)?;
+    let report = vault_verify(local_dir, folder, &secret, encrypted_dir)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "VaultVerify (valid={}, vault_id={}, passphrase_verified={}, files_checked={}, files_valid={}, files_failed={}, chunks={}, plaintext_bytes={})",
+            report.valid,
+            report.vault_id,
+            report.passphrase_verified,
+            report.files_checked,
+            report.files_valid,
+            report.files_failed,
+            report.total_chunks_verified,
+            report.total_plaintext_bytes
+        );
+    }
+    if !report.valid {
+        return Err(report
+            .error
+            .unwrap_or_else(|| "vault verification failed".to_string())
+            .into());
+    }
+    Ok(())
+}
+
+fn cmd_throttle(action: ThrottleCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    match action {
+        ThrottleCommand::Status {
+            local,
+            db: db_path,
+            json,
+        } => {
+            let resolved_db = db_path.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let db = SyncDb::open(&resolved_db)?;
+            let persisted = db.load_throttle_state()?;
+            let throttler = ScheduledThrottler::from_persisted(persisted, now_secs)?;
+            let snap = throttler.status_at(now_secs);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "ThrottleStatus (paused={}, upload_paused={}, download_paused={}, window={:?}, upload_bps={:?}, download_bps={:?}, local_time={} {}, windows={})",
+                    snap.paused,
+                    snap.upload_paused,
+                    snap.download_paused,
+                    snap.active_window,
+                    snap.effective_upload_bps,
+                    snap.effective_download_bps,
+                    snap.weekday.as_str(),
+                    snap.local_hhmm,
+                    snap.window_count
+                );
+            }
+            Ok(())
+        }
+        ThrottleCommand::Pause {
+            local,
+            db: db_path,
+            direction,
+            reason,
+            duration_secs,
+            json,
+        } => {
+            let resolved_db = db_path.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut db = SyncDb::open(&resolved_db)?;
+            let persisted = db.load_throttle_state()?;
+            let throttler = ScheduledThrottler::from_persisted(persisted, now_secs)?;
+            let resume_at = duration_secs.map(|d| now_secs.saturating_add(d));
+            let next_state = match direction.trim().to_ascii_lowercase().as_str() {
+                "all" | "both" => throttler.pause_all(reason, now_secs, resume_at),
+                "upload" | "up" => throttler.pause_direction(
+                    TransferDirection::Upload,
+                    reason,
+                    now_secs,
+                    resume_at,
+                ),
+                "download" | "down" => throttler.pause_direction(
+                    TransferDirection::Download,
+                    reason,
+                    now_secs,
+                    resume_at,
+                ),
+                other => {
+                    return Err(format!(
+                        "invalid direction {other:?} (expected all, upload, or download)"
+                    )
+                    .into());
+                }
+            };
+            db.save_throttle_state(&next_state)?;
+            let snap = throttler.status_at(now_secs);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "ThrottlePause (paused={}, upload_paused={}, download_paused={}, resume_at={:?})",
+                    snap.paused, snap.upload_paused, snap.download_paused, snap.resume_at_epoch_secs
+                );
+            }
+            Ok(())
+        }
+        ThrottleCommand::Resume {
+            local,
+            db: db_path,
+            json,
+        } => {
+            let resolved_db = db_path.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut db = SyncDb::open(&resolved_db)?;
+            let persisted = db.load_throttle_state()?;
+            let throttler = ScheduledThrottler::from_persisted(persisted, now_secs)?;
+            let next_state = throttler.resume_all(now_secs);
+            db.save_throttle_state(&next_state)?;
+            let snap = throttler.status_at(now_secs);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "ThrottleResume (paused={}, upload_bps={:?}, download_bps={:?})",
+                    snap.paused, snap.effective_upload_bps, snap.effective_download_bps
+                );
+            }
+            Ok(())
+        }
+        ThrottleCommand::SetSchedule {
+            local,
+            db: db_path,
+            daytime_upload_bps,
+            daytime_download_bps,
+            offpeak_upload_bps,
+            offpeak_download_bps,
+            utc_offset_minutes,
+            json,
+        } => {
+            let resolved_db = db_path.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut db = SyncDb::open(&resolved_db)?;
+            let persisted = db.load_throttle_state()?;
+            let throttler = ScheduledThrottler::from_persisted(persisted, now_secs)?;
+            let schedule = ThrottleScheduleConfig::daytime_workhours_preset(
+                daytime_upload_bps.filter(|&v| v > 0),
+                daytime_download_bps.filter(|&v| v > 0),
+                offpeak_upload_bps.filter(|&v| v > 0),
+                offpeak_download_bps.filter(|&v| v > 0),
+                utc_offset_minutes,
+            )?;
+            let next_state = throttler.set_schedule(schedule, now_secs)?;
+            db.save_throttle_state(&next_state)?;
+            let snap = throttler.status_at(now_secs);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "ThrottleScheduleUpdated (windows={}, active_window={:?}, upload_bps={:?}, download_bps={:?})",
+                    snap.window_count,
+                    snap.active_window,
+                    snap.effective_upload_bps,
+                    snap.effective_download_bps
+                );
+            }
+            Ok(())
+        }
+    }
 }

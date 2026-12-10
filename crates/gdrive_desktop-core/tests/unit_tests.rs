@@ -3221,3 +3221,355 @@ fn migrate_mode_mirror_stream_crash_recovery_and_pin_unit() {
         vec![b'B'; 4096]
     );
 }
+
+#[test]
+fn crypt_rfc8439_and_kdf_unit() {
+    use gdrive_desktop_core::{
+        aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, chacha20_block, hex_decode,
+        hex_encode, hkdf_sha256_expand_32, hkdf_sha256_extract, hmac_sha256, pbkdf2_hmac_sha256,
+        poly1305_mac,
+    };
+
+    assert_eq!(
+        hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    let prk = hkdf_sha256_extract(&(0u8..13).collect::<Vec<_>>(), &[0x0bu8; 22]);
+    let okm = hkdf_sha256_expand_32(
+        &prk,
+        &[0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9],
+    );
+    assert_eq!(
+        hex_encode(&okm),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+    );
+    assert_eq!(
+        hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 2).unwrap()),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let nonce = [
+        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let block = chacha20_block(&key, 1, &nonce);
+    assert_eq!(hex_encode(&block[..16]), "10f1e7e4d13b5915500fdd1fa32071c4");
+
+    let pkey: [u8; 32] =
+        hex_decode("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    assert_eq!(
+        hex_encode(&poly1305_mac(&pkey, b"Cryptographic Forum Research Group")),
+        "a8061dc1305136c6c22b8baf0c0127a9"
+    );
+
+    let akey: [u8; 32] =
+        hex_decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let anonce: [u8; 12] = hex_decode("070000004041424344454647")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let aad = hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap();
+    let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let (ct, tag) = aead_chacha20_poly1305_seal(&akey, &anonce, &aad, pt).unwrap();
+    assert_eq!(hex_encode(&tag), "1ae10b594f09e26a7e902ecbd0600691");
+    assert_eq!(
+        aead_chacha20_poly1305_open(&akey, &anonce, &aad, &ct, &tag).unwrap(),
+        pt
+    );
+}
+
+#[test]
+fn crypt_vault_filename_and_chunked_stream_tamper_unit() {
+    use gdrive_desktop_core::{
+        EncryptedVault, FilenameEncoding, VaultChunkingMode, VaultInitOptions,
+    };
+
+    let opts = VaultInitOptions {
+        filename_encoding: FilenameEncoding::Base32,
+        chunking_mode: VaultChunkingMode::Fixed,
+        chunk_size_bytes: 512,
+        kdf_iterations: 1_000,
+        fastcdc_config: None,
+        explicit_salt: Some([0x11u8; 32]),
+        vault_id: None,
+    };
+    let (vault, manifest) = EncryptedVault::init_new("Secrets", "correct-pass", &opts).unwrap();
+    assert!(EncryptedVault::unlock(manifest.clone(), "wrong-pass").is_err());
+    let unlocked = EncryptedVault::unlock(manifest, "correct-pass").unwrap();
+
+    let enc_name = vault.encrypt_filename("Payroll 2026 €.xlsx").unwrap();
+    assert_eq!(
+        enc_name,
+        unlocked.encrypt_filename("Payroll 2026 €.xlsx").unwrap()
+    );
+    assert_eq!(
+        unlocked.decrypt_filename(&enc_name).unwrap(),
+        "Payroll 2026 €.xlsx"
+    );
+
+    let pt = vec![0x55u8; 2048];
+    let (ct, stats) = vault.encrypt_bytes(&pt).unwrap();
+    assert_eq!(stats.chunk_count, 4);
+    let (dec, _) = unlocked.decrypt_bytes(&ct).unwrap();
+    assert_eq!(dec, pt);
+
+    // Single-bit flip in ciphertext and truncation must both fail.
+    let mut flipped = ct.clone();
+    flipped[100] ^= 0x04;
+    assert!(unlocked.decrypt_bytes(&flipped).is_err());
+    assert!(unlocked.decrypt_bytes(&ct[..ct.len() - 1]).is_err());
+}
+
+#[test]
+fn crypt_fastcdc_convergent_dedup_and_overlay_unit() {
+    use gdrive_desktop_core::{
+        verify_zero_knowledge_no_leak, EncryptedFolderOverlay, EncryptedVault, FastCdcConfig,
+        FilenameEncoding, VaultChunkingMode, VaultInitOptions,
+    };
+
+    let opts = VaultInitOptions {
+        filename_encoding: FilenameEncoding::Hex,
+        chunking_mode: VaultChunkingMode::FastCdc,
+        chunk_size_bytes: 1024,
+        kdf_iterations: 1_000,
+        fastcdc_config: Some(FastCdcConfig {
+            min_size: 256,
+            avg_size: 1024,
+            max_size: 4096,
+            normalization_level: 1,
+        }),
+        explicit_salt: Some([0x22u8; 32]),
+        vault_id: None,
+    };
+    let (vault, _) = EncryptedVault::init_new("Finance/Vault", "dedup-secret", &opts).unwrap();
+    let mut overlay = EncryptedFolderOverlay::new();
+    overlay.mount(vault).unwrap();
+
+    let pt = b"STRICTLY CONFIDENTIAL LEDGER ROW 2026-Q4 = $42,000,000".repeat(30);
+    let enc = overlay
+        .encrypt_for_drive("Finance/Vault/2026/ledger.csv", &pt)
+        .unwrap();
+    verify_zero_knowledge_no_leak(
+        "Finance/Vault",
+        &enc.remote_rel_path,
+        &enc.ciphertext,
+        "Finance/Vault/2026/ledger.csv",
+        &pt,
+    )
+    .unwrap();
+    let dec = overlay
+        .decrypt_from_drive(&enc.remote_rel_path, &enc.ciphertext)
+        .unwrap();
+    assert_eq!(dec.local_rel_path, "Finance/Vault/2026/ledger.csv");
+    assert_eq!(dec.plaintext, pt);
+}
+
+#[test]
+fn shared_drive_acl_five_roles_and_inheritance_unit() {
+    use gdrive_desktop_core::{
+        resolve_item_acl, AclSuppressionTracker, DriveFile, FileCapabilities, SharedDrive,
+        SharedDriveAclGuard, SharedDriveOperation, SharedDriveRole, WorkspaceSharedDriveRole,
+    };
+    use std::collections::BTreeMap;
+
+    assert_eq!(
+        WorkspaceSharedDriveRole::parse_str("viewer").unwrap(),
+        WorkspaceSharedDriveRole::Viewer
+    );
+    assert_eq!(
+        WorkspaceSharedDriveRole::parse_str("contributor").unwrap(),
+        WorkspaceSharedDriveRole::Contributor
+    );
+    assert_eq!(
+        WorkspaceSharedDriveRole::parse_str("contentManager").unwrap(),
+        WorkspaceSharedDriveRole::ContentManager
+    );
+    assert!(WorkspaceSharedDriveRole::Viewer.is_read_only());
+    assert!(WorkspaceSharedDriveRole::Commenter.is_read_only());
+    assert!(!WorkspaceSharedDriveRole::Contributor.is_read_only());
+
+    let sd = SharedDrive::new("sd1", "Dept").with_role(SharedDriveRole::Writer);
+    let mut locked =
+        DriveFile::folder("d_lock", "ReadOnlySub").with_capabilities(FileCapabilities::read_only());
+    locked.drive_id = Some("sd1".into());
+    let mut child = DriveFile::regular("f1", "Spec.md", "m1");
+    child.drive_id = Some("sd1".into());
+    child.parents = vec!["d_lock".into()];
+
+    let rmap: BTreeMap<&str, &DriveFile> =
+        [("d_lock", &locked), ("f1", &child)].into_iter().collect();
+    let sds: BTreeMap<String, SharedDrive> = [("sd1".into(), sd.clone())].into_iter().collect();
+    let acl = resolve_item_acl(&child, &rmap, &sds, None);
+    assert!(acl.inherited_from_ancestor);
+    assert!(!acl.capabilities.can_edit);
+
+    let mut guard = SharedDriveAclGuard::new(&[sd], AclSuppressionTracker::new());
+    let dec = guard.check_file_operation(
+        &child,
+        "Shared Drives/Dept/ReadOnlySub/Spec.md",
+        SharedDriveOperation::EditContent,
+        &rmap,
+        None,
+        None,
+    );
+    let denied = dec
+        .denied()
+        .expect("restricted subfolder edit must be denied");
+    assert_eq!(denied.required_capability, "canEdit");
+    assert!(denied.suppress_retry_loop);
+}
+
+#[test]
+fn shared_drive_acl_suppression_tracker_and_disk_preservation_unit() {
+    use gdrive_desktop_core::{
+        apply_readonly_preservation_on_disk, AclSuppressionTracker, DriveFile, FileCapabilities,
+        SharedDrive, SharedDriveAclGuard, SharedDriveOperation, SharedDriveRole,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let sd = SharedDrive::new("sd_v", "Board").with_role(SharedDriveRole::Writer);
+    let f = DriveFile {
+        drive_id: Some("sd_v".into()),
+        ..DriveFile::regular("f_rep", "Report.txt", "m1")
+    };
+    let mut guard = SharedDriveAclGuard::new(&[sd], AclSuppressionTracker::new());
+    let denied = guard.handle_reactive_403(
+        &f,
+        "Shared Drives/Board/Report.txt",
+        SharedDriveOperation::EditContent,
+        "403 insufficientFilePermissions",
+        1_700_000_000,
+    );
+    assert!(guard
+        .tracker()
+        .is_suppressed("f_rep", SharedDriveOperation::EditContent));
+
+    let saved = apply_readonly_preservation_on_disk(
+        tmp.path(),
+        &denied,
+        Some(b"local-draft"),
+        Some(b"remote-canonical"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        std::fs::read(tmp.path().join(&saved)).unwrap(),
+        b"local-draft"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("Shared Drives/Board/Report.txt")).unwrap(),
+        b"remote-canonical"
+    );
+
+    // Upgrade clears suppression.
+    assert!(guard
+        .tracker_mut()
+        .reconcile_with_fresh_capabilities("f_rep", FileCapabilities::full_access()));
+    assert!(!guard
+        .tracker()
+        .is_suppressed("f_rep", SharedDriveOperation::EditContent));
+}
+
+#[test]
+fn throttle_schedule_windows_midnight_and_utc_offset_unit() {
+    use gdrive_desktop_core::{
+        format_hhmm, parse_hhmm, utc_epoch_to_local_weekday_minute, ScheduleWindow,
+        ThrottleScheduleConfig, Weekday,
+    };
+
+    assert_eq!(parse_hhmm("09:30").unwrap(), 570);
+    assert_eq!(format_hhmm(570), "09:30");
+    assert_eq!(utc_epoch_to_local_weekday_minute(0, 0), (Weekday::Thu, 0));
+    assert_eq!(
+        utc_epoch_to_local_weekday_minute(0, -60),
+        (Weekday::Wed, 23 * 60)
+    );
+
+    let night = ScheduleWindow::from_hhmm(
+        "night",
+        [Weekday::Mon].into_iter().collect(),
+        "22:00",
+        "06:00",
+        Some(5_000_000),
+        None,
+    )
+    .unwrap();
+    assert!(night.matches(Weekday::Mon, 23 * 60));
+    assert!(night.matches(Weekday::Tue, 5 * 60));
+    assert!(!night.matches(Weekday::Tue, 6 * 60));
+
+    let preset = ThrottleScheduleConfig::daytime_workhours_preset(
+        Some(100_000),
+        Some(200_000),
+        None,
+        None,
+        60,
+    )
+    .unwrap();
+    // Monday 09:00 UTC == Monday 10:00 UTC+1 -> workday_peak!
+    let mon_0900_utc = 4 * 86_400 + 9 * 3_600;
+    let lim = preset.effective_limits_at(mon_0900_utc);
+    assert_eq!(lim.active_window.as_deref(), Some("workday_peak"));
+    assert_eq!(lim.upload_bps, Some(100_000));
+}
+
+#[test]
+fn throttle_persistent_pause_resume_and_timed_auto_resume_unit() {
+    use gdrive_desktop_core::{
+        ScheduledThrottler, SyncDb, ThrottleScheduleConfig, TransferDirection,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("t.db");
+    let mut db = SyncDb::open(&db_path).unwrap();
+
+    let t = ScheduledThrottler::new(ThrottleScheduleConfig::default()).unwrap();
+    let paused = t.pause_all(Some("on-flight".into()), 1000, Some(2000));
+    db.save_throttle_state(&paused).unwrap();
+
+    let t_before =
+        ScheduledThrottler::from_persisted(db.load_throttle_state().unwrap(), 1500).unwrap();
+    assert!(t_before
+        .reserve_at(TransferDirection::Upload, 100, 0, 1500)
+        .is_paused());
+
+    let t_after =
+        ScheduledThrottler::from_persisted(db.load_throttle_state().unwrap(), 2000).unwrap();
+    assert!(!t_after
+        .reserve_at(TransferDirection::Upload, 100, 0, 2000)
+        .is_paused());
+}
+
+#[test]
+fn metrics_prometheus_required_series_and_validator_unit() {
+    use gdrive_desktop_core::{
+        compute_cas_dedup_ratio, validate_prometheus_text_format, SyncMetricsRegistry,
+    };
+
+    assert_eq!(compute_cas_dedup_ratio(0, 0), 0.0);
+    assert!((compute_cas_dedup_ratio(1000, 250) - 0.75).abs() < 1e-9);
+
+    let reg = SyncMetricsRegistry::new();
+    reg.record_bytes_uploaded(65_536);
+    reg.record_conflict_resolved("keep-both");
+    reg.set_cas_bytes(10_000, 2_000);
+    reg.record_sync_error("timeout");
+
+    let text = reg.render_prometheus();
+    assert!(validate_prometheus_text_format(&text).unwrap() >= 14);
+    assert!(text.contains("gdrive_sync_bytes_uploaded_total 65536"));
+    assert!(text.contains("gdrive_sync_conflicts_resolved_total 1"));
+    assert!(text.contains("gdrive_cas_dedup_ratio 0.800000"));
+    assert!(text.contains("gdrive_sync_errors_total 1"));
+}

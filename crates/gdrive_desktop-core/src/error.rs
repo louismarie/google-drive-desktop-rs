@@ -104,6 +104,12 @@ pub enum GDriveError {
     #[error("invalid Drive v3 permission request: {0}")]
     InvalidPermission(String),
 
+    #[error("cryptographic vault error: {0}")]
+    Crypto(String),
+
+    #[error("bandwidth throttler paused: {0}")]
+    TransferPaused(String),
+
     #[error(
         "mass-delete safety circuit breaker tripped: {total_deletes}/{baseline_active} ({delete_percent_x100} bps) exceeds --max-delete-percent {max_delete_percent}% (pass --allow-mass-delete to confirm)"
     )]

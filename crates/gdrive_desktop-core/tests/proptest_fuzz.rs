@@ -2228,4 +2228,288 @@ proptest! {
             prop_assert!(!report.dehydrated_file_ids.contains(fid));
         }
     }
+
+    #[test]
+    fn prop_crypt_aead_roundtrip_and_single_bit_flip_always_rejected(
+        key in prop::array::uniform32(any::<u8>()),
+        nonce in prop::array::uniform12(any::<u8>()),
+        aad in prop::collection::vec(any::<u8>(), 0..64),
+        pt in prop::collection::vec(any::<u8>(), 0..512),
+        flip_pos in any::<usize>(),
+        flip_bit in 0u8..8u8,
+    ) {
+        use gdrive_desktop_core::{aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal};
+
+        let (ct, tag) = aead_chacha20_poly1305_seal(&key, &nonce, &aad, &pt).unwrap();
+        prop_assert_eq!(ct.len(), pt.len());
+        let opened = aead_chacha20_poly1305_open(&key, &nonce, &aad, &ct, &tag).unwrap();
+        prop_assert_eq!(opened, pt);
+
+        // Single-bit flip in tag ALWAYS fails authentication!
+        let mut bad_tag = tag;
+        bad_tag[flip_pos % 16] ^= 1u8 << flip_bit;
+        prop_assert!(aead_chacha20_poly1305_open(&key, &nonce, &aad, &ct, &bad_tag).is_err());
+
+        // Single-bit flip in non-empty ciphertext ALWAYS fails authentication!
+        if !ct.is_empty() {
+            let mut bad_ct = ct.clone();
+            let idx = flip_pos % bad_ct.len();
+            bad_ct[idx] ^= 1u8 << flip_bit;
+            prop_assert!(aead_chacha20_poly1305_open(&key, &nonce, &aad, &bad_ct, &tag).is_err());
+        }
+    }
+
+    #[test]
+    fn prop_crypt_filename_base32_and_hex_deterministic_and_tamper_proof(
+        name in "[a-zA-Z0-9 _.,()\\-]{1,48}",
+        use_hex in any::<bool>(),
+        flip_idx in any::<usize>(),
+    ) {
+        use gdrive_desktop_core::{
+            EncryptedVault, FilenameEncoding, VaultChunkingMode, VaultInitOptions,
+        };
+        use std::sync::OnceLock;
+
+        static VAULT_B32: OnceLock<EncryptedVault> = OnceLock::new();
+        static VAULT_HEX: OnceLock<EncryptedVault> = OnceLock::new();
+        let vault = if use_hex {
+            VAULT_HEX.get_or_init(|| {
+                let opts = VaultInitOptions {
+                    filename_encoding: FilenameEncoding::Hex,
+                    chunking_mode: VaultChunkingMode::Fixed,
+                    chunk_size_bytes: 256,
+                    kdf_iterations: 1_000,
+                    fastcdc_config: None,
+                    explicit_salt: Some([0x33u8; 32]),
+                    vault_id: Some("prop_hex".into()),
+                };
+                EncryptedVault::init_new("Vault", "prop-pass-hex", &opts).unwrap().0
+            })
+        } else {
+            VAULT_B32.get_or_init(|| {
+                let opts = VaultInitOptions {
+                    filename_encoding: FilenameEncoding::Base32,
+                    chunking_mode: VaultChunkingMode::Fixed,
+                    chunk_size_bytes: 256,
+                    kdf_iterations: 1_000,
+                    fastcdc_config: None,
+                    explicit_salt: Some([0x44u8; 32]),
+                    vault_id: Some("prop_b32".into()),
+                };
+                EncryptedVault::init_new("Vault", "prop-pass-b32", &opts).unwrap().0
+            })
+        };
+
+        prop_assume!(name != "." && name != "..");
+        let e1 = vault.encrypt_filename(&name).unwrap();
+        let e2 = vault.encrypt_filename(&name).unwrap();
+        prop_assert_eq!(&e1, &e2);
+        prop_assert!(e1.starts_with("gdv1_"));
+        prop_assert_eq!(vault.decrypt_filename(&e1).unwrap(), name);
+
+        // Mutating any payload char strictly rejects decryption.
+        let mut chars: Vec<char> = e1.chars().collect();
+        let pos = 5 + (flip_idx % (chars.len() - 5));
+        chars[pos] = if chars[pos] == 'a' { 'b' } else { 'a' };
+        let tampered: String = chars.into_iter().collect();
+        prop_assert!(vault.decrypt_filename(&tampered).is_err());
+    }
+
+    #[test]
+    fn prop_crypt_chunked_fastcdc_and_fixed_stream_roundtrip_and_truncation_rejected(
+        pt in prop::collection::vec(any::<u8>(), 0..3_000),
+        use_fastcdc in any::<bool>(),
+        cut_ratio in 0usize..100usize,
+    ) {
+        use gdrive_desktop_core::{
+            EncryptedVault, FastCdcConfig, FilenameEncoding, VaultChunkingMode, VaultInitOptions,
+        };
+        use std::sync::OnceLock;
+
+        static VAULT_CDC: OnceLock<EncryptedVault> = OnceLock::new();
+        static VAULT_FIX: OnceLock<EncryptedVault> = OnceLock::new();
+        let vault = if use_fastcdc {
+            VAULT_CDC.get_or_init(|| {
+                let opts = VaultInitOptions {
+                    filename_encoding: FilenameEncoding::Base32,
+                    chunking_mode: VaultChunkingMode::FastCdc,
+                    chunk_size_bytes: 256,
+                    kdf_iterations: 1_000,
+                    fastcdc_config: Some(FastCdcConfig {
+                        min_size: 128,
+                        avg_size: 512,
+                        max_size: 1024,
+                        normalization_level: 1,
+                    }),
+                    explicit_salt: Some([0x55u8; 32]),
+                    vault_id: Some("prop_cdc".into()),
+                };
+                EncryptedVault::init_new("Vault", "prop-cdc-pass", &opts).unwrap().0
+            })
+        } else {
+            VAULT_FIX.get_or_init(|| {
+                let opts = VaultInitOptions {
+                    filename_encoding: FilenameEncoding::Base32,
+                    chunking_mode: VaultChunkingMode::Fixed,
+                    chunk_size_bytes: 256,
+                    kdf_iterations: 1_000,
+                    fastcdc_config: None,
+                    explicit_salt: Some([0x66u8; 32]),
+                    vault_id: Some("prop_fix".into()),
+                };
+                EncryptedVault::init_new("Vault", "prop-fix-pass", &opts).unwrap().0
+            })
+        };
+
+        let (ct, _) = vault.encrypt_bytes(&pt).unwrap();
+        let (dec, _) = vault.decrypt_bytes(&ct).unwrap();
+        prop_assert_eq!(dec, pt);
+
+        // Any strict truncation of ciphertext MUST fail!
+        let cut_len = (ct.len() - 1) * cut_ratio / 100;
+        prop_assert!(vault.decrypt_bytes(&ct[..cut_len]).is_err());
+
+        // Appending a trailing byte MUST fail!
+        let mut extended = ct;
+        extended.push(0x42);
+        prop_assert!(vault.decrypt_bytes(&extended).is_err());
+    }
+
+    #[test]
+    fn prop_shared_drive_acl_role_hierarchy_monotonic_and_readonly_never_allows_mutations(
+        op_idx in 0usize..7usize,
+        role_idx in 0usize..5usize,
+    ) {
+        use gdrive_desktop_core::{
+            capability_allows_op, SharedDriveOperation, WorkspaceSharedDriveRole,
+        };
+
+        let ops = [
+            SharedDriveOperation::EditContent,
+            SharedDriveOperation::CreateChild,
+            SharedDriveOperation::Rename,
+            SharedDriveOperation::MoveWithinDrive,
+            SharedDriveOperation::MoveCrossDrive,
+            SharedDriveOperation::Trash,
+            SharedDriveOperation::PermanentDelete,
+        ];
+        let roles = WorkspaceSharedDriveRole::all();
+        let op = ops[op_idx];
+        let role = roles[role_idx];
+
+        // Viewer & Commenter MUST NEVER permit any mutation!
+        if role.is_read_only() {
+            prop_assert!(!capability_allows_op(role.capabilities(), op));
+        }
+        // Privilege monotonicity: if role[i] allows op, every role[j >= i] MUST allow op!
+        if capability_allows_op(role.capabilities(), op) {
+            for higher in &roles[role_idx..] {
+                prop_assert!(capability_allows_op(higher.capabilities(), op));
+            }
+        }
+        // Organizer MUST permit every mutation!
+        prop_assert!(capability_allows_op(
+            WorkspaceSharedDriveRole::Organizer.capabilities(),
+            op
+        ));
+    }
+
+    #[test]
+    fn prop_throttle_utc_clock_valid_and_window_limits_non_panicking(
+        epoch_secs in 0u64..4_000_000_000u64,
+        utc_offset in -720i16..=840i16,
+        daytime_bps in prop::option::of(1u64..10_000_000u64),
+        offpeak_bps in prop::option::of(1u64..100_000_000u64),
+    ) {
+        use gdrive_desktop_core::{utc_epoch_to_local_weekday_minute, ThrottleScheduleConfig};
+
+        let (_wd, minute) = utc_epoch_to_local_weekday_minute(epoch_secs, utc_offset);
+        prop_assert!(minute < 1_440);
+        let cfg = ThrottleScheduleConfig::daytime_workhours_preset(
+            daytime_bps,
+            daytime_bps,
+            offpeak_bps,
+            offpeak_bps,
+            utc_offset,
+        )
+        .unwrap();
+        let lim = cfg.effective_limits_at(epoch_secs);
+        prop_assert!(lim.minute_of_day < 1_440);
+        prop_assert!(lim.active_window.is_some());
+    }
+
+    #[test]
+    fn prop_throttle_token_bucket_monotonic_wait_and_pause_invariant(
+        rate_bps in 1_000u64..1_000_000u64,
+        req_small in 0u64..50_000u64,
+        req_extra in 0u64..50_000u64,
+        paused in any::<bool>(),
+    ) {
+        use gdrive_desktop_core::{
+            ScheduledThrottler, ThrottleScheduleConfig, TransferDirection,
+        };
+
+        let cfg = ThrottleScheduleConfig {
+            default_upload_bps: Some(rate_bps),
+            default_download_bps: Some(rate_bps),
+            ..ThrottleScheduleConfig::default()
+        };
+        let t1 = ScheduledThrottler::new(cfg.clone()).unwrap();
+        let t2 = ScheduledThrottler::new(cfg).unwrap();
+        if paused {
+            t1.pause_all(Some("prop".into()), 1000, None);
+            prop_assert!(t1.reserve_at(TransferDirection::Upload, req_small, 0, 1000).is_paused());
+            prop_assert!(t1.reserve_at(TransferDirection::Download, req_small, 0, 1000).is_paused());
+        } else {
+            let w_small = t1
+                .reserve_at(TransferDirection::Upload, req_small, 0, 1000)
+                .wait_duration()
+                .unwrap();
+            let w_large = t2
+                .reserve_at(TransferDirection::Upload, req_small + req_extra, 0, 1000)
+                .wait_duration()
+                .unwrap();
+            prop_assert!(w_large >= w_small);
+        }
+    }
+
+    #[test]
+    fn prop_metrics_prometheus_exposition_always_valid_and_dedup_ratio_bounded(
+        uploaded in any::<u64>(),
+        downloaded in any::<u64>(),
+        conflicts in any::<u64>(),
+        logical in any::<u64>(),
+        physical in any::<u64>(),
+        errors in any::<u64>(),
+        label_str in "[a-zA-Z0-9_\"\\\\\n :/-]{1,24}",
+    ) {
+        use gdrive_desktop_core::{
+            compute_cas_dedup_ratio, render_sync_prometheus_metrics,
+            validate_prometheus_text_format, SyncTelemetryState,
+        };
+
+        let ratio = compute_cas_dedup_ratio(logical, physical);
+        prop_assert!(ratio.is_finite() && (0.0..=1.0).contains(&ratio));
+
+        let mut st = SyncTelemetryState {
+            bytes_uploaded_total: uploaded,
+            bytes_downloaded_total: downloaded,
+            conflicts_resolved_total: conflicts,
+            sync_errors_total: errors,
+            cas_logical_bytes: logical,
+            cas_physical_bytes: physical,
+            ..SyncTelemetryState::default()
+        };
+        st.sync_errors_by_kind.insert(label_str.clone(), 1);
+        st.conflicts_resolved_by_strategy.insert(label_str, 1);
+
+        let prom1 = render_sync_prometheus_metrics(&st);
+        let prom2 = render_sync_prometheus_metrics(&st);
+        prop_assert_eq!(&prom1, &prom2);
+        prop_assert!(validate_prometheus_text_format(&prom1).is_ok());
+        prop_assert!(prom1.contains("gdrive_sync_bytes_uploaded_total"));
+        prop_assert!(prom1.contains("gdrive_sync_conflicts_resolved_total"));
+        prop_assert!(prom1.contains("gdrive_cas_dedup_ratio"));
+        prop_assert!(prom1.contains("gdrive_sync_errors_total"));
+    }
 }
