@@ -2512,4 +2512,252 @@ proptest! {
         prop_assert!(prom1.contains("gdrive_cas_dedup_ratio"));
         prop_assert!(prom1.contains("gdrive_sync_errors_total"));
     }
+
+    // ========================================================================
+    // Pass 11 Proptest Suites: Authenticated LAN Sync & Hash-Chained Audit Log
+    // ========================================================================
+
+    #[test]
+    fn prop_lan_frame_codec_roundtrip_and_arbitrary_bytes_no_panic(
+        ft_idx in 0usize..12usize,
+        payload in prop::collection::vec(any::<u8>(), 0..512),
+        garbage in prop::collection::vec(any::<u8>(), 0..64),
+    ) {
+        use gdrive_desktop_core::{encode_lan_frame, read_lan_frame, LanFrameType};
+
+        let types = [
+            LanFrameType::ClientHello,
+            LanFrameType::ServerChallenge,
+            LanFrameType::ClientAuth,
+            LanFrameType::AuthOk,
+            LanFrameType::ListManifestsReq,
+            LanFrameType::ListManifestsResp,
+            LanFrameType::HaveWantReq,
+            LanFrameType::HaveWantSummary,
+            LanFrameType::ChunkData,
+            LanFrameType::TransferComplete,
+            LanFrameType::Bye,
+            LanFrameType::Error,
+        ];
+        let ft = types[ft_idx];
+        let wire = encode_lan_frame(ft, &payload).unwrap();
+        let mut cur = std::io::Cursor::new(wire);
+        let (dec_ft, dec_payload) = read_lan_frame(&mut cur).unwrap();
+        prop_assert_eq!(dec_ft, ft);
+        prop_assert_eq!(dec_payload, payload);
+
+        // Arbitrary malformed wire bytes must never panic.
+        let mut gcur = std::io::Cursor::new(garbage);
+        let _ = read_lan_frame(&mut gcur);
+    }
+
+    #[test]
+    fn prop_lan_hmac_domain_separation_and_key_sensitivity(
+        ws_a in "[a-z0-9_-]{1,16}",
+        ws_b in "[a-z0-9_-]{1,16}",
+        psk_a in "[a-zA-Z0-9!@#$%^&*]{1,24}",
+        psk_b in "[a-zA-Z0-9!@#$%^&*]{1,24}",
+        client_nonce in prop::array::uniform32(any::<u8>()),
+        server_nonce in prop::array::uniform32(any::<u8>()),
+        flip_idx in 0usize..32usize,
+    ) {
+        use gdrive_desktop_core::{
+            compute_client_response_mac, compute_server_challenge_mac, derive_workspace_auth_key,
+        };
+
+        let key_a = derive_workspace_auth_key(&ws_a, &psk_a);
+        let key_b = derive_workspace_auth_key(&ws_b, &psk_b);
+        if ws_a != ws_b || psk_a != psk_b {
+            prop_assert_ne!(key_a, key_b);
+        } else {
+            prop_assert_eq!(key_a, key_b);
+        }
+
+        // Server and client auth tags are strictly domain-separated (anti-reflection).
+        let smac = compute_server_challenge_mac(&key_a, &ws_a, "srv", "cli", &client_nonce, &server_nonce);
+        let cmac = compute_client_response_mac(&key_a, &ws_a, "cli", "srv", &server_nonce, &client_nonce);
+        prop_assert_ne!(smac, cmac);
+
+        // Flipping 1 bit in server_nonce changes client response MAC.
+        let mut bad_sn = server_nonce;
+        bad_sn[flip_idx] ^= 0x01;
+        let cmac_bad = compute_client_response_mac(&key_a, &ws_a, "cli", "srv", &bad_sn, &client_nonce);
+        prop_assert_ne!(cmac, cmac_bad);
+    }
+
+    #[test]
+    fn prop_cdc_verified_chunk_rejects_any_1bit_flip_and_bad_digest(
+        chunk in prop::collection::vec(any::<u8>(), 1..1024),
+        flip_pos_raw in any::<usize>(),
+        flip_bit in 0u8..8u8,
+        bad_digest in "[a-zA-Z0-9./\\\\_-]{1,70}",
+    ) {
+        use gdrive_desktop_core::{
+            is_valid_sha256_hex, sha256_hex, CdcChunkStore, FastCdcConfig, GDriveError,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let mut store = CdcChunkStore::open(tmp.path(), FastCdcConfig::compact()).unwrap();
+        let digest = sha256_hex(&chunk);
+        prop_assert!(is_valid_sha256_hex(&digest));
+
+        // Corrupt chunk (1-bit flip) MUST be rejected before touching CAS.
+        let mut corrupt = chunk.clone();
+        let pos = flip_pos_raw % corrupt.len();
+        corrupt[pos] ^= 1u8 << flip_bit;
+        let err = store.put_verified_chunk(&digest, &corrupt).unwrap_err();
+        let is_checksum_mismatch = matches!(err, GDriveError::ChecksumMismatch { .. });
+        prop_assert!(is_checksum_mismatch, "expected ChecksumMismatch, got {err:?}");
+        prop_assert!(!store.has_chunk(&digest));
+
+        // Exact chunk accepted and deduplicated on second put.
+        prop_assert_eq!(store.put_verified_chunk(&digest, &chunk).unwrap(), true);
+        prop_assert_eq!(store.put_verified_chunk(&digest, &chunk).unwrap(), false);
+        let read_back = store.read_verified_chunk(&digest).unwrap();
+        prop_assert_eq!(read_back.as_deref(), Some(chunk.as_slice()));
+
+        // Non-canonical digest rejected as PathTraversal.
+        if !is_valid_sha256_hex(&bad_digest) {
+            let bad_res = store.put_verified_chunk(&bad_digest, &chunk);
+            let is_traversal = matches!(bad_res, Err(GDriveError::PathTraversal { .. }));
+            prop_assert!(is_traversal, "expected PathTraversal for {bad_digest:?}, got {bad_res:?}");
+        }
+    }
+
+    #[test]
+    fn prop_audit_iso8601_utc_bijective_roundtrip(
+        // Years 1970..=2500 UTC seconds.
+        epoch_secs in 0i64..=16_725_225_600i64,
+    ) {
+        use gdrive_desktop_core::{format_utc_iso8601, parse_utc_iso8601};
+
+        let formatted = format_utc_iso8601(epoch_secs);
+        prop_assert!(formatted.ends_with('Z'));
+        let parsed = parse_utc_iso8601(&formatted).unwrap();
+        prop_assert_eq!(parsed, epoch_secs);
+    }
+
+    #[test]
+    fn prop_audit_chain_any_mutation_deletion_or_swap_detected(
+        specs in prop::collection::vec(
+            (
+                0usize..10usize,
+                "[a-z0-9@._-]{1,16}",
+                "[a-zA-Z0-9/._-]{1,24}",
+                "[0-9a-f]{8,16}",
+                "[a-zA-Z0-9 _:-]{0,20}",
+                0i64..=2_000_000_000i64,
+            ),
+            2..=10,
+        ),
+        target_idx_raw in any::<usize>(),
+        tamper_mode in 0u8..5u8,
+    ) {
+        use gdrive_desktop_core::{
+            compute_audit_entry_hash, format_utc_iso8601, verify_raw_audit_rows, AuditAction,
+            RawComplianceAuditRow, AUDIT_GENESIS_PREV_HASH,
+        };
+
+        let actions = AuditAction::all();
+        let mut rows = Vec::with_capacity(specs.len());
+        let mut prev_hash = AUDIT_GENESIS_PREV_HASH.to_string();
+
+        for (i, (act_idx, actor, path, chash, detail, ts)) in specs.into_iter().enumerate() {
+            let seq = (i + 1) as u64;
+            let action = actions[act_idx].as_str().to_string();
+            let timestamp = format_utc_iso8601(ts);
+            let entry_hash = compute_audit_entry_hash(
+                &prev_hash, seq, &timestamp, &actor, &action, &path, &chash, &detail,
+            );
+            rows.push(RawComplianceAuditRow {
+                seq: seq as i64,
+                timestamp,
+                timestamp_epoch_secs: ts,
+                actor,
+                action,
+                path,
+                content_hash: chash,
+                detail,
+                prev_hash: prev_hash.clone(),
+                entry_hash: entry_hash.clone(),
+            });
+            prev_hash = entry_hash;
+        }
+
+        // Untampered chain MUST verify 100% valid.
+        let clean = verify_raw_audit_rows(&rows, None);
+        prop_assert!(clean.valid, "clean chain failed: {:?}", clean.violations);
+
+        let idx = target_idx_raw % rows.len();
+        let mut tampered = rows.clone();
+        match tamper_mode {
+            0 => {
+                // Modify path on any row.
+                tampered[idx].path.push_str("_tampered");
+            }
+            1 => {
+                // Modify actor on any row.
+                tampered[idx].actor.push('!');
+            }
+            2 => {
+                // Delete a non-tail row (or first row) -> MUST fail without anchor.
+                let del_idx = if rows.len() > 1 && idx == rows.len() - 1 {
+                    0
+                } else {
+                    idx
+                };
+                tampered.remove(del_idx);
+            }
+            3 => {
+                // Swap two rows (reordering attack).
+                let other = (idx + 1) % tampered.len();
+                tampered.swap(idx, other);
+            }
+            _ => {
+                // Modify content_hash on any row.
+                tampered[idx].content_hash.push('f');
+            }
+        }
+        let report = verify_raw_audit_rows(&tampered, None);
+        prop_assert!(
+            !report.valid && !report.violations.is_empty(),
+            "tamper mode {tamper_mode} at idx {idx} was NOT detected!"
+        );
+    }
+
+    #[test]
+    fn prop_audit_csv_export_always_formula_injection_safe(
+        raw_actor in "[=+\\-@\\t\\r\\n ,\"a-zA-Z0-9()/:|']{0,32}",
+        raw_path in "[=+\\-@\\t\\r\\n ,\"a-zA-Z0-9()/:|']{0,32}",
+        raw_detail in "[=+\\-@\\t\\r\\n ,\"a-zA-Z0-9()/:|']{0,32}",
+    ) {
+        use gdrive_desktop_core::{
+            export_audit_entries, is_rendered_csv_cell_formula_safe, sanitize_csv_formula_cell,
+            AuditAction, AuditExportFormat, ComplianceAuditEntry, AUDIT_GENESIS_PREV_HASH,
+        };
+
+        for cell in [&raw_actor, &raw_path, &raw_detail] {
+            let rendered = sanitize_csv_formula_cell(cell);
+            prop_assert!(
+                is_rendered_csv_cell_formula_safe(&rendered),
+                "formula-unsafe CSV rendering for {cell:?}: {rendered:?}"
+            );
+        }
+
+        let entry = ComplianceAuditEntry {
+            seq: 1,
+            timestamp: "2026-12-10T10:00:00Z".into(),
+            timestamp_epoch_secs: 1_796_896_800,
+            actor: raw_actor,
+            action: AuditAction::Upload,
+            path: raw_path,
+            content_hash: "deadbeef".into(),
+            detail: raw_detail,
+            prev_hash: AUDIT_GENESIS_PREV_HASH.into(),
+            entry_hash: "cafebabe".into(),
+        };
+        let csv = export_audit_entries(&[entry], AuditExportFormat::Csv).unwrap();
+        prop_assert!(csv.starts_with("seq,timestamp,actor,action,path,content_hash,detail,prev_hash,entry_hash\n"));
+    }
 }

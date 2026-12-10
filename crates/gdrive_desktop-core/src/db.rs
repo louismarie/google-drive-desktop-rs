@@ -1,3 +1,10 @@
+use crate::audit_log::{
+    append_compliance_audit_batch_conn, append_compliance_audit_conn, current_chain_anchor_conn,
+    ensure_compliance_audit_schema, export_audit_entries, query_compliance_audit_conn,
+    verify_compliance_audit_chain_conn, AuditAction, AuditChainAnchor,
+    AuditChainVerificationReport, AuditExportFormat, AuditQueryFilter, ComplianceAuditEntry,
+    ComplianceAuditInput,
+};
 use crate::auth::redact_auth_patterns;
 use crate::error::GDriveError;
 use crate::metrics::SyncTelemetryState;
@@ -583,6 +590,8 @@ impl SyncDb {
              SELECT parent_id, file_id FROM items WHERE parent_id IS NOT NULL",
             [],
         )?;
+        // Ensure tamper-evident hash-chained compliance audit table & append-only triggers exist.
+        ensure_compliance_audit_schema(&self.conn)?;
         Ok(())
     }
 
@@ -889,6 +898,66 @@ impl SyncDb {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Appends a tamper-evident hash-chained compliance audit entry into `compliance_audit_log`.
+    pub fn append_compliance_audit(
+        &mut self,
+        input: &ComplianceAuditInput,
+    ) -> Result<ComplianceAuditEntry, GDriveError> {
+        append_compliance_audit_conn(&mut self.conn, input)
+    }
+
+    /// Convenience helper to record one security-relevant compliance audit event using current UTC time.
+    pub fn record_compliance_event(
+        &mut self,
+        actor: &str,
+        action: AuditAction,
+        path: &str,
+        content_hash: &str,
+        detail: &str,
+    ) -> Result<ComplianceAuditEntry, GDriveError> {
+        let input = ComplianceAuditInput::new(actor, action, path, content_hash, detail);
+        self.append_compliance_audit(&input)
+    }
+
+    /// Atomically appends a batch of hash-chained compliance audit entries inside one transaction.
+    pub fn append_compliance_audit_batch(
+        &mut self,
+        inputs: &[ComplianceAuditInput],
+    ) -> Result<Vec<ComplianceAuditEntry>, GDriveError> {
+        append_compliance_audit_batch_conn(&mut self.conn, inputs)
+    }
+
+    /// Queries filtered hash-chained compliance audit entries in deterministic `seq ASC` order.
+    pub fn query_compliance_audit(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<Vec<ComplianceAuditEntry>, GDriveError> {
+        query_compliance_audit_conn(&self.conn, filter)
+    }
+
+    /// Exports filtered compliance audit entries as `json`, `jsonl`, or formula-injection-safe `csv`.
+    pub fn export_compliance_audit(
+        &self,
+        filter: &AuditQueryFilter,
+        format: AuditExportFormat,
+    ) -> Result<String, GDriveError> {
+        let entries = self.query_compliance_audit(filter)?;
+        export_audit_entries(&entries, format)
+    }
+
+    /// Verifies cryptographic continuity of the entire `compliance_audit_log` hash chain.
+    pub fn verify_compliance_audit_chain(
+        &self,
+        expected_anchor: Option<&AuditChainAnchor>,
+    ) -> Result<AuditChainVerificationReport, GDriveError> {
+        verify_compliance_audit_chain_conn(&self.conn, expected_anchor)
+    }
+
+    /// Returns the current compliance audit chain head anchor `(seq, head_hash)`.
+    pub fn compliance_audit_head_anchor(&self) -> Result<AuditChainAnchor, GDriveError> {
+        current_chain_anchor_conn(&self.conn)
     }
 
     /// Inserts or updates a single Drive item record by `file_id`.

@@ -3,17 +3,20 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
     collect_all_accounts_status, collect_sync_status, collect_sync_telemetry, load_accounts_toml,
-    md5_hex, migrate_sync_mode, plan_sync_v3, render_full_prometheus_metrics, run_doctor,
-    run_scrub, safe_walk_disk_entries, semantic_merge_3way, sync_all_accounts, vault_init,
-    vault_verify, CasStore, ChangeListPage, ConflictFallbackPolicy, ConflictResolutionStrategy,
-    CsvMergeConfig, DiskSyncClient, DriveFile, DriveHttpClient, DriveHttpConfig, DriveTree,
-    FilenameEncoding, MaterializedTree, MergeFormat, MergeOutcome, MetricsCounters,
-    MetricsHttpServer, MigrateModeOptions, PermissionGrantRequest, PermissionRole, PermissionType,
-    RootMode, ScheduledThrottler, ScrubOptions, SemanticMergeConfig, SharedDrive,
+    md5_hex, migrate_sync_mode, plan_sync_v3, render_full_prometheus_metrics, resolve_lan_cas_dir,
+    run_doctor, run_scrub, safe_walk_disk_entries, semantic_merge_3way, sync_all_accounts,
+    vault_init, vault_verify, AuditAction, AuditChainAnchor, AuditExportFormat, AuditQueryFilter,
+    CasStore, CdcChunkStore, ChangeListPage, ComplianceAuditLog, ConflictFallbackPolicy,
+    ConflictResolutionStrategy, CsvMergeConfig, DiskSyncClient, DriveFile, DriveHttpClient,
+    DriveHttpConfig, DriveTree, FastCdcConfig, FilenameEncoding, LanPeerConfig,
+    LanPullAuditContext, LanSyncClient, LanSyncServer, MaterializedTree, MergeFormat, MergeOutcome,
+    MetricsCounters, MetricsHttpServer, MigrateModeOptions, PermissionGrantRequest, PermissionRole,
+    PermissionType, RootMode, ScheduledThrottler, ScrubOptions, SemanticMergeConfig, SharedDrive,
     ShortcutResolution, StatusAllOptions, SyncAction, SyncAllOptions, SyncDb, SyncMode, SyncPlan,
     SyncPlanConfig, SyncSnapshot, ThrottleScheduleConfig, TransferDirection, TreeConfig,
     VaultChunkingMode, VaultInitOptions, WatchConfig, WatchDaemon, WorkspacePolicy, CAS_DIR_NAME,
-    DEFAULT_VAULT_CHUNK_SIZE, DEFAULT_VAULT_KDF_ITERATIONS, MIME_OCTET_STREAM,
+    DEFAULT_LAN_TIMEOUT_SECS, DEFAULT_VAULT_CHUNK_SIZE, DEFAULT_VAULT_KDF_ITERATIONS,
+    MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -521,6 +524,138 @@ enum Command {
     Throttle {
         #[command(subcommand)]
         action: ThrottleCommand,
+    },
+    /// Serve local FastCDC CAS chunks over authenticated LAN peer-to-peer TCP (HMAC-SHA256 challenge-response)
+    LanServe {
+        /// Local sync root directory (CAS defaults to `<local>/.gdrive-cas`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Explicit CAS directory override containing `cdc/` chunks
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+        /// TCP address to bind (e.g. `127.0.0.1:9442` or `0.0.0.0:9442`)
+        #[arg(long, default_value = "127.0.0.1:9442")]
+        listen: String,
+        /// Shared workspace identifier bound into the HMAC-SHA256 handshake
+        #[arg(long, default_value = "default")]
+        workspace_id: String,
+        /// Unique peer identifier advertised to authenticated peers
+        #[arg(long, default_value = "lan-server")]
+        peer_id: String,
+        /// Workspace pre-shared key (or supply via `--psk-env`)
+        #[arg(long)]
+        psk: Option<String>,
+        /// Environment variable containing the workspace pre-shared key
+        #[arg(long)]
+        psk_env: Option<String>,
+        /// Optional maximum accepted peer connections before graceful exit
+        #[arg(long)]
+        max_requests: Option<usize>,
+        /// Per-socket read/write timeout in seconds
+        #[arg(long, default_value_t = DEFAULT_LAN_TIMEOUT_SECS)]
+        timeout_secs: u64,
+        /// Emit machine-readable JSON output on exit
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull missing FastCDC blocks from an authenticated LAN peer over TCP (0 Drive WAN bytes downloaded)
+    LanPull {
+        /// Serving LAN peer socket address (e.g. `127.0.0.1:9442`)
+        #[arg(long)]
+        peer: String,
+        /// Drive fileId whose FastCDC manifest and missing chunks to pull
+        #[arg(long)]
+        file_id: String,
+        /// Local sync root directory (CAS defaults to `<local>/.gdrive-cas`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Explicit CAS directory override
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+        /// Optional SQLite WAL sync database path to record a tamper-evident `lan_peer_pull` audit entry
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional output path to write the SHA-256 verified reconstructed file
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Shared workspace identifier bound into the HMAC-SHA256 handshake
+        #[arg(long, default_value = "default")]
+        workspace_id: String,
+        /// Local peer identifier
+        #[arg(long, default_value = "lan-client")]
+        peer_id: String,
+        /// Workspace pre-shared key (or supply via `--psk-env`)
+        #[arg(long)]
+        psk: Option<String>,
+        /// Environment variable containing the workspace pre-shared key
+        #[arg(long)]
+        psk_env: Option<String>,
+        /// Per-socket read/write timeout in seconds
+        #[arg(long, default_value_t = DEFAULT_LAN_TIMEOUT_SECS)]
+        timeout_secs: u64,
+        /// Actor identity recorded in the compliance audit log
+        #[arg(long, default_value = "lan-pull")]
+        actor: String,
+        /// Force recording `lan_peer_pull` into the compliance audit log (creating the DB if needed)
+        #[arg(long)]
+        record_audit: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query and export the tamper-evident hash-chained SQLite compliance audit log
+    AuditLog {
+        /// Local sync root directory (defaults DB to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Explicit SQLite WAL sync/audit database path
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Inclusive lower-bound timestamp filter (ISO-8601 UTC, `YYYY-MM-DD`, or Unix epoch seconds)
+        #[arg(long)]
+        since: Option<String>,
+        /// Optional inclusive upper-bound timestamp filter
+        #[arg(long)]
+        until: Option<String>,
+        /// Filter by security-relevant action (repeatable or comma-separated: upload, download, delete, trash, semantic_merge, conflict_copy, acl_denied, mass_delete_tripped, vault_encrypt, lan_peer_pull)
+        #[arg(long = "action")]
+        actions: Vec<String>,
+        /// Optional exact actor filter
+        #[arg(long)]
+        actor: Option<String>,
+        /// Optional path prefix filter
+        #[arg(long)]
+        path_prefix: Option<String>,
+        /// Optional maximum number of rows to return
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Structured export format (`json`, `jsonl`, or formula-injection-safe `csv`)
+        #[arg(long)]
+        export: Option<String>,
+        /// Optional output file path for exported audit log
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit machine-readable JSON output (when `--export` is omitted)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cryptographically verify continuity of the hash-chained compliance audit log and detect ANY tampering, reordering, or deleted rows
+    VerifyChain {
+        /// Local sync root directory (defaults DB to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Explicit SQLite WAL sync/audit database path
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional external anchor sequence number to detect tail truncation
+        #[arg(long)]
+        expected_head_seq: Option<u64>,
+        /// Optional external anchor SHA-256 head hash (used with `--expected-head-seq`)
+        #[arg(long)]
+        expected_head_hash: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1219,9 +1354,101 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             json,
         ),
         Some(Command::Throttle { action }) => cmd_throttle(action),
+        Some(Command::LanServe {
+            local,
+            cas_dir,
+            listen,
+            workspace_id,
+            peer_id,
+            psk,
+            psk_env,
+            max_requests,
+            timeout_secs,
+            json,
+        }) => cmd_lan_serve(
+            local.as_deref(),
+            cas_dir.as_deref(),
+            &listen,
+            &workspace_id,
+            &peer_id,
+            psk,
+            psk_env,
+            max_requests,
+            timeout_secs,
+            json,
+        ),
+        Some(Command::LanPull {
+            peer,
+            file_id,
+            local,
+            cas_dir,
+            db,
+            out,
+            workspace_id,
+            peer_id,
+            psk,
+            psk_env,
+            timeout_secs,
+            actor,
+            record_audit,
+            json,
+        }) => cmd_lan_pull(
+            &peer,
+            &file_id,
+            local.as_deref(),
+            cas_dir.as_deref(),
+            db.as_deref(),
+            out.as_deref(),
+            &workspace_id,
+            &peer_id,
+            psk,
+            psk_env,
+            timeout_secs,
+            &actor,
+            record_audit,
+            json,
+        ),
+        Some(Command::AuditLog {
+            local,
+            db,
+            since,
+            until,
+            actions,
+            actor,
+            path_prefix,
+            limit,
+            export,
+            out,
+            json,
+        }) => cmd_audit_log(
+            local.as_deref(),
+            db.as_deref(),
+            since,
+            until,
+            actions,
+            actor,
+            path_prefix,
+            limit,
+            export,
+            out.as_deref(),
+            json,
+        ),
+        Some(Command::VerifyChain {
+            local,
+            db,
+            expected_head_seq,
+            expected_head_hash,
+            json,
+        }) => cmd_verify_chain(
+            local.as_deref(),
+            db.as_deref(),
+            expected_head_seq,
+            expected_head_hash,
+            json,
+        ),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `vault-init`, `vault-verify`, `throttle`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `sync-all`, `migrate-mode`, `merge`, `vault-init`, `vault-verify`, `throttle`, `lan-serve`, `lan-pull`, `audit-log`, `verify-chain`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -3129,4 +3356,301 @@ fn cmd_throttle(action: ThrottleCommand) -> Result<(), Box<dyn std::error::Error
             Ok(())
         }
     }
+}
+
+fn resolve_lan_psk(
+    psk: Option<String>,
+    psk_env: Option<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(val) = psk {
+        if val.is_empty() {
+            return Err("--psk must not be empty".into());
+        }
+        return Ok(val);
+    }
+    if let Some(env_name) = psk_env {
+        let val = std::env::var(&env_name)
+            .map_err(|_| format!("environment variable {env_name:?} is not set"))?;
+        if val.is_empty() {
+            return Err(format!("environment variable {env_name:?} is empty").into());
+        }
+        return Ok(val);
+    }
+    Err("must supply --psk or --psk-env for authenticated LAN peer sync".into())
+}
+
+fn resolve_db_from_args(
+    local: Option<&Path>,
+    db: Option<&Path>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(p) = db {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(root) = local {
+        return Ok(root.join(".gdrive-sync.db"));
+    }
+    Err("must supply either --db <PATH> or --local <DIR>".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_lan_serve(
+    local: Option<&Path>,
+    cas_dir: Option<&Path>,
+    listen: &str,
+    workspace_id: &str,
+    peer_id: &str,
+    psk: Option<String>,
+    psk_env: Option<String>,
+    max_requests: Option<usize>,
+    timeout_secs: u64,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let secret = resolve_lan_psk(psk, psk_env)?;
+    let cas_root = match (local, cas_dir) {
+        (_, Some(explicit)) => explicit.to_path_buf(),
+        (Some(root), None) => resolve_lan_cas_dir(root, None),
+        (None, None) => return Err("lan-serve requires --local <DIR> or --cas-dir <DIR>".into()),
+    };
+    let config = LanPeerConfig {
+        peer_id: peer_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        psk: secret,
+        bind_addr: listen.to_string(),
+        timeout_secs,
+        max_connections: max_requests,
+        inject_corrupt_chunk: None,
+        inject_wrong_server_psk: None,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (bound_addr, stats) =
+        LanSyncServer::serve_blocking(&cas_root, FastCdcConfig::default(), config, stop)?;
+    if json_out {
+        let out = serde_json::json!({
+            "bound_addr": bound_addr.to_string(),
+            "peer_id": peer_id,
+            "workspace_id": workspace_id,
+            "stats": stats,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "LanServeFinished (addr={}, connections={}, auth_ok={}, auth_fail={}, chunks_served={}, bytes_served={})",
+            bound_addr,
+            stats.connections_accepted,
+            stats.auth_successes,
+            stats.auth_failures,
+            stats.chunks_served,
+            stats.bytes_served
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_lan_pull(
+    peer: &str,
+    file_id: &str,
+    local: Option<&Path>,
+    cas_dir: Option<&Path>,
+    db_path: Option<&Path>,
+    out_path: Option<&Path>,
+    workspace_id: &str,
+    peer_id: &str,
+    psk: Option<String>,
+    psk_env: Option<String>,
+    timeout_secs: u64,
+    actor: &str,
+    record_audit: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let secret = resolve_lan_psk(psk, psk_env)?;
+    let peer_addr: std::net::SocketAddr = peer
+        .parse()
+        .map_err(|e| format!("invalid --peer socket address {peer:?}: {e}"))?;
+    let cas_root = match (local, cas_dir) {
+        (_, Some(explicit)) => explicit.to_path_buf(),
+        (Some(root), None) => resolve_lan_cas_dir(root, None),
+        (None, None) => return Err("lan-pull requires --local <DIR> or --cas-dir <DIR>".into()),
+    };
+
+    let mut local_store = CdcChunkStore::open(&cas_root, FastCdcConfig::default())?;
+    let client = LanSyncClient::new(peer_id, workspace_id, secret, timeout_secs)?;
+
+    let resolved_db = db_path
+        .map(Path::to_path_buf)
+        .or_else(|| local.map(|root| root.join(".gdrive-sync.db")));
+    let should_audit = record_audit || resolved_db.as_ref().is_some_and(|p| p.exists());
+
+    let report = if should_audit {
+        if let Some(ref db_file) = resolved_db {
+            let mut db = SyncDb::open(db_file)?;
+            let logical_path = out_path
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| file_id.to_string());
+            let audit_ctx = LanPullAuditContext {
+                actor,
+                logical_path: &logical_path,
+            };
+            let res = client.pull_file_by_id_audited(
+                peer_addr,
+                &mut local_store,
+                &mut db,
+                file_id,
+                &audit_ctx,
+                out_path,
+            )?;
+            res.report
+        } else {
+            let (rep, _) =
+                client.pull_file_by_id(peer_addr, &mut local_store, file_id, out_path)?;
+            rep
+        }
+    } else {
+        let (rep, _) = client.pull_file_by_id(peer_addr, &mut local_store, file_id, out_path)?;
+        rep
+    };
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "LanPull (file_id={}, peer={}, reconstructed={}, chunks={}/{}, local_have={}, lan_pulled={}, lan_bytes={}, drive_api_bytes={}, wan_offload={:.2}%)",
+            report.file_id,
+            report.peer_addr,
+            report.fully_reconstructed,
+            report.local_have_chunks + report.lan_pulled_chunks,
+            report.unique_chunks,
+            report.local_have_chunks,
+            report.lan_pulled_chunks,
+            report.lan_bytes_received,
+            report.drive_api_bytes_downloaded,
+            report.wan_offload_bps as f64 / 100.0
+        );
+    }
+    if !report.fully_reconstructed {
+        return Err(format!(
+            "LAN peer {} missing {} chunk(s) for file_id {:?}",
+            report.peer_addr, report.missing_on_peer_chunks, report.file_id
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_audit_log(
+    local: Option<&Path>,
+    db_path: Option<&Path>,
+    since: Option<String>,
+    until: Option<String>,
+    raw_actions: Vec<String>,
+    actor: Option<String>,
+    path_prefix: Option<String>,
+    limit: Option<usize>,
+    export: Option<String>,
+    out_path: Option<&Path>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = resolve_db_from_args(local, db_path)?;
+    let mut parsed_actions = Vec::new();
+    for raw in raw_actions {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                parsed_actions.push(AuditAction::parse(trimmed)?);
+            }
+        }
+    }
+
+    let filter = AuditQueryFilter {
+        since,
+        until,
+        actions: parsed_actions,
+        actor,
+        path_prefix,
+        limit,
+    };
+
+    let log = ComplianceAuditLog::open(&resolved_db)?;
+    let rendered = if let Some(fmt_raw) = export {
+        let fmt = AuditExportFormat::parse(&fmt_raw)?;
+        log.export(&filter, fmt)?
+    } else if json_out {
+        log.export(&filter, AuditExportFormat::Json)?
+    } else {
+        let entries = log.query(&filter)?;
+        let mut lines = Vec::with_capacity(entries.len());
+        for e in &entries {
+            lines.push(format!(
+                "#{} [{}] {} {} {} hash={} entry={}",
+                e.seq,
+                e.timestamp,
+                e.actor,
+                e.action,
+                e.path,
+                e.content_hash,
+                e.entry_hash.get(..16).unwrap_or(&e.entry_hash)
+            ));
+        }
+        lines.join("\n")
+    };
+
+    if let Some(out) = out_path {
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out, rendered.as_bytes())?;
+    } else if !rendered.is_empty() {
+        if rendered.ends_with('\n') {
+            print!("{rendered}");
+        } else {
+            println!("{rendered}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_verify_chain(
+    local: Option<&Path>,
+    db_path: Option<&Path>,
+    expected_head_seq: Option<u64>,
+    expected_head_hash: Option<String>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = resolve_db_from_args(local, db_path)?;
+    let anchor = match (expected_head_seq, expected_head_hash) {
+        (Some(seq), Some(head_hash)) => Some(AuditChainAnchor { seq, head_hash }),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "must provide both --expected-head-seq and --expected-head-hash together".into(),
+            );
+        }
+    };
+
+    let log = ComplianceAuditLog::open(&resolved_db)?;
+    let report = log.verify_chain(anchor.as_ref())?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "VerifyChain (valid={}, entries={}, first_seq={:?}, last_seq={:?}, head_hash={}, violations={})",
+            report.valid,
+            report.total_entries,
+            report.first_seq,
+            report.last_seq,
+            report.head_hash,
+            report.violations.len()
+        );
+    }
+    if !report.valid {
+        return Err(format!(
+            "compliance audit chain verification FAILED with {} violation(s)",
+            report.violations.len()
+        )
+        .into());
+    }
+    Ok(())
 }

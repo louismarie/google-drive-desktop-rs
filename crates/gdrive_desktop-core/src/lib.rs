@@ -19,6 +19,7 @@
 //!   verification, token-bucket throttling, bounded concurrency pool, OAuth2 `401` refresh with
 //!   `0600` token storage, zero-secret-leak redaction, and deterministic-jitter rate-limit backoff.
 
+pub mod audit_log;
 pub mod auth;
 pub mod cache;
 pub mod cas;
@@ -30,6 +31,7 @@ pub mod db;
 pub mod error;
 pub mod http_drive;
 pub mod ignore;
+pub mod lan_sync;
 pub mod live_sync;
 pub mod metrics;
 pub mod migrate_mode;
@@ -51,6 +53,14 @@ pub mod vfs;
 pub mod watch;
 pub mod workspace;
 
+pub use audit_log::{
+    compute_audit_entry_hash, export_audit_entries, format_utc_iso8601,
+    is_rendered_csv_cell_formula_safe, needs_csv_formula_neutralization, parse_utc_iso8601,
+    sanitize_csv_formula_cell, verify_audit_chain_entries, verify_raw_audit_rows, AuditAction,
+    AuditChainAnchor, AuditChainVerificationReport, AuditChainViolation, AuditExportFormat,
+    AuditQueryFilter, ComplianceAuditEntry, ComplianceAuditInput, ComplianceAuditLog,
+    RawComplianceAuditRow, AUDIT_GENESIS_PREV_HASH, COMPLIANCE_AUDIT_SCHEMA_SQL,
+};
 pub use auth::{
     now_epoch_secs, redact_auth_patterns, redact_secrets, OAuthRefreshConfig, OAuthTokenSet,
     TokenStore, REDACTED_SECRET,
@@ -64,10 +74,10 @@ pub use cas::{
 };
 pub use cdc::{
     fastcdc_chunk_bytes, fastcdc_chunk_reader, fastcdc_compare_chunks, fastcdc_cut_boundaries,
-    fastcdc_next_cut, CdcChunkEntry, CdcChunkManifest, CdcChunkSpan, CdcChunkStore, CdcDeltaReport,
-    CdcGcReport, CdcPutReport, CdcStoreStats, FastCdcConfig, DEFAULT_CDC_AVG_SIZE,
-    DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE, DEFAULT_CDC_NORMALIZATION_LEVEL,
-    MIN_CDC_CHUNK_SIZE,
+    fastcdc_next_cut, is_valid_sha256_hex, CdcChunkEntry, CdcChunkManifest, CdcChunkSpan,
+    CdcChunkStore, CdcDeltaReport, CdcGcReport, CdcPutReport, CdcStoreStats, FastCdcConfig,
+    DEFAULT_CDC_AVG_SIZE, DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE,
+    DEFAULT_CDC_NORMALIZATION_LEVEL, MIN_CDC_CHUNK_SIZE,
 };
 pub use checksum::{md5_digest, md5_hex, sha256_digest, sha256_hex, Md5Hasher, Sha256Hasher};
 pub use conflict_merge::{
@@ -104,6 +114,14 @@ pub use http_drive::{
 pub use ignore::{
     glob_match_segment, glob_match_segments, parse_size_limit, IgnoreDecision, IgnoreMatcher,
     IgnoreReason, IgnoreRule, GDRIVEIGNORE_FILENAME,
+};
+pub use lan_sync::{
+    compute_client_response_mac, compute_server_challenge_mac, derive_workspace_auth_key,
+    encode_lan_frame, generate_lan_nonce, index_file_for_lan_serve, read_lan_frame,
+    resolve_lan_cas_dir, write_lan_frame, LanAuditedPullResult, LanChunkPullReport, LanFrameType,
+    LanPeerConfig, LanPullAuditContext, LanPullReport, LanServerStats, LanSyncClient,
+    LanSyncServer, LanSyncServerHandle, DEFAULT_LAN_PORT, DEFAULT_LAN_TIMEOUT_SECS, LAN_NONCE_LEN,
+    LAN_PROTOCOL_MAGIC, LAN_PROTOCOL_VERSION, MAX_LAN_FRAME_LEN, MAX_LAN_WANT_DIGESTS,
 };
 pub use live_sync::{
     ConflictResolutionReport, DiskSyncClient, LiveSyncReport, RevisionRestoreReport,

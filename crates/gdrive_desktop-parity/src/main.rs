@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod pass10_eval;
+mod pass11_eval;
 mod pass6_eval;
 mod pass7_eval;
 mod pass8_eval;
@@ -661,13 +662,19 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
                                         Some(res) => res,
                                         None => match pass10_eval::eval_pass10_fixture(
                                             &kind_owned,
-                                            fixture,
+                                            fixture.clone(),
                                         ) {
                                             Some(res) => res,
-                                            None => {
-                                                Err(format!("unknown fixture kind: {kind_owned}")
-                                                    .into())
-                                            }
+                                            None => match pass11_eval::eval_pass11_fixture(
+                                                &kind_owned,
+                                                fixture,
+                                            ) {
+                                                Some(res) => res,
+                                                None => Err(format!(
+                                                    "unknown fixture kind: {kind_owned}"
+                                                )
+                                                .into()),
+                                            },
                                         },
                                     }
                                 }
@@ -4339,6 +4346,66 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "Zero-Knowledge ChaCha20-Poly1305 FastCDC 10 MiB: encrypt avg {:.2} ms ({:.0} MiB/sec) | decrypt avg {:.2} ms ({:.0} MiB/sec)",
             enc_avg_ms, enc_mib_s, dec_avg_ms, dec_mib_s
+        );
+
+        // 2g. Authenticated LAN Peer-to-Peer FastCDC 10 MiB TCP transfer (0 Drive WAN bytes) benchmark!
+        let lan_tmp = TempDir::new()?;
+        let cas_srv = lan_tmp.path().join("cas_srv");
+        gdrive_desktop_core::index_file_for_lan_serve(&cas_srv, cdc_cfg, "bench_10m", &payload)?;
+        let lan_srv = gdrive_desktop_core::LanSyncServer::start(
+            &cas_srv,
+            cdc_cfg,
+            gdrive_desktop_core::LanPeerConfig::loopback("bench-srv", "bench-ws", "bench-psk"),
+        )?;
+        let lan_cli =
+            gdrive_desktop_core::LanSyncClient::new("bench-cli", "bench-ws", "bench-psk", 30)?;
+        let lan_iters = 5usize;
+        let mut lan_total_ms = 0.0f64;
+        for iter_idx in 0..lan_iters {
+            let cas_cli = lan_tmp.path().join(format!("cas_cli_{iter_idx}"));
+            let mut st_cli = gdrive_desktop_core::CdcChunkStore::open(&cas_cli, cdc_cfg)?;
+            let t_lan = Instant::now();
+            let (rep, bytes) =
+                lan_cli.pull_file_by_id(lan_srv.addr(), &mut st_cli, "bench_10m", None)?;
+            assert!(rep.fully_reconstructed && rep.drive_api_bytes_downloaded == 0);
+            assert_eq!(bytes.as_deref().map(<[u8]>::len), Some(ten_mib));
+            lan_total_ms += t_lan.elapsed().as_secs_f64() * 1000.0;
+        }
+        lan_srv.shutdown();
+        let lan_avg_ms = lan_total_ms / (lan_iters as f64);
+        let lan_mib_s = 10.0 / (lan_avg_ms / 1000.0);
+        println!(
+            "Authenticated LAN FastCDC 10 MiB TCP pull (HMAC-SHA256 + SHA-256 verify, 0 WAN bytes): avg {:.2} ms ({:.0} MiB/sec over {} runs)",
+            lan_avg_ms, lan_mib_s, lan_iters
+        );
+
+        // 2h. Tamper-evident hash-chained compliance audit log 5,000-entry append + verify benchmark!
+        let audit_tmp = TempDir::new()?;
+        let audit_db_path = audit_tmp.path().join("bench_audit.db");
+        let mut audit_log = gdrive_desktop_core::ComplianceAuditLog::open(&audit_db_path)?;
+        let all_actions = gdrive_desktop_core::AuditAction::all();
+        let audit_inputs: Vec<gdrive_desktop_core::ComplianceAuditInput> = (0..5_000usize)
+            .map(|i| {
+                gdrive_desktop_core::ComplianceAuditInput::new(
+                    "bench@example.com",
+                    all_actions[i % all_actions.len()],
+                    format!("My Drive/doc_{i:05}.bin"),
+                    format!("{i:064x}"),
+                    "",
+                )
+                .with_timestamp_secs(1_760_000_000 + i as i64)
+            })
+            .collect();
+        let t_a_app = Instant::now();
+        audit_log.append_batch(&audit_inputs)?;
+        let audit_append_ms = t_a_app.elapsed().as_secs_f64() * 1000.0;
+        let t_a_ver = Instant::now();
+        let ver = audit_log.verify_chain(None)?;
+        let audit_verify_ms = t_a_ver.elapsed().as_secs_f64() * 1000.0;
+        assert!(ver.valid && ver.total_entries == 5_000);
+        println!(
+            "Tamper-evident hash-chained compliance audit log (5,000 entries): batch append {:.2} ms | full verify-chain {:.2} ms",
+            audit_append_ms, audit_verify_ms
         );
     }
 

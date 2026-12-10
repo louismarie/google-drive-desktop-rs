@@ -1,7 +1,8 @@
+use crate::audit_log::AuditAction;
 use crate::cache::{
     parse_cloud_stub, plan_lru_eviction, render_cloud_stub, CacheEvictionReport, HydrationReport,
 };
-use crate::checksum::md5_hex;
+use crate::checksum::{md5_hex, sha256_hex};
 use crate::conflict_merge::{semantic_merge_3way, MergeOutcome, SemanticMergeConfig};
 use crate::db::{
     drive_token_key, AuditLogEntry, ConflictRecord, DbItemRecord, SyncDb, MY_DRIVE_TOKEN_KEY,
@@ -1312,22 +1313,36 @@ impl DiskSyncClient {
             config: self.config.clone(),
         };
         let mut permission_denied_actions = acl_guard.evaluate_snapshot(&snapshot)?;
+        let sync_actor = self
+            .db
+            .get_account_id()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "local-sync".to_string());
         let plan = plan_sync_v3(&snapshot)?;
         if let Some(ref breaker) = plan.mass_delete_breaker {
             if breaker.tripped {
+                let breaker_msg = format!(
+                    "halted sync: {}/{} deletions ({} bps; local={}, remote={}) exceeded max_delete_percent={}%",
+                    breaker.total_delete_count,
+                    breaker.baseline_active_count,
+                    breaker.delete_percent_x100,
+                    breaker.trash_local_count,
+                    breaker.trash_remote_count,
+                    breaker.max_delete_percent
+                );
                 self.db.append_audit_event(
                     "mass_delete_circuit_breaker_tripped",
                     None,
                     None,
-                    &format!(
-                        "halted sync: {}/{} deletions ({} bps; local={}, remote={}) exceeded max_delete_percent={}%",
-                        breaker.total_delete_count,
-                        breaker.baseline_active_count,
-                        breaker.delete_percent_x100,
-                        breaker.trash_local_count,
-                        breaker.trash_remote_count,
-                        breaker.max_delete_percent
-                    ),
+                    &breaker_msg,
+                )?;
+                self.db.record_compliance_event(
+                    &sync_actor,
+                    AuditAction::MassDeleteTripped,
+                    "*",
+                    "",
+                    &breaker_msg,
                 )?;
                 return Err(GDriveError::MassDeleteCircuitBreaker {
                     max_delete_percent: breaker.max_delete_percent,
@@ -1446,6 +1461,20 @@ impl DiskSyncClient {
                             remote_files_map.get(file_id),
                         )? {
                             let merged_sz = merged_uploaded.size;
+                            let merged_hash = merged_uploaded
+                                .sha256_checksum
+                                .clone()
+                                .or_else(|| merged_uploaded.md5_checksum.clone())
+                                .unwrap_or_default();
+                            self.db.record_compliance_event(
+                                &sync_actor,
+                                AuditAction::SemanticMerge,
+                                &src_rel,
+                                &merged_hash,
+                                &format!(
+                                    "3-way semantic auto-merge uploaded for file_id={file_id}"
+                                ),
+                            )?;
                             disk_path_by_id.insert(file_id.clone(), src_disk.clone());
                             remote_files_map.insert(merged_uploaded.id.clone(), merged_uploaded);
                             let keep_residency = baseline_by_id
@@ -1509,6 +1538,13 @@ impl DiskSyncClient {
                             &format!(
                                 "preserved user edit for {original_name:?} locally at {copy_rel} (reason={reason:?})"
                             ),
+                        )?;
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::AclDenied,
+                            &src_rel,
+                            &sha256_hex(&bytes),
+                            &format!("read-only edit preserved at {copy_rel} (reason={reason:?})"),
                         )?;
                     } else {
                         let conflict_rel = sibling_rel_path(&src_rel, conflict_copy_name);
@@ -1594,7 +1630,7 @@ impl DiskSyncClient {
                             conflict_copy_file_id: tracked_copy_id,
                             original_name: original_name.clone(),
                             local_rel_path: src_rel.clone(),
-                            conflict_copy_rel_path: tracked_copy_rel,
+                            conflict_copy_rel_path: tracked_copy_rel.clone(),
                             reason: format!("{reason:?}"),
                             local_md5: Some(md5_hex(&bytes)),
                             remote_md5: remote_files_map
@@ -1605,6 +1641,15 @@ impl DiskSyncClient {
                             resolution_strategy: None,
                             resolved_at_ns: None,
                         })?;
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::ConflictCopy,
+                            &tracked_copy_rel,
+                            &sha256_hex(&bytes),
+                            &format!(
+                                "preserved conflict copy for file_id={file_id} (reason={reason:?})"
+                            ),
+                        )?;
 
                         // For RemoteTrashedVsLocalEdit, once local edits are safely preserved in
                         // the conflict copy & uploaded, move the trashed original path into local trash.
@@ -1637,6 +1682,17 @@ impl DiskSyncClient {
                     })
                     .unwrap_or(local_path.as_str());
                 move_to_local_trash(&self.local_root, rel)?;
+                let trashed_hash = baseline_by_id
+                    .get(file_id)
+                    .and_then(|r| r.sha256_checksum.clone().or_else(|| r.md5_checksum.clone()))
+                    .unwrap_or_default();
+                self.db.record_compliance_event(
+                    &sync_actor,
+                    AuditAction::Trash,
+                    rel,
+                    &trashed_hash,
+                    &format!("moved remotely trashed file_id={file_id} to local trash"),
+                )?;
                 actions_executed += 1;
             }
         }
@@ -1681,6 +1737,22 @@ impl DiskSyncClient {
                 ) {
                     Ok(updated) => {
                         let d_opt = updated.drive_id.clone().or(trashed_drive_id);
+                        let rel_label = baseline_by_id
+                            .get(file_id)
+                            .and_then(|r| r.local_rel_path.clone())
+                            .unwrap_or_else(|| updated.name.clone());
+                        let trashed_hash = updated
+                            .sha256_checksum
+                            .clone()
+                            .or_else(|| updated.md5_checksum.clone())
+                            .unwrap_or_default();
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::Trash,
+                            &rel_label,
+                            &trashed_hash,
+                            &format!("trashed remote file_id={file_id}"),
+                        )?;
                         remote_files_map.insert(updated.id.clone(), updated);
                         if self.db.clear_drive_quota_paused(d_opt.as_deref())? {
                             let dkey = drive_token_key(d_opt.as_deref()).to_string();
@@ -1755,6 +1827,13 @@ impl DiskSyncClient {
                                 "server rejected trash with 403; suppressed retry loop and restored canonical file: {err}"
                             ),
                         )?;
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::AclDenied,
+                            rel_opt.as_deref().unwrap_or(file_id.as_str()),
+                            "",
+                            &format!("server rejected remote trash with 403 for file_id={file_id}"),
+                        )?;
                     }
                     Err(err) => return Err(err),
                 }
@@ -1804,6 +1883,18 @@ impl DiskSyncClient {
                 ) {
                     Ok(uploaded) => {
                         bytes_uploaded_round = bytes_uploaded_round.saturating_add(uploaded.size);
+                        let up_hash = uploaded
+                            .sha256_checksum
+                            .clone()
+                            .or_else(|| uploaded.md5_checksum.clone())
+                            .unwrap_or_default();
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::Upload,
+                            src_rel,
+                            &up_hash,
+                            &format!("uploaded file_id={} ({} bytes)", uploaded.id, uploaded.size),
+                        )?;
                         let tracked_path =
                             if planned_write_paths.contains(src_rel) && disk_path.exists() {
                                 // Free `src_rel` cleanly for incoming remote download at the same name;
@@ -1876,6 +1967,13 @@ impl DiskSyncClient {
                                 "server rejected upload with 403; preserved locally at {copy_rel}: {err}"
                             ),
                         )?;
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::AclDenied,
+                            src_rel,
+                            &sha256_hex(&bytes),
+                            &format!("server rejected upload with 403; preserved at {copy_rel}"),
+                        )?;
                     }
                     Err(err) => return Err(err),
                 }
@@ -1907,6 +2005,13 @@ impl DiskSyncClient {
                         "read_only_enforced",
                         Some(file_id),
                         Some(local_path),
+                        &msg,
+                    )?;
+                    self.db.record_compliance_event(
+                        &sync_actor,
+                        AuditAction::AclDenied,
+                        local_path,
+                        "",
                         &msg,
                     )?;
                     readonly_violations += 1;
@@ -1988,6 +2093,17 @@ impl DiskSyncClient {
                         );
                     }
                     disk_path_by_id.insert(file_id.clone(), dest);
+                    let dl_hash = remote_files_map
+                        .get(file_id)
+                        .and_then(|f| f.sha256_checksum.clone().or_else(|| f.md5_checksum.clone()))
+                        .unwrap_or_default();
+                    self.db.record_compliance_event(
+                        &sync_actor,
+                        AuditAction::Download,
+                        local_path,
+                        &dl_hash,
+                        &format!("downloaded file_id={file_id}"),
+                    )?;
                     downloads += 1;
                     actions_executed += 1;
                 }
@@ -2067,6 +2183,21 @@ impl DiskSyncClient {
                         );
                         downloads += 1;
                     }
+                    if mime_type != MIME_FOLDER {
+                        let dl_hash = remote_files_map
+                            .get(file_id)
+                            .and_then(|f| {
+                                f.sha256_checksum.clone().or_else(|| f.md5_checksum.clone())
+                            })
+                            .unwrap_or_default();
+                        self.db.record_compliance_event(
+                            &sync_actor,
+                            AuditAction::Download,
+                            local_path,
+                            &dl_hash,
+                            &format!("updated local file_id={file_id}"),
+                        )?;
+                    }
                     actions_executed += 1;
                 }
                 SyncAction::ResolveShortcut {
@@ -2078,6 +2209,17 @@ impl DiskSyncClient {
                     let payload = serde_json::to_vec_pretty(resolution)?;
                     write_bytes_atomically(&dest, &payload)?;
                     disk_path_by_id.insert(file_id.clone(), dest);
+                    let dl_hash = remote_files_map
+                        .get(file_id)
+                        .and_then(|f| f.sha256_checksum.clone().or_else(|| f.md5_checksum.clone()))
+                        .unwrap_or_default();
+                    self.db.record_compliance_event(
+                        &sync_actor,
+                        AuditAction::Download,
+                        local_path,
+                        &dl_hash,
+                        &format!("downloaded file_id={file_id}"),
+                    )?;
                     downloads += 1;
                     actions_executed += 1;
                 }
@@ -2163,6 +2305,21 @@ impl DiskSyncClient {
                         Ok(updated) => {
                             bytes_uploaded_round =
                                 bytes_uploaded_round.saturating_add(updated.size);
+                            let upd_hash = updated
+                                .sha256_checksum
+                                .clone()
+                                .or_else(|| updated.md5_checksum.clone())
+                                .unwrap_or_default();
+                            self.db.record_compliance_event(
+                                &sync_actor,
+                                AuditAction::Upload,
+                                src_rel,
+                                &upd_hash,
+                                &format!(
+                                    "updated remote file_id={} ({} bytes)",
+                                    updated.id, updated.size
+                                ),
+                            )?;
                             if let Some(entry) = next_residency_map.get_mut(file_id) {
                                 entry.3 = false;
                             }
@@ -2262,6 +2419,15 @@ impl DiskSyncClient {
                                 Some(file_id),
                                 Some(&copy_rel),
                                 &format!("server rejected update with 403; preserved edit at {copy_rel} and restored canonical file: {err}"),
+                            )?;
+                            self.db.record_compliance_event(
+                                &sync_actor,
+                                AuditAction::AclDenied,
+                                src_rel,
+                                &sha256_hex(&bytes),
+                                &format!(
+                                    "server rejected update with 403; preserved edit at {copy_rel}"
+                                ),
                             )?;
                         }
                         Err(err) => return Err(err),

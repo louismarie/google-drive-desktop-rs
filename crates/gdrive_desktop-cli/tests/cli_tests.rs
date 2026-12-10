@@ -955,3 +955,305 @@ fn cli_throttle_schedule_pause_resume_and_prometheus_metrics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_lan_serve_and_lan_pull_loopback_with_audit_and_auth_rejection() {
+    use gdrive_desktop_core::{
+        index_file_for_lan_serve, FastCdcConfig, LanPeerConfig, LanSyncServer,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "gdrive_cli_pass11_lan_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let peer_a_dir = dir.join("peer_a");
+    let peer_b_dir = dir.join("peer_b");
+    let cas_a = peer_a_dir.join(".gdrive-cas");
+    fs::create_dir_all(&peer_a_dir).unwrap();
+    fs::create_dir_all(&peer_b_dir).unwrap();
+
+    // Seed a multi-chunk FastCDC file into Peer A's CAS store.
+    let mut payload = Vec::with_capacity(200 * 1024);
+    let mut state: u64 = 0xabcdef01_23456789;
+    while payload.len() < 200 * 1024 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        payload.extend_from_slice(&state.to_le_bytes());
+    }
+    index_file_for_lan_serve(&cas_a, FastCdcConfig::default(), "lan_cli_f1", &payload).unwrap();
+
+    // Start live loopback LAN server with shared workspace PSK.
+    let srv = LanSyncServer::start(
+        &cas_a,
+        FastCdcConfig::default(),
+        LanPeerConfig::loopback("cli-srv", "ws-cli", "cli-shared-psk-99"),
+    )
+    .unwrap();
+    let addr_str = srv.addr().to_string();
+
+    // 1. CLI `lan-pull` with WRONG PSK MUST fail cleanly!
+    let bad = bin_cmd()
+        .args([
+            "lan-pull",
+            "--peer",
+            &addr_str,
+            "--file-id",
+            "lan_cli_f1",
+            "--local",
+            peer_b_dir.to_str().unwrap(),
+            "--workspace-id",
+            "ws-cli",
+            "--psk",
+            "wrong-psk",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "wrong PSK must be rejected");
+
+    // 2. CLI `lan-pull` with CORRECT PSK + `--record-audit` reconstructs bit-exact with 0 Drive API bytes!
+    let out_file = peer_b_dir.join("pulled.bin");
+    let ok = bin_cmd()
+        .args([
+            "lan-pull",
+            "--peer",
+            &addr_str,
+            "--file-id",
+            "lan_cli_f1",
+            "--local",
+            peer_b_dir.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+            "--workspace-id",
+            "ws-cli",
+            "--psk",
+            "cli-shared-psk-99",
+            "--record-audit",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(rep["fully_reconstructed"], true);
+    assert_eq!(rep["drive_api_bytes_downloaded"], 0);
+    assert_eq!(rep["wan_offload_bps"], 10_000);
+    assert_eq!(fs::read(&out_file).unwrap(), payload);
+
+    // 3. Also test CLI `lan-serve --max-requests 1` directly via subprocess on a fresh ephemeral port!
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let free_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let serve_child = bin_cmd()
+        .args([
+            "lan-serve",
+            "--local",
+            peer_a_dir.to_str().unwrap(),
+            "--listen",
+            &free_addr,
+            "--workspace-id",
+            "ws-cli",
+            "--psk",
+            "cli-shared-psk-99",
+            "--max-requests",
+            "1",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Retry briefly until subprocess binds TCP port.
+    let mut pull2_out = None;
+    for _ in 0..40 {
+        let res = bin_cmd()
+            .args([
+                "lan-pull",
+                "--peer",
+                &free_addr,
+                "--file-id",
+                "lan_cli_f1",
+                "--local",
+                peer_b_dir.to_str().unwrap(),
+                "--workspace-id",
+                "ws-cli",
+                "--psk",
+                "cli-shared-psk-99",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        if res.status.success() {
+            pull2_out = Some(res);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let pull2 = pull2_out.expect("lan-pull against lan-serve subprocess succeeded");
+    let rep2: serde_json::Value = serde_json::from_slice(&pull2.stdout).unwrap();
+    assert_eq!(rep2["fully_reconstructed"], true);
+    assert_eq!(rep2["lan_pulled_chunks"], 0); // 100% local CAS hit on second pull!
+    let serve_out = serve_child.wait_with_output().unwrap();
+    assert!(
+        serve_out.status.success(),
+        "lan-serve stderr: {}",
+        String::from_utf8_lossy(&serve_out.stderr)
+    );
+
+    // 4. Verify `audit-log --action lan_peer_pull` and `verify-chain` on Peer B's DB!
+    let verify = bin_cmd()
+        .args([
+            "verify-chain",
+            "--local",
+            peer_b_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+    let vjson: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(vjson["valid"], true);
+    assert!(vjson["total_entries"].as_u64().unwrap() >= 1);
+
+    srv.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_audit_log_filters_csv_formula_safety_and_verify_chain_tamper() {
+    use gdrive_desktop_core::{AuditAction, ComplianceAuditInput, ComplianceAuditLog};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gdrive_cli_pass11_audit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join(".gdrive-sync.db");
+
+    {
+        let mut log = ComplianceAuditLog::open(&db_path).unwrap();
+        log.append(
+            &ComplianceAuditInput::new(
+                "alice@example.com",
+                AuditAction::Upload,
+                "My Drive/Q1.pdf",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                "initial upload",
+            )
+            .with_timestamp_secs(1_770_000_000),
+        )
+        .unwrap();
+        log.append(
+            &ComplianceAuditInput::new(
+                "=CMD|' /C calc'!A0",
+                AuditAction::AclDenied,
+                "+2+3*HYPERLINK(\"http://evil\")",
+                "2222222222222222222222222222222222222222222222222222222222222222",
+                "@SUM(A1:A5)",
+            )
+            .with_timestamp_secs(1_770_010_000),
+        )
+        .unwrap();
+        log.append(
+            &ComplianceAuditInput::new(
+                "bob@example.com",
+                AuditAction::VaultEncrypt,
+                "Secrets/keys.pem",
+                "3333333333333333333333333333333333333333333333333333333333333333",
+                "encrypted",
+            )
+            .with_timestamp_secs(1_770_020_000),
+        )
+        .unwrap();
+    }
+
+    // 1. Export filtered CSV with `--since` and `--action` -> formula injection neutralized!
+    let csv_out = bin_cmd()
+        .args([
+            "audit-log",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--since",
+            "1770005000",
+            "--action",
+            "acl_denied,vault_encrypt",
+            "--export",
+            "csv",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        csv_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_text = String::from_utf8(csv_out.stdout).unwrap();
+    assert_eq!(csv_text.lines().count(), 3); // header + 2 filtered rows
+    assert!(csv_text.contains("\"'=CMD|"));
+    assert!(csv_text.contains("\"'+2+3*HYPERLINK"));
+    assert!(csv_text.contains("\"'@SUM(A1:A5)\""));
+
+    // 2. Export JSONL and JSON.
+    let jsonl_out = bin_cmd()
+        .args([
+            "audit-log",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--export",
+            "jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(jsonl_out.status.success());
+    assert_eq!(
+        String::from_utf8(jsonl_out.stdout).unwrap().lines().count(),
+        3
+    );
+
+    // 3. `verify-chain --json` passes on clean DB.
+    let vc_ok = bin_cmd()
+        .args(["verify-chain", "--db", db_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(vc_ok.status.success());
+    let vc_json: serde_json::Value = serde_json::from_slice(&vc_ok.stdout).unwrap();
+    assert_eq!(vc_json["valid"], true);
+    assert_eq!(vc_json["total_entries"], 3);
+
+    // 4. Tamper with row #2 in SQLite (after dropping append-only trigger) -> `verify-chain` MUST fail!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER trg_compliance_audit_no_update;")
+            .unwrap();
+        conn.execute(
+            "UPDATE compliance_audit_log SET detail = 'tampered!' WHERE seq = 2",
+            [],
+        )
+        .unwrap();
+    }
+    let vc_bad = bin_cmd()
+        .args(["verify-chain", "--db", db_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !vc_bad.status.success(),
+        "tampered audit chain must fail verify-chain"
+    );
+    let bad_json: serde_json::Value = serde_json::from_slice(&vc_bad.stdout).unwrap();
+    assert_eq!(bad_json["valid"], false);
+    assert!(!bad_json["violations"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}

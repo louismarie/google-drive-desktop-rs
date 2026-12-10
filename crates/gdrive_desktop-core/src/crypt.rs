@@ -1208,6 +1208,38 @@ impl EncryptedVault {
         self.encrypt_bytes_with_nonce(plaintext, nonce, false)
     }
 
+    /// Encrypts `plaintext` and records a tamper-evident `vault_encrypt` entry in `db`'s
+    /// hash-chained compliance audit log (storing only the ciphertext SHA-256, never plaintext).
+    pub fn encrypt_bytes_audited(
+        &self,
+        db: &mut crate::db::SyncDb,
+        actor: &str,
+        logical_path: &str,
+        plaintext: &[u8],
+    ) -> Result<
+        (
+            Vec<u8>,
+            StreamCryptoStats,
+            crate::audit_log::ComplianceAuditEntry,
+        ),
+        GDriveError,
+    > {
+        let (ciphertext, stats) = self.encrypt_bytes(plaintext)?;
+        let ct_sha256 = sha256_hex(&ciphertext);
+        let detail = format!(
+            "vault_id={} chunks={} ciphertext_bytes={}",
+            self.manifest.vault_id, stats.chunk_count, stats.ciphertext_bytes
+        );
+        let entry = db.record_compliance_event(
+            actor,
+            crate::audit_log::AuditAction::VaultEncrypt,
+            logical_path,
+            &ct_sha256,
+            &detail,
+        )?;
+        Ok((ciphertext, stats, entry))
+    }
+
     /// Encrypts `plaintext` using FastCDC content-defined boundaries and keyed-convergent chunk nonces
     /// so identical FastCDC chunks under the same vault produce identical authenticated ciphertext chunks
     /// (zero-knowledge deduplication) while preserving full stream integrity and truncation resistance.

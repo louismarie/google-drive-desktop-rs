@@ -3573,3 +3573,520 @@ fn metrics_prometheus_required_series_and_validator_unit() {
     assert!(text.contains("gdrive_cas_dedup_ratio 0.800000"));
     assert!(text.contains("gdrive_sync_errors_total 1"));
 }
+
+// ============================================================================
+// Pass 11 Unit Tests: Authenticated LAN FastCDC Sync & Compliance Audit Chain
+// ============================================================================
+
+#[test]
+fn lan_sync_mutual_hmac_challenge_response_and_psk_redaction_unit() {
+    use gdrive_desktop_core::{
+        compute_client_response_mac, compute_server_challenge_mac, derive_workspace_auth_key,
+        generate_lan_nonce, LanPeerConfig, LanSyncClient,
+    };
+
+    let k1 = derive_workspace_auth_key("ws-alpha", "super-secret-psk-123");
+    let k2 = derive_workspace_auth_key("ws-beta", "super-secret-psk-123");
+    let k3 = derive_workspace_auth_key("ws-alpha", "wrong-psk");
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k3);
+
+    let cn = generate_lan_nonce();
+    let sn = generate_lan_nonce();
+    assert_ne!(cn, sn);
+
+    let smac = compute_server_challenge_mac(&k1, "ws-alpha", "srv", "cli", &cn, &sn);
+    let cmac = compute_client_response_mac(&k1, "ws-alpha", "cli", "srv", &sn, &cn);
+    assert_ne!(smac, cmac);
+
+    // Debug output must NEVER leak PSK!
+    let cfg = LanPeerConfig::loopback("srv", "ws-alpha", "TOP-SECRET-PSK-VALUE");
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains("TOP-SECRET-PSK-VALUE"));
+    assert!(cfg_dbg.contains("[REDACTED]"));
+
+    let client = LanSyncClient::new("cli", "ws-alpha", "TOP-SECRET-PSK-VALUE", 5).unwrap();
+    let cli_dbg = format!("{client:?}");
+    assert!(!cli_dbg.contains("TOP-SECRET-PSK-VALUE"));
+    assert!(cli_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn lan_sync_wrong_psk_and_unauthenticated_bypass_rejected_unit() {
+    use gdrive_desktop_core::{
+        write_lan_frame, CdcChunkStore, FastCdcConfig, GDriveError, LanFrameType, LanPeerConfig,
+        LanSyncClient, LanSyncServer,
+    };
+    use std::net::TcpStream;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cas_a = tmp.path().join("cas_a");
+    let cas_b = tmp.path().join("cas_b");
+    let cdc_cfg = FastCdcConfig::compact();
+
+    let mut store_a = CdcChunkStore::open(&cas_a, cdc_cfg).unwrap();
+    store_a
+        .put_file("doc-secret", b"confidential-lan-block-payload")
+        .unwrap();
+    store_a.save_index().unwrap();
+
+    let server = LanSyncServer::start(
+        &cas_a,
+        cdc_cfg,
+        LanPeerConfig::loopback("peer-a", "team-eng", "correct-workspace-psk"),
+    )
+    .unwrap();
+    let addr = server.addr();
+
+    // 1. Wrong PSK rejected.
+    let mut store_b = CdcChunkStore::open(&cas_b, cdc_cfg).unwrap();
+    let bad_client = LanSyncClient::new("peer-b", "team-eng", "wrong-psk", 5).unwrap();
+    let err = bad_client
+        .pull_file_by_id(addr, &mut store_b, "doc-secret", None)
+        .unwrap_err();
+    assert!(matches!(err, GDriveError::Auth { .. }), "got: {err:?}");
+
+    // 2. Wrong workspace ID rejected.
+    let wrong_ws = LanSyncClient::new("peer-b", "other-ws", "correct-workspace-psk", 5).unwrap();
+    let err_ws = wrong_ws
+        .pull_file_by_id(addr, &mut store_b, "doc-secret", None)
+        .unwrap_err();
+    assert!(matches!(err_ws, GDriveError::Auth { .. }));
+
+    // 3. Raw unauthenticated TCP peer skipping straight to HaveWantReq is rejected!
+    {
+        let mut raw = TcpStream::connect(addr).unwrap();
+        let req = serde_json::json!({
+            "have_digests": [],
+            "want_digests": ["0000000000000000000000000000000000000000000000000000000000000000"]
+        });
+        write_lan_frame(
+            &mut raw,
+            LanFrameType::HaveWantReq,
+            serde_json::to_vec(&req).unwrap().as_slice(),
+        )
+        .unwrap();
+        let (ft, payload) = gdrive_desktop_core::read_lan_frame(&mut raw).unwrap();
+        assert_eq!(ft, LanFrameType::Error);
+        assert!(String::from_utf8_lossy(&payload).contains("unauthenticated"));
+    }
+
+    let stats = server.shutdown();
+    assert_eq!(stats.auth_successes, 0);
+    assert!(stats.auth_failures >= 2);
+    assert_eq!(stats.chunks_served, 0);
+    assert_eq!(stats.bytes_served, 0);
+}
+
+#[test]
+fn lan_sync_live_loopback_full_and_delta_fastcdc_pull_unit() {
+    use gdrive_desktop_core::{
+        CdcChunkStore, FastCdcConfig, LanPeerConfig, LanSyncClient, LanSyncServer,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cas_a = tmp.path().join("cas_a");
+    let cas_b = tmp.path().join("cas_b");
+    let cdc_cfg = FastCdcConfig::compact();
+
+    // Build deterministic 160 KiB payload v1 and v2 with +1 KiB mid-file insert.
+    let mut v1 = Vec::with_capacity(160 * 1024);
+    let mut s: u64 = 0x1234_5678_9abc_def0;
+    while v1.len() < 160 * 1024 {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        v1.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut v2 = Vec::with_capacity(v1.len() + 1024);
+    v2.extend_from_slice(&v1[..80 * 1024]);
+    v2.extend_from_slice(&[0xABu8; 1024]);
+    v2.extend_from_slice(&v1[80 * 1024..]);
+
+    let mut store_a = CdcChunkStore::open(&cas_a, cdc_cfg).unwrap();
+    store_a.put_file("dataset_v1", &v1).unwrap();
+    store_a.put_file("dataset_v2", &v2).unwrap();
+    store_a.save_index().unwrap();
+
+    let server = LanSyncServer::start(
+        &cas_a,
+        cdc_cfg,
+        LanPeerConfig::loopback("peer-a", "ws-1", "shared-lan-psk"),
+    )
+    .unwrap();
+    let client = LanSyncClient::new("peer-b", "ws-1", "shared-lan-psk", 10).unwrap();
+    let mut store_b = CdcChunkStore::open(&cas_b, cdc_cfg).unwrap();
+
+    // 1. Full pull of v1 -> 0 Drive API bytes downloaded, 100% WAN offload!
+    let out_v1 = tmp.path().join("v1.bin");
+    let (rep1, bytes1) = client
+        .pull_file_by_id(server.addr(), &mut store_b, "dataset_v1", Some(&out_v1))
+        .unwrap();
+    assert!(rep1.fully_reconstructed);
+    assert_eq!(rep1.drive_api_bytes_downloaded, 0);
+    assert_eq!(rep1.wan_offload_bps, 10_000);
+    assert_eq!(bytes1.unwrap(), v1);
+    assert_eq!(std::fs::read(&out_v1).unwrap(), v1);
+
+    // 2. Delta pull of v2 -> peer B already holds >80% of chunks locally!
+    let (rep2, bytes2) = client
+        .pull_file_by_id(server.addr(), &mut store_b, "dataset_v2", None)
+        .unwrap();
+    assert!(rep2.fully_reconstructed);
+    assert_eq!(rep2.drive_api_bytes_downloaded, 0);
+    assert!(rep2.local_have_chunks > rep2.lan_pulled_chunks);
+    assert!(rep2.lan_bytes_received < (v2.len() as u64) / 3);
+    assert_eq!(bytes2.unwrap(), v2);
+
+    let stats = server.shutdown();
+    assert_eq!(stats.auth_successes, 2);
+}
+
+#[test]
+fn lan_sync_live_corrupt_chunk_sha256_rejected_zero_cas_write_unit() {
+    use gdrive_desktop_core::{
+        CdcChunkStore, FastCdcConfig, GDriveError, LanPeerConfig, LanSyncClient, LanSyncServer,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cas_a = tmp.path().join("cas_a");
+    let cas_b = tmp.path().join("cas_b");
+    let cdc_cfg = FastCdcConfig::compact();
+
+    let mut store_a = CdcChunkStore::open(&cas_a, cdc_cfg).unwrap();
+    store_a
+        .put_file("integrity-file", &vec![0x42u8; 24_000])
+        .unwrap();
+    store_a.save_index().unwrap();
+    let bad_digest = store_a.manifest("integrity-file").unwrap().chunks[0]
+        .sha256_hex
+        .clone();
+
+    let mut srv_cfg = LanPeerConfig::loopback("peer-a", "ws-sec", "lan-psk");
+    srv_cfg.inject_corrupt_chunk = Some(bad_digest.clone());
+    let server = LanSyncServer::start(&cas_a, cdc_cfg, srv_cfg).unwrap();
+
+    let client = LanSyncClient::new("peer-b", "ws-sec", "lan-psk", 10).unwrap();
+    let mut store_b = CdcChunkStore::open(&cas_b, cdc_cfg).unwrap();
+    let err = client
+        .pull_file_by_id(server.addr(), &mut store_b, "integrity-file", None)
+        .unwrap_err();
+    assert!(matches!(err, GDriveError::ChecksumMismatch { .. }));
+    assert!(!store_b.has_chunk(&bad_digest));
+    assert!(!store_b.chunk_path(&bad_digest).exists());
+    server.shutdown();
+}
+
+#[test]
+fn lan_sync_frame_codec_bounds_and_invalid_digest_rejection_unit() {
+    use gdrive_desktop_core::{
+        encode_lan_frame, is_valid_sha256_hex, read_lan_frame, CdcChunkStore, FastCdcConfig,
+        GDriveError, LanFrameType, MAX_LAN_FRAME_LEN,
+    };
+    use tempfile::TempDir;
+
+    let encoded = encode_lan_frame(LanFrameType::Bye, b"ok").unwrap();
+    let mut cursor = std::io::Cursor::new(encoded);
+    let (ft, payload) = read_lan_frame(&mut cursor).unwrap();
+    assert_eq!(ft, LanFrameType::Bye);
+    assert_eq!(payload, b"ok");
+
+    // Oversized length rejected before allocation.
+    let mut evil_header = vec![LanFrameType::ChunkData as u8];
+    evil_header.extend_from_slice(&((MAX_LAN_FRAME_LEN as u32) + 1).to_be_bytes());
+    let mut cur = std::io::Cursor::new(evil_header);
+    assert!(matches!(
+        read_lan_frame(&mut cur),
+        Err(GDriveError::Protocol(_))
+    ));
+
+    assert!(!is_valid_sha256_hex("../../etc/passwd"));
+    assert!(!is_valid_sha256_hex(&"A".repeat(64)));
+    assert!(is_valid_sha256_hex(&"a".repeat(64)));
+
+    let tmp = TempDir::new().unwrap();
+    let mut store = CdcChunkStore::open(tmp.path(), FastCdcConfig::compact()).unwrap();
+    assert!(matches!(
+        store.put_verified_chunk("../../escape", b"x"),
+        Err(GDriveError::PathTraversal { .. })
+    ));
+}
+
+#[test]
+fn audit_log_hash_chain_all_actions_and_persistence_unit() {
+    use gdrive_desktop_core::{
+        sha256_hex, AuditAction, ComplianceAuditInput, ComplianceAuditLog, AUDIT_GENESIS_PREV_HASH,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("audit.db");
+
+    {
+        let mut log = ComplianceAuditLog::open(&db_path).unwrap();
+        for (idx, &action) in AuditAction::all().iter().enumerate() {
+            let input = ComplianceAuditInput::new(
+                "alice@example.com",
+                action,
+                format!("My Drive/doc_{idx}.txt"),
+                sha256_hex(format!("body-{idx}").as_bytes()),
+                format!("op #{idx}"),
+            )
+            .with_timestamp_secs(1_700_000_000 + (idx as i64) * 60);
+            let entry = log.append(&input).unwrap();
+            assert_eq!(entry.seq, (idx + 1) as u64);
+            if idx == 0 {
+                assert_eq!(entry.prev_hash, AUDIT_GENESIS_PREV_HASH);
+            }
+        }
+    }
+
+    let reopened = ComplianceAuditLog::open(&db_path).unwrap();
+    let report = reopened.verify_chain(None).unwrap();
+    assert!(report.valid);
+    assert_eq!(report.total_entries, 10);
+    assert_eq!(report.first_seq, Some(1));
+    assert_eq!(report.last_seq, Some(10));
+    assert!(report.violations.is_empty());
+}
+
+#[test]
+fn audit_log_tamper_delete_reorder_and_trigger_protection_unit() {
+    use gdrive_desktop_core::{
+        AuditAction, AuditChainViolation, ComplianceAuditInput, ComplianceAuditLog,
+    };
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("tamper.db");
+
+    let mut log = ComplianceAuditLog::open(&db_path).unwrap();
+    for i in 1..=5 {
+        let input = ComplianceAuditInput::new(
+            "bot",
+            AuditAction::Upload,
+            format!("file_{i}.bin"),
+            format!("{i:064x}"),
+            "",
+        )
+        .with_timestamp_secs(1_700_000_000 + i * 10);
+        log.append(&input).unwrap();
+    }
+    let anchor = log.head_anchor().unwrap();
+    assert!(log.verify_chain(Some(&anchor)).unwrap().valid);
+
+    // 1. Append-only SQLite triggers block raw UPDATE and DELETE!
+    let raw_conn = Connection::open(&db_path).unwrap();
+    assert!(raw_conn
+        .execute(
+            "UPDATE compliance_audit_log SET actor = 'mallory' WHERE seq = 2",
+            []
+        )
+        .is_err());
+    assert!(raw_conn
+        .execute("DELETE FROM compliance_audit_log WHERE seq = 3", [])
+        .is_err());
+
+    // 2. Even if an attacker drops triggers and tampers with row 2, verify_chain catches it!
+    raw_conn
+        .execute_batch(
+            "DROP TRIGGER trg_compliance_audit_no_update;
+             DROP TRIGGER trg_compliance_audit_no_delete;",
+        )
+        .unwrap();
+    raw_conn
+        .execute(
+            "UPDATE compliance_audit_log SET path = 'forged.bin' WHERE seq = 2",
+            [],
+        )
+        .unwrap();
+    let rep_mod = log.verify_chain(None).unwrap();
+    assert!(!rep_mod.valid);
+    assert!(rep_mod
+        .violations
+        .iter()
+        .any(|v| matches!(v, AuditChainViolation::EntryHashMismatch { seq: 2, .. })));
+
+    // 3. Delete middle row -> catches SequenceGap + BrokenPrevHashLink!
+    raw_conn
+        .execute("DELETE FROM compliance_audit_log WHERE seq = 3", [])
+        .unwrap();
+    let rep_del = log.verify_chain(None).unwrap();
+    assert!(!rep_del.valid);
+    assert!(rep_del.violations.iter().any(|v| matches!(
+        v,
+        AuditChainViolation::SequenceGap {
+            expected_seq: 3,
+            actual_seq: 4
+        }
+    )));
+    assert!(rep_del
+        .violations
+        .iter()
+        .any(|v| matches!(v, AuditChainViolation::BrokenPrevHashLink { seq: 4, .. })));
+}
+
+#[test]
+fn audit_log_since_until_action_filters_and_iso8601_leap_years_unit() {
+    use gdrive_desktop_core::{
+        format_utc_iso8601, parse_utc_iso8601, AuditAction, AuditQueryFilter, ComplianceAuditInput,
+        ComplianceAuditLog,
+    };
+
+    assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
+    assert_eq!(parse_utc_iso8601("1970-01-01T00:00:00Z").unwrap(), 0);
+    let leap = parse_utc_iso8601("2024-02-29T23:59:59Z").unwrap();
+    assert_eq!(format_utc_iso8601(leap), "2024-02-29T23:59:59Z");
+    assert!(parse_utc_iso8601("2025-02-29T00:00:00Z").is_err());
+
+    let mut log = ComplianceAuditLog::open_in_memory().unwrap();
+    let ts_base = parse_utc_iso8601("2026-06-01T10:00:00Z").unwrap();
+    log.append(
+        &ComplianceAuditInput::new("alice", AuditAction::Upload, "a/1.txt", "h1", "")
+            .with_timestamp_secs(ts_base),
+    )
+    .unwrap();
+    log.append(
+        &ComplianceAuditInput::new("bob", AuditAction::AclDenied, "shared/x.txt", "h2", "")
+            .with_timestamp_secs(ts_base + 3600),
+    )
+    .unwrap();
+    log.append(
+        &ComplianceAuditInput::new("alice", AuditAction::LanPeerPull, "a/2.txt", "h3", "")
+            .with_timestamp_secs(ts_base + 7200),
+    )
+    .unwrap();
+
+    let filtered = log
+        .query(&AuditQueryFilter {
+            since: Some("2026-06-01T10:30:00Z".into()),
+            actions: vec![AuditAction::AclDenied, AuditAction::LanPeerPull],
+            ..AuditQueryFilter::default()
+        })
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered[0].action, AuditAction::AclDenied);
+    assert_eq!(filtered[1].action, AuditAction::LanPeerPull);
+}
+
+#[test]
+fn audit_log_export_json_jsonl_and_csv_formula_injection_safety_unit() {
+    use gdrive_desktop_core::{
+        is_rendered_csv_cell_formula_safe, sanitize_csv_formula_cell, AuditAction,
+        AuditExportFormat, AuditQueryFilter, ComplianceAuditInput, ComplianceAuditLog,
+    };
+
+    for evil in [
+        "=CMD|' /C calc'!A0",
+        "+2+3*cmd|' /C calc'!A0",
+        "-2+3",
+        "@SUM(1+1)*cmd",
+        "\t=HYPERLINK(\"http://evil\")",
+        "\r=1+1",
+        "   =IMPORTXML(\"http://x\",\"//a\")",
+    ] {
+        let safe = sanitize_csv_formula_cell(evil);
+        assert!(
+            is_rendered_csv_cell_formula_safe(&safe),
+            "unsafe CSV cell for {evil:?}: {safe:?}"
+        );
+        assert!(
+            safe.starts_with("\"'"),
+            "expected quote-prefixed cell: {safe}"
+        );
+    }
+
+    let mut log = ComplianceAuditLog::open_in_memory().unwrap();
+    log.append(
+        &ComplianceAuditInput::new(
+            "=HYPERLINK(\"http://evil\")",
+            AuditAction::Upload,
+            "+cmd|' /C calc'!A0.csv",
+            "abc",
+            "@SUM(A1:A9),\"quoted\"",
+        )
+        .with_timestamp_secs(1_700_000_000),
+    )
+    .unwrap();
+
+    let json = log
+        .export(&AuditQueryFilter::default(), AuditExportFormat::Json)
+        .unwrap();
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.len(), 1);
+
+    let jsonl = log
+        .export(&AuditQueryFilter::default(), AuditExportFormat::Jsonl)
+        .unwrap();
+    assert_eq!(jsonl.lines().count(), 1);
+
+    let csv = log
+        .export(&AuditQueryFilter::default(), AuditExportFormat::Csv)
+        .unwrap();
+    assert!(csv
+        .starts_with("seq,timestamp,actor,action,path,content_hash,detail,prev_hash,entry_hash\n"));
+    let data_line = csv.lines().nth(1).unwrap();
+    assert!(data_line.contains("\"'=HYPERLINK"));
+    assert!(data_line.contains("\"'+cmd|"));
+    assert!(data_line.contains("\"'@SUM"));
+}
+
+#[test]
+fn audit_log_secret_redaction_and_chain_anchor_truncation_unit() {
+    use gdrive_desktop_core::{
+        AuditAction, AuditChainViolation, ComplianceAuditInput, ComplianceAuditLog, REDACTED_SECRET,
+    };
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("redact.db");
+
+    let mut log = ComplianceAuditLog::open(&db_path).unwrap();
+    let e1 = log
+        .append(
+            &ComplianceAuditInput::new(
+                "alice",
+                AuditAction::Upload,
+                "secret.txt",
+                "h1",
+                "Authorization: Bearer ya29.SECRET_OAUTH_TOKEN_XYZ",
+            )
+            .with_timestamp_secs(1_700_000_000),
+        )
+        .unwrap();
+    assert!(!e1.detail.contains("ya29.SECRET_OAUTH_TOKEN_XYZ"));
+    assert!(e1.detail.contains(REDACTED_SECRET));
+
+    log.append(
+        &ComplianceAuditInput::new("alice", AuditAction::Delete, "old.txt", "h2", "cleaned")
+            .with_timestamp_secs(1_700_000_010),
+    )
+    .unwrap();
+    let anchor = log.head_anchor().unwrap();
+    assert_eq!(anchor.seq, 2);
+    assert!(log.verify_chain(Some(&anchor)).unwrap().valid);
+
+    // Simulate tail truncation (delete latest row after dropping trigger).
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("DROP TRIGGER trg_compliance_audit_no_delete;")
+        .unwrap();
+    conn.execute("DELETE FROM compliance_audit_log WHERE seq = 2", [])
+        .unwrap();
+
+    let rep = log.verify_chain(Some(&anchor)).unwrap();
+    assert!(!rep.valid);
+    assert_eq!(rep.anchor_verified, Some(false));
+    assert!(rep.violations.iter().any(|v| matches!(
+        v,
+        AuditChainViolation::AnchorMismatch {
+            expected_seq: 2,
+            actual_seq: 1,
+            ..
+        }
+    )));
+}

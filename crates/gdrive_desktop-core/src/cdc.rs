@@ -763,7 +763,7 @@ impl CdcChunkStore {
                 reused_chunks += 1;
                 reused_bytes = reused_bytes.saturating_add(length as u64);
             } else {
-                write_bytes_atomically(&path, slice)?;
+                write_chunk_atomically(&path, slice)?;
                 self.chunks.insert(
                     chunk_sha.clone(),
                     CdcChunkEntry {
@@ -954,6 +954,138 @@ impl CdcChunkStore {
         self.chunks.get(sha256_hex)
     }
 
+    /// Returns `true` if `sha256_hex` is a strictly valid lowercase 64-char SHA-256 digest
+    /// and its physical chunk file is present in this CAS store.
+    pub fn has_chunk(&self, sha256_hex: &str) -> bool {
+        if !is_valid_sha256_hex(sha256_hex) {
+            return false;
+        }
+        self.chunks.contains_key(sha256_hex) && self.chunk_path(sha256_hex).exists()
+    }
+
+    /// Reads and SHA-256 verifies a single stored chunk by lowercase 64-char hex digest.
+    ///
+    /// Strictly rejects non-canonical / path-traversal digest strings with `GDriveError::PathTraversal`
+    /// and detects on-disk bit-rot with `GDriveError::ChecksumMismatch`.
+    pub fn read_verified_chunk(&self, digest_hex: &str) -> Result<Option<Vec<u8>>, GDriveError> {
+        if !is_valid_sha256_hex(digest_hex) {
+            return Err(GDriveError::PathTraversal {
+                path: format!("invalid chunk SHA-256 digest: {digest_hex:?}"),
+            });
+        }
+        if !self.chunks.contains_key(digest_hex) {
+            return Ok(None);
+        }
+        let path = self.chunk_path(digest_hex);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let actual = sha256_hex(&bytes);
+        if actual != digest_hex {
+            return Err(GDriveError::ChecksumMismatch {
+                file_id: format!("chunk:{digest_hex}"),
+                expected: digest_hex.to_string(),
+                actual,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Verifies `bytes` against `expected_sha256_hex` BEFORE atomically writing to the CAS chunk
+    /// store and indexing it.
+    ///
+    /// Returns `Ok(true)` if a new physical chunk was written, or `Ok(false)` if the identical
+    /// verified chunk was already present on disk. On checksum mismatch, ZERO bytes are written.
+    pub fn put_verified_chunk(
+        &mut self,
+        expected_sha256_hex: &str,
+        bytes: &[u8],
+    ) -> Result<bool, GDriveError> {
+        if !is_valid_sha256_hex(expected_sha256_hex) {
+            return Err(GDriveError::PathTraversal {
+                path: format!("invalid chunk SHA-256 digest: {expected_sha256_hex:?}"),
+            });
+        }
+        let actual = sha256_hex(bytes);
+        if actual != expected_sha256_hex {
+            return Err(GDriveError::ChecksumMismatch {
+                file_id: format!("chunk:{expected_sha256_hex}"),
+                expected: expected_sha256_hex.to_string(),
+                actual,
+            });
+        }
+        let path = self.chunk_path(expected_sha256_hex);
+        if self.chunks.contains_key(expected_sha256_hex) && path.exists() {
+            return Ok(false);
+        }
+        let chunk_md5 = md5_hex(bytes);
+        write_chunk_atomically(&path, bytes)?;
+        self.chunks.insert(
+            expected_sha256_hex.to_string(),
+            CdcChunkEntry {
+                sha256_hex: expected_sha256_hex.to_string(),
+                md5_hex: chunk_md5,
+                size: bytes.len(),
+                ref_count: 0,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Registers an externally supplied [`CdcChunkManifest`] (e.g. after a verified LAN peer pull)
+    /// once all referenced chunk digests exist in this store.
+    pub fn register_manifest(&mut self, manifest: CdcChunkManifest) -> Result<(), GDriveError> {
+        if manifest.file_id.trim().is_empty() {
+            return Err(GDriveError::InvalidFileId(manifest.file_id));
+        }
+        manifest.config.validate()?;
+        let mut expected_offset: u64 = 0;
+        for span in &manifest.chunks {
+            if !is_valid_sha256_hex(&span.sha256_hex) {
+                return Err(GDriveError::PathTraversal {
+                    path: format!("invalid manifest chunk digest: {:?}", span.sha256_hex),
+                });
+            }
+            if span.offset != expected_offset {
+                return Err(GDriveError::Protocol(format!(
+                    "non-contiguous manifest chunk offset for {}: expected {}, got {}",
+                    manifest.file_id, expected_offset, span.offset
+                )));
+            }
+            if !self.has_chunk(&span.sha256_hex) {
+                return Err(GDriveError::NotFound(format!(
+                    "missing CDC chunk {} for manifest {}",
+                    span.sha256_hex, manifest.file_id
+                )));
+            }
+            expected_offset = expected_offset.saturating_add(span.length as u64);
+        }
+        if expected_offset != manifest.total_size {
+            return Err(GDriveError::Protocol(format!(
+                "manifest size mismatch for {}: chunks sum to {}, total_size={}",
+                manifest.file_id, expected_offset, manifest.total_size
+            )));
+        }
+        self.manifests.insert(manifest.file_id.clone(), manifest);
+        self.recompute_ref_counts();
+        Ok(())
+    }
+
+    /// Lists all stored [`CdcChunkManifest`] entries in deterministic `file_id` order.
+    pub fn list_manifests(&self) -> Vec<CdcChunkManifest> {
+        self.manifests.values().cloned().collect()
+    }
+
+    /// Returns the sorted set of all valid chunk SHA-256 digests currently present on disk.
+    pub fn list_chunk_digests(&self) -> BTreeSet<String> {
+        self.chunks
+            .keys()
+            .filter(|digest| is_valid_sha256_hex(digest) && self.chunk_path(digest).exists())
+            .cloned()
+            .collect()
+    }
+
     fn recompute_ref_counts(&mut self) {
         for entry in self.chunks.values_mut() {
             entry.ref_count = 0;
@@ -966,4 +1098,33 @@ impl CdcChunkStore {
             }
         }
     }
+}
+
+/// Returns `true` iff `s` is a canonical lowercase 64-character hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+static CDC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Writes an immutable content-addressed chunk via sibling temp file + atomic `rename`
+/// (avoiding per-chunk fsync storms; durability barrier is enforced on `save_index()`).
+fn write_chunk_atomically(dest_path: &Path, bytes: &[u8]) -> Result<(), GDriveError> {
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = CDC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chunk");
+    let tmp_path = dest_path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    if let Err(err) = fs::write(&tmp_path, bytes).and_then(|()| fs::rename(&tmp_path, dest_path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(GDriveError::Io(err));
+    }
+    Ok(())
 }

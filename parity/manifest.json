@@ -1092,6 +1092,166 @@
       "id": "218_pass10_full_stack_crypt_acl_throttle_metrics_e2e",
       "description": "Complete Pass 10 E2E combining zero-knowledge encrypted Drive folder overlay, Workspace Shared Drives ACL role guards, scheduled throttler, and Prometheus /metrics scrape",
       "fixture": "fixtures/218_pass10_full_stack_crypt_acl_throttle_metrics_e2e.json"
+    },
+    {
+      "id": "219_lan_sync_hmac_challenge_response_mutual_auth_handshake",
+      "description": "Live loopback TCP mutual HMAC-SHA256 challenge-response handshake, session nonce uniqueness, and PSK Debug redaction",
+      "fixture": "fixtures/219_lan_sync_hmac_challenge_response_mutual_auth_handshake.json"
+    },
+    {
+      "id": "220_lan_sync_wrong_psk_and_unauthenticated_peer_rejected",
+      "description": "Live loopback TCP strictly rejects wrong client PSK, mismatched workspace ID, rogue wrong-PSK server, and unauthenticated HaveWantReq bypass with 0 bytes served",
+      "fixture": "fixtures/220_lan_sync_wrong_psk_and_unauthenticated_peer_rejected.json"
+    },
+    {
+      "id": "221_lan_sync_full_file_pull_zero_drive_api_bytes",
+      "description": "Isolated LAN peers transfer full FastCDC file over loopback TCP reconstructing exact verified file with 0 Drive API bytes downloaded (100% WAN offload)",
+      "fixture": "fixtures/221_lan_sync_full_file_pull_zero_drive_api_bytes.json"
+    },
+    {
+      "id": "222_lan_sync_partial_delta_have_want_only_missing_chunks",
+      "description": "Pulling peer holding v1 sends HAVE/WANT manifest and transfers only modified FastCDC delta chunks over TCP (>85% local reuse, 0 Drive WAN bytes)",
+      "fixture": "fixtures/222_lan_sync_partial_delta_have_want_only_missing_chunks.json"
+    },
+    {
+      "id": "223_lan_sync_corrupt_chunk_sha256_rejected_over_tcp",
+      "description": "1-bit wire corruption injected during live TCP chunk transfer is caught by receiver SHA-256 verification before writing anything to local CAS",
+      "fixture": "fixtures/223_lan_sync_corrupt_chunk_sha256_rejected_over_tcp.json"
+    },
+    {
+      "id": "224_lan_sync_duplicate_chunks_in_manifest_deduplicated_on_wire",
+      "description": "Repeated identical blocks in a FastCDC manifest are deduplicated in HAVE/WANT so each unique missing chunk transfers once over TCP",
+      "fixture": "fixtures/224_lan_sync_duplicate_chunks_in_manifest_deduplicated_on_wire.json"
+    },
+    {
+      "id": "225_lan_sync_empty_file_and_single_tiny_chunk_roundtrip",
+      "description": "Zero-byte empty files and sub-min-size tiny files round-trip cleanly over authenticated LAN TCP without stalls",
+      "fixture": "fixtures/225_lan_sync_empty_file_and_single_tiny_chunk_roundtrip.json"
+    },
+    {
+      "id": "226_lan_sync_malicious_digest_path_traversal_blocked",
+      "description": "Adversarial path-traversal digests, non-canonical hex hashes, and oversized wire frame headers are rejected prior to disk access or allocation",
+      "fixture": "fixtures/226_lan_sync_malicious_digest_path_traversal_blocked.json"
+    },
+    {
+      "id": "227_lan_sync_concurrent_multi_peer_pulls_isolated_cas",
+      "description": "Four isolated peer clients concurrently pull verified FastCDC files from one serving peer over loopback TCP with exact atomic server counters",
+      "fixture": "fixtures/227_lan_sync_concurrent_multi_peer_pulls_isolated_cas.json"
+    },
+    {
+      "id": "228_lan_sync_partial_peer_availability_hybrid_wan_fallback",
+      "description": "When a LAN peer only holds a subset of chunks, pulling peer offloads available blocks over LAN and fetches only missing byte ranges via Drive HTTP Range",
+      "fixture": "fixtures/228_lan_sync_partial_peer_availability_hybrid_wan_fallback.json"
+    },
+    {
+      "id": "229_lan_sync_large_multimegabyte_fastcdc_streaming_pull",
+      "description": "2 MiB FastCDC binary payload transfers and SHA-256 verifies over live authenticated loopback TCP within generous debug/release budgets with 0 WAN bytes",
+      "fixture": "fixtures/229_lan_sync_large_multimegabyte_fastcdc_streaming_pull.json"
+    },
+    {
+      "id": "230_lan_sync_cross_file_chunk_reuse_zero_retransfer",
+      "description": "Pulling a second file sharing >90% FastCDC chunks with a previously pulled file reuses cached chunks locally and transfers only unique delta chunks",
+      "fixture": "fixtures/230_lan_sync_cross_file_chunk_reuse_zero_retransfer.json"
+    },
+    {
+      "id": "231_lan_sync_manifest_discovery_and_missing_file_error",
+      "description": "Authenticated ListManifests returns deterministic ordered manifests (all or filtered by fileId) and nonexistent fileId returns typed NotFound error",
+      "fixture": "fixtures/231_lan_sync_manifest_discovery_and_missing_file_error.json"
+    },
+    {
+      "id": "232_lan_sync_replay_nonce_isolation_and_frame_validation",
+      "description": "Replaying a captured HMAC-SHA256 client response fails against fresh per-connection server nonces and unknown GDLAN1 wire frame types are rejected",
+      "fixture": "fixtures/232_lan_sync_replay_nonce_isolation_and_frame_validation.json"
+    },
+    {
+      "id": "233_lan_sync_persisted_cas_reopen_after_lan_pull",
+      "description": "LAN-pulled chunks and manifests persist across CdcChunkStore restart and subsequent pull hits 100% local HAVE with 0 LAN bytes transferred",
+      "fixture": "fixtures/233_lan_sync_persisted_cas_reopen_after_lan_pull.json"
+    },
+    {
+      "id": "234_lan_sync_with_live_http_drive_zero_wan_download_e2e",
+      "description": "End-to-end LiveMockDriveServer + Peer A + Peer B proves Peer B reconstructs a Drive file via LAN with 0 Drive HTTP bytes and valid lan_peer_pull audit entry",
+      "fixture": "fixtures/234_lan_sync_with_live_http_drive_zero_wan_download_e2e.json"
+    },
+    {
+      "id": "235_audit_log_hash_chain_genesis_and_all_ten_actions",
+      "description": "All 10 security-relevant sync actions chain deterministically from 64-zero genesis prev_hash with contiguous seq 1..=10 and valid SHA-256 entry hashes",
+      "fixture": "fixtures/235_audit_log_hash_chain_genesis_and_all_ten_actions.json"
+    },
+    {
+      "id": "236_audit_log_tampered_payload_field_detected",
+      "description": "Mutating any single SQLite column (actor, action, path, content_hash, timestamp, epoch, detail) is detected by verify-chain",
+      "fixture": "fixtures/236_audit_log_tampered_payload_field_detected.json"
+    },
+    {
+      "id": "237_audit_log_deleted_first_middle_and_renumbered_rows_detected",
+      "description": "Deleting row 1 (genesis break), deleting a middle row (sequence gap + link break), and delete-plus-renumber cover-ups are all caught by verify-chain",
+      "fixture": "fixtures/237_audit_log_deleted_first_middle_and_renumbered_rows_detected.json"
+    },
+    {
+      "id": "238_audit_log_reordered_and_swapped_rows_detected",
+      "description": "Swapping or reordering rows (both raw and with renumbered sequences) is caught by verify-chain with link and entry hash violations",
+      "fixture": "fixtures/238_audit_log_reordered_and_swapped_rows_detected.json"
+    },
+    {
+      "id": "239_audit_log_sqlite_append_only_triggers_block_update_delete",
+      "description": "SQLite BEFORE UPDATE and BEFORE DELETE append-only triggers actively abort direct modifications to compliance_audit_log",
+      "fixture": "fixtures/239_audit_log_sqlite_append_only_triggers_block_update_delete.json"
+    },
+    {
+      "id": "240_audit_log_tail_truncation_caught_by_chain_anchor",
+      "description": "Deleting latest tail rows is detected immediately when verifying against a persisted external AuditChainAnchor (seq + head_hash)",
+      "fixture": "fixtures/240_audit_log_tail_truncation_caught_by_chain_anchor.json"
+    },
+    {
+      "id": "241_audit_log_filter_since_until_action_actor_and_path_prefix",
+      "description": "Compliance audit queries filter accurately by --since/--until ISO-8601 timestamps, multi-action lists, actor, path prefix, and limit in seq ASC order",
+      "fixture": "fixtures/241_audit_log_filter_since_until_action_actor_and_path_prefix.json"
+    },
+    {
+      "id": "242_audit_log_export_json_jsonl_and_csv_roundtrip",
+      "description": "Audit export formats (json, jsonl, csv) round-trip cleanly with RFC 4180 quoting for commas, embedded quotes, newlines, and UTF-8 paths",
+      "fixture": "fixtures/242_audit_log_export_json_jsonl_and_csv_roundtrip.json"
+    },
+    {
+      "id": "243_audit_log_csv_formula_injection_neutralized",
+      "description": "OWASP CWE-1236 CSV formula-injection payloads (=, +, -, @, tab, CR, leading-space formulas) are safely neutralized with leading apostrophe and RFC 4180 quoting",
+      "fixture": "fixtures/243_audit_log_csv_formula_injection_neutralized.json"
+    },
+    {
+      "id": "244_audit_log_secret_redaction_and_chain_integrity",
+      "description": "OAuth Bearer tokens, refresh tokens, and client secrets are automatically redacted prior to hashing while preserving 100% chain verification validity",
+      "fixture": "fixtures/244_audit_log_secret_redaction_and_chain_integrity.json"
+    },
+    {
+      "id": "245_audit_log_iso8601_utc_leap_year_and_epoch_parsing",
+      "description": "Pure-Rust UTC ISO-8601 codec handles epoch 0, leap days, fractional seconds, timezone offsets, date-only inputs, and rejects invalid calendar dates",
+      "fixture": "fixtures/245_audit_log_iso8601_utc_leap_year_and_epoch_parsing.json"
+    },
+    {
+      "id": "246_audit_log_persistence_across_sqlite_wal_reopen_and_empty_chain",
+      "description": "Empty compliance log verifies cleanly against genesis hash and appends continue seamlessly across repeated SQLite WAL close/reopen cycles",
+      "fixture": "fixtures/246_audit_log_persistence_across_sqlite_wal_reopen_and_empty_chain.json"
+    },
+    {
+      "id": "247_audit_log_live_sync_records_upload_download_trash_merge_conflict_acl",
+      "description": "Real DiskSyncClient against LiveMockDriveServer records upload, download, trash, semantic_merge, conflict_copy, acl_denied, and mass_delete_tripped in one valid hash chain",
+      "fixture": "fixtures/247_audit_log_live_sync_records_upload_download_trash_merge_conflict_acl.json"
+    },
+    {
+      "id": "248_audit_log_vault_encrypt_and_lan_peer_pull_chain_integration",
+      "description": "Zero-knowledge vault_encrypt and authenticated LAN lan_peer_pull chain continuously inside the same SQLite WAL compliance audit log",
+      "fixture": "fixtures/248_audit_log_vault_encrypt_and_lan_peer_pull_chain_integration.json"
+    },
+    {
+      "id": "249_audit_log_large_chain_5000_entries_append_and_verify",
+      "description": "5,000-entry compliance hash chain batch-appends and verifies cleanly within generous debug/release budgets and pinpoints 1-character tamper at seq #2500",
+      "fixture": "fixtures/249_audit_log_large_chain_5000_entries_append_and_verify.json"
+    },
+    {
+      "id": "250_pass11_full_stack_lan_sync_and_compliance_audit_e2e",
+      "description": "Complete Pass 11 E2E combining LiveMockDriveServer, zero-knowledge vault encryption, authenticated LAN FastCDC pull (0 WAN bytes), rogue peer rejection, formula-safe CSV audit export, and post-tamper verify-chain failure",
+      "fixture": "fixtures/250_pass11_full_stack_lan_sync_and_compliance_audit_e2e.json"
     }
   ]
 }

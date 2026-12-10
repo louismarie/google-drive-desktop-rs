@@ -2300,3 +2300,229 @@ fn live_pass10_scheduled_throttle_and_prometheus_metrics_scrape_e2e() {
     assert!(payload.contains("gdrive_sync_errors_total 1"));
     assert!(payload.contains("gdrive_throttle_paused 1"));
 }
+
+#[test]
+fn live_pass11_lan_peer_fastcdc_zero_wan_download_and_fault_rejection() {
+    use gdrive_desktop_core::{
+        CdcChunkStore, FastCdcConfig, GDriveError, LanPeerConfig, LanPullAuditContext,
+        LanSyncClient, LanSyncServer, SyncDb,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let server = LiveMockDriveServer::start().unwrap();
+
+    // Seed a 180 KiB binary file on Drive v3 HTTP server.
+    let mut payload_v1 = Vec::with_capacity(180 * 1024);
+    let mut s: u64 = 0x55aa_1122_3344_7788;
+    while payload_v1.len() < 180 * 1024 {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        payload_v1.extend_from_slice(&s.to_le_bytes());
+    }
+    let fid = "f_lan_big";
+    let df = DriveFile::regular(fid, "ModelWeights.bin", md5_hex(&payload_v1))
+        .with_size(payload_v1.len() as u64);
+    server.seed_file(df, payload_v1.clone());
+
+    // Peer A syncs from Drive HTTP and indexes into its local FastCDC CAS store.
+    let peer_a_root = tmp.path().join("peer_a");
+    let peer_a_db = peer_a_root.join(".gdrive-sync.db");
+    let mut client_a = DiskSyncClient::open(
+        &peer_a_root,
+        &peer_a_db,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        SyncPlanConfig::default(),
+    )
+    .unwrap();
+    let rep_a = client_a.sync_once().unwrap();
+    assert_eq!(rep_a.downloads, 1);
+
+    let cas_a = peer_a_root.join(".gdrive-cas");
+    let cdc_cfg = FastCdcConfig::compact();
+    let mut store_a = CdcChunkStore::open(&cas_a, cdc_cfg).unwrap();
+    let a_bytes = fs::read(peer_a_root.join("ModelWeights.bin")).unwrap();
+    store_a.put_file(fid, &a_bytes).unwrap();
+    store_a.save_index().unwrap();
+
+    // Start Peer A authenticated LAN server.
+    let lan_srv = LanSyncServer::start(
+        &cas_a,
+        cdc_cfg,
+        LanPeerConfig::loopback("peer-a", "corp-ws", "workspace-lan-secret"),
+    )
+    .unwrap();
+
+    // Peer B pulls via LAN without making ANY Drive HTTP media request!
+    let peer_b_root = tmp.path().join("peer_b");
+    fs::create_dir_all(&peer_b_root).unwrap();
+    let mut store_b = CdcChunkStore::open(&peer_b_root.join(".gdrive-cas"), cdc_cfg).unwrap();
+    let mut db_b = SyncDb::open(&peer_b_root.join(".gdrive-sync.db")).unwrap();
+
+    let lan_client = LanSyncClient::new("peer-b", "corp-ws", "workspace-lan-secret", 10).unwrap();
+    let out_b = peer_b_root.join("ModelWeights.bin");
+    let audit_ctx = LanPullAuditContext {
+        actor: "peer-b@corp.example",
+        logical_path: "ModelWeights.bin",
+    };
+    let pulled = lan_client
+        .pull_file_by_id_audited(
+            lan_srv.addr(),
+            &mut store_b,
+            &mut db_b,
+            fid,
+            &audit_ctx,
+            Some(&out_b),
+        )
+        .unwrap();
+
+    assert!(pulled.report.fully_reconstructed);
+    assert_eq!(pulled.report.drive_api_bytes_downloaded, 0);
+    assert_eq!(pulled.report.wan_offload_bps, 10_000);
+    assert_eq!(fs::read(&out_b).unwrap(), payload_v1);
+    assert!(pulled.audit_entry.is_some());
+    assert!(db_b.verify_compliance_audit_chain(None).unwrap().valid);
+
+    // Wrong-key rogue Peer C is strictly rejected.
+    let rogue = LanSyncClient::new("peer-c", "corp-ws", "wrong-key", 5).unwrap();
+    let mut store_c = CdcChunkStore::open(&tmp.path().join("cas_c"), cdc_cfg).unwrap();
+    assert!(matches!(
+        rogue.pull_file_by_id(lan_srv.addr(), &mut store_c, fid, None),
+        Err(GDriveError::Auth { .. })
+    ));
+
+    lan_srv.shutdown();
+}
+
+#[test]
+fn live_pass11_compliance_audit_chain_full_sync_lifecycle_and_tamper_detection() {
+    use gdrive_desktop_core::{
+        AuditAction, AuditExportFormat, AuditQueryFilter, EncryptedVault, FileCapabilities,
+        SharedDrive, SharedDriveRole, VaultInitOptions,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let server = LiveMockDriveServer::start().unwrap();
+
+    server.register_shared_drive(
+        SharedDrive::new("sd_ro", "LegalArchive").with_role(SharedDriveRole::Reader),
+    );
+    let mut ro_doc =
+        DriveFile::regular("f_ro", "Contract.txt", md5_hex(b"canonical-contract")).with_size(18);
+    ro_doc.drive_id = Some("sd_ro".into());
+    ro_doc.parents = vec!["sd_ro".into()];
+    ro_doc.capabilities = Some(FileCapabilities::read_only());
+    server.seed_file(ro_doc, b"canonical-contract".to_vec());
+
+    let json_base = br#"{"env":"prod","replicas":2}"#;
+    server.seed_file(
+        DriveFile::regular("f_cfg", "config.json", md5_hex(json_base))
+            .with_size(json_base.len() as u64),
+        json_base.to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_trash", "obsolete.txt", md5_hex(b"old")).with_size(3),
+        b"old".to_vec(),
+    );
+
+    let root = tmp.path().join("sync_root");
+    let db_path = root.join(".gdrive-sync.db");
+    let cfg = SyncPlanConfig {
+        semantic_auto_merge: true,
+        ..SyncPlanConfig::default()
+    };
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        cfg,
+    )
+    .unwrap();
+    client
+        .db_mut()
+        .set_account_id("compliance@example.com")
+        .unwrap();
+
+    // Round 1: initial downloads.
+    client.sync_once().unwrap();
+
+    // Round 2: new local upload + read-only edit (acl_denied) + remote trash + 3-way JSON semantic merge!
+    fs::write(root.join("My Drive/new_report.txt"), b"report-v1").unwrap();
+    fs::write(
+        root.join("Shared Drives/LegalArchive/Contract.txt"),
+        b"illegal-edit",
+    )
+    .unwrap();
+    fs::write(
+        root.join("My Drive/config.json"),
+        br#"{"env":"prod","replicas":5}"#,
+    )
+    .unwrap();
+    let remote_cfg = br#"{"env":"prod","replicas":2,"region":"eu-west"}"#;
+    server.seed_file(
+        DriveFile::regular("f_cfg", "config.json", md5_hex(remote_cfg))
+            .with_size(remote_cfg.len() as u64),
+        remote_cfg.to_vec(),
+    );
+    server.trash_file("f_trash");
+
+    client.sync_once().unwrap();
+
+    // Also record a zero-knowledge `vault_encrypt` into the same hash chain.
+    let (vault, _) = EncryptedVault::init_new(
+        "Secrets",
+        "audit-vault-pass",
+        &VaultInitOptions {
+            kdf_iterations: 1_000,
+            ..VaultInitOptions::default()
+        },
+    )
+    .unwrap();
+    vault
+        .encrypt_bytes_audited(
+            client.db_mut(),
+            "compliance@example.com",
+            "Secrets/keys.txt",
+            b"sensitive-material",
+        )
+        .unwrap();
+
+    // Verify all expected compliance actions exist and chain verifies 100%!
+    let all = client
+        .db()
+        .query_compliance_audit(&AuditQueryFilter::default())
+        .unwrap();
+    let seen_actions: std::collections::BTreeSet<AuditAction> =
+        all.iter().map(|e| e.action).collect();
+    assert!(seen_actions.contains(&AuditAction::Download));
+    assert!(seen_actions.contains(&AuditAction::Upload));
+    assert!(seen_actions.contains(&AuditAction::Trash));
+    assert!(seen_actions.contains(&AuditAction::SemanticMerge));
+    assert!(seen_actions.contains(&AuditAction::AclDenied));
+    assert!(seen_actions.contains(&AuditAction::VaultEncrypt));
+
+    let verify_ok = client.db().verify_compliance_audit_chain(None).unwrap();
+    assert!(verify_ok.valid, "violations: {:?}", verify_ok.violations);
+    assert_eq!(verify_ok.total_entries, all.len());
+
+    let csv = client
+        .db()
+        .export_compliance_audit(&AuditQueryFilter::default(), AuditExportFormat::Csv)
+        .unwrap();
+    assert!(csv.lines().count() == all.len() + 1);
+
+    // Tamper with a historical row -> verify_compliance_audit_chain MUST catch it!
+    drop(client);
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch("DROP TRIGGER trg_compliance_audit_no_update;")
+        .unwrap();
+    raw.execute(
+        "UPDATE compliance_audit_log SET actor = 'attacker' WHERE seq = 1",
+        [],
+    )
+    .unwrap();
+    let reopened = gdrive_desktop_core::SyncDb::open(&db_path).unwrap();
+    let verify_bad = reopened.verify_compliance_audit_chain(None).unwrap();
+    assert!(!verify_bad.valid);
+    assert!(!verify_bad.violations.is_empty());
+}

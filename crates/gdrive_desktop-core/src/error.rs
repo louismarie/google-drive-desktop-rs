@@ -110,6 +110,12 @@ pub enum GDriveError {
     #[error("bandwidth throttler paused: {0}")]
     TransferPaused(String),
 
+    #[error("LAN peer sync error: {0}")]
+    LanSync(String),
+
+    #[error("compliance audit chain integrity error: {0}")]
+    AuditChain(String),
+
     #[error(
         "mass-delete safety circuit breaker tripped: {total_deletes}/{baseline_active} ({delete_percent_x100} bps) exceeds --max-delete-percent {max_delete_percent}% (pass --allow-mass-delete to confirm)"
     )]
