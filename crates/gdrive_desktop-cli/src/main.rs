@@ -1386,6 +1386,9 @@ fn scan_remote_dir(
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         });
     }
     Ok(RemoteScan {
@@ -1436,6 +1439,9 @@ fn scan_local_dir(
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         });
     }
     Ok(LocalScan { files, id_to_rel })

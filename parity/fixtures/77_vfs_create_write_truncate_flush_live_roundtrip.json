@@ -1,0 +1,7 @@
+{
+  "kind": "vfs_create_write_truncate_flush_live_roundtrip",
+  "file_name": "Draft.txt",
+  "initial_write": "Hello World Extended",
+  "truncate_len": 11,
+  "append_bytes": " Rust!"
+}

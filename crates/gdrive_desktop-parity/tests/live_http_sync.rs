@@ -1659,3 +1659,216 @@ fn live_quota_exceeded_pauses_uploads_keeps_downloads_and_auto_resumes_after_del
     assert_eq!(about.storage_quota.limit, Some(100));
     assert_eq!(about.storage_quota.usage_in_drive, 63); // 13 (RemoteNote) + 50 (PendingUpload)
 }
+
+#[test]
+fn live_vfs_http_roundtrip_hydration_range_write_flush_and_rbac() {
+    use gdrive_desktop_core::{
+        CasStore, DriveVfs, VfsConfig, VfsErrno, VfsHydrationMode, VfsOpenFlags, ROOT_INODE,
+    };
+
+    let server = LiveMockDriveServer::start().unwrap();
+    server.register_shared_drive(
+        SharedDrive::new("sd_ro", "Legal").with_role(SharedDriveRole::Reader),
+    );
+    server.seed_file(
+        DriveFile::regular("f1", "Report.pdf", ""),
+        b"PDF-ONE-PAYLOAD-0123456789".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f2", "Report.pdf", ""),
+        b"PDF-ONE-PAYLOAD-0123456789".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::regular("f_ro", "Immutable.txt", "").with_drive("sd_ro"),
+        b"cannot-modify-me".to_vec(),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let cas = CasStore::open(&tmp.path().join("cas")).unwrap();
+    let mut vfs = DriveVfs::mount_live(
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        VfsConfig::default(),
+        cas,
+    )
+    .unwrap();
+
+    // Exact duplicate disambiguation across lookup & readdir.
+    let my_drive = vfs.resolve_path("My Drive").unwrap();
+    let a1 = vfs.lookup(my_drive, "Report.pdf").unwrap();
+    let a2 = vfs.lookup(my_drive, "Report (f2).pdf").unwrap();
+    assert_eq!(a1.file_id.as_deref(), Some("f1"));
+    assert_eq!(a2.file_id.as_deref(), Some("f2"));
+
+    // Transparent Stream Files hydration + CAS deduplication (2 files -> 1 physical blob!).
+    assert_eq!(
+        vfs.read(a1.ino, 0, 64).unwrap(),
+        b"PDF-ONE-PAYLOAD-0123456789"
+    );
+    assert_eq!(
+        vfs.read(a2.ino, 0, 64).unwrap(),
+        b"PDF-ONE-PAYLOAD-0123456789"
+    );
+    assert_eq!(vfs.cas_stats().unique_blobs, 1);
+
+    // COW edit + flush on f2 updates only f2 on server!
+    let fh = vfs.open(a2.ino, VfsOpenFlags::read_write()).unwrap();
+    vfs.write_fh(fh, 0, b"PDF-TWO").unwrap();
+    let fl = vfs.flush(a2.ino).unwrap();
+    vfs.release(fh).unwrap();
+    assert!(fl.uploaded_to_remote);
+    assert_eq!(
+        server.get_content("f2").unwrap(),
+        b"PDF-TWO-PAYLOAD-0123456789"
+    );
+    assert_eq!(
+        server.get_content("f1").unwrap(),
+        b"PDF-ONE-PAYLOAD-0123456789"
+    );
+
+    // Read-only Shared Drive returns EACCES with zero 403s on server.
+    let ro_ino = vfs
+        .resolve_path("Shared Drives/Legal/Immutable.txt")
+        .unwrap();
+    assert_eq!(vfs.read(ro_ino, 0, 64).unwrap(), b"cannot-modify-me");
+    assert_eq!(
+        vfs.write(ro_ino, 0, b"x").err().map(|e| e.errno),
+        Some(VfsErrno::Eacces)
+    );
+    assert_eq!(server.permission_denied_count(), 0);
+
+    // RangeHttp partial read mode hits HTTP 206 Partial Content!
+    let cas_r = CasStore::open(&tmp.path().join("cas_range")).unwrap();
+    let mut vfs_range = DriveVfs::mount_live(
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        VfsConfig {
+            tree_config: TreeConfig::default(),
+            hydration_mode: VfsHydrationMode::RangeHttp,
+        },
+        cas_r,
+    )
+    .unwrap();
+    let r_ino = vfs_range.resolve_path("My Drive/Report.pdf").unwrap();
+    assert_eq!(vfs_range.read(r_ino, 8, 7).unwrap(), b"PAYLOAD");
+    assert!(server.range_requests_served() >= 1);
+    let _ = ROOT_INODE;
+}
+
+#[test]
+fn live_http_comments_labels_app_properties_and_cross_drive_shortcuts() {
+    use gdrive_desktop_core::{
+        diff_properties, CasStore, CommentAuthor, CommentExportFormat, CommentExportOptions,
+        DriveComment, DriveLabelField, DriveVfs, FileMetadataPatch, LabelModification, VfsConfig,
+        VfsErrno, MIME_GOOGLE_DOC,
+    };
+    use std::collections::BTreeMap;
+
+    let server = LiveMockDriveServer::start().unwrap();
+    server.register_shared_drive(
+        SharedDrive::new("sd_ro", "Archive").with_role(SharedDriveRole::Reader),
+    );
+    server.seed_file(
+        DriveFile::regular("doc_1", "Spec", "")
+            .with_mime_type(MIME_GOOGLE_DOC)
+            .with_app_property("env", "staging"),
+        b"spec-text".to_vec(),
+    );
+    server.seed_comment(
+        "doc_1",
+        DriveComment {
+            id: "c_1".into(),
+            created_time: "2026-06-01T00:00:00Z".into(),
+            modified_time: "2026-06-01T00:00:00Z".into(),
+            author: CommentAuthor {
+                display_name: "Reviewer".into(),
+                email_address: None,
+                me: false,
+            },
+            content: "Looks solid".into(),
+            html_content: None,
+            resolved: false,
+            deleted: false,
+            quoted_file_content: None,
+            anchor: None,
+            replies: Vec::new(),
+        },
+    );
+    server.seed_file(
+        DriveFile::regular("ro_target", "Contract.pdf", "").with_drive("sd_ro"),
+        b"contract-bytes".to_vec(),
+    );
+    server.seed_file(
+        DriveFile::shortcut("sc_xdrive", "ContractLink", "ro_target", None),
+        Vec::new(),
+    );
+
+    let http = fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY);
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Export Workspace doc + comments sidecar.
+    let (_, sidecar, count) = http
+        .export_workspace_with_comments(
+            "doc_1",
+            "Spec",
+            MIME_GOOGLE_DOC,
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            &tmp.path().join("Spec.docx"),
+            CommentExportFormat::Markdown,
+            &CommentExportOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(fs::read_to_string(sidecar.unwrap())
+        .unwrap()
+        .contains("Looks solid"));
+
+    // 2. Sync appProperties (update + delete) & modifyLabels.
+    let mut cur = BTreeMap::new();
+    cur.insert("env".into(), "staging".into());
+    let mut desired = BTreeMap::new();
+    desired.insert("release".into(), "pass6".into());
+    let patched = http
+        .patch_file_metadata(
+            "doc_1",
+            &FileMetadataPatch {
+                app_properties: diff_properties(&cur, &desired),
+                ..FileMetadataPatch::default()
+            },
+        )
+        .unwrap();
+    assert!(!patched.app_properties.contains_key("env"));
+    assert_eq!(
+        patched.app_properties.get("release").map(String::as_str),
+        Some("pass6")
+    );
+
+    let mut lfields = BTreeMap::new();
+    lfields.insert(
+        "tier".into(),
+        DriveLabelField {
+            id: "tier".into(),
+            value_type: "text".into(),
+            values: vec!["P0".into()],
+        },
+    );
+    let labels = http
+        .modify_labels(
+            "doc_1",
+            &[LabelModification {
+                label_id: "lbl_ops".into(),
+                remove_label: false,
+                field_modifications: lfields,
+            }],
+        )
+        .unwrap();
+    assert_eq!(labels.labels.len(), 1);
+
+    // 3. Cross-drive shortcut read succeeds while write enforces target Shared Drive Reader EACCES!
+    let cas = CasStore::open(&tmp.path().join("cas")).unwrap();
+    let mut vfs = DriveVfs::mount_live(http, VfsConfig::default(), cas).unwrap();
+    let sc_ino = vfs.resolve_path("My Drive/ContractLink").unwrap();
+    assert_eq!(vfs.read(sc_ino, 0, 64).unwrap(), b"contract-bytes");
+    assert_eq!(
+        vfs.write(sc_ino, 0, b"nope").err().map(|e| e.errno),
+        Some(VfsErrno::Eacces)
+    );
+}

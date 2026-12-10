@@ -1,7 +1,8 @@
 use gdrive_desktop_core::{
-    effective_capabilities, md5_hex, sha256_hex, AboutInfo, AboutUser, ChangeListPage, DriveChange,
-    DriveFile, DriveRevision, FileCapabilities, SharedDrive, SharedDriveRole, StorageQuota,
-    MIME_OCTET_STREAM,
+    effective_capabilities, md5_hex, sha256_hex, AboutInfo, AboutUser, ChangeListPage,
+    CommentAuthor, DriveChange, DriveComment, DriveFile, DriveLabel, DriveLabelInfo, DriveRevision,
+    FileCapabilities, LabelModification, QuotedFileContent, SharedDrive, SharedDriveRole,
+    ShortcutDetails, StorageQuota, MIME_OCTET_STREAM,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -41,12 +42,14 @@ struct MockServerState {
     files: BTreeMap<String, DriveFile>,
     contents: BTreeMap<String, Vec<u8>>,
     revisions: BTreeMap<String, Vec<ServerRevision>>,
+    comments: BTreeMap<String, Vec<DriveComment>>,
     export_payloads: BTreeMap<(String, String), Vec<u8>>,
     shared_drives: BTreeMap<String, SharedDrive>,
     change_log: Vec<DriveChange>,
     sessions: BTreeMap<String, ServerUploadSession>,
     next_file_seq: u64,
     next_session_seq: u64,
+    next_comment_seq: u64,
     forced_page_size: Option<usize>,
     corrupt_download_id: Option<String>,
     fault_queue: VecDeque<InjectedFault>,
@@ -69,6 +72,9 @@ struct MockServerState {
     unauthorized_401_count: usize,
     revisions_served_count: usize,
     about_requests_served: usize,
+    comments_served_count: usize,
+    labels_modified_count: usize,
+    metadata_creates_served: usize,
     /// When `Some(tok)`, all `/drive/v3/*` and `/upload/*` endpoints require `Authorization: Bearer <tok>`.
     required_bearer_token: Option<String>,
     /// Optional OAuth2 refresh rule: `(expected_refresh_token, new_access_token, rotated_refresh_token)`.
@@ -603,6 +609,40 @@ impl LiveMockDriveServer {
             .map(|st| st.unauthorized_401_count)
             .unwrap_or(0)
     }
+
+    /// Seeds a Drive v3 comment (with optional replies) onto `file_id`.
+    pub fn seed_comment(&self, file_id: &str, comment: DriveComment) {
+        if let Ok(mut st) = self.state.lock() {
+            st.comments
+                .entry(file_id.to_string())
+                .or_default()
+                .push(comment);
+        }
+    }
+
+    /// Returns how many `comments.list` / `comments.create` calls were served.
+    pub fn comments_served_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.comments_served_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many `modifyLabels` calls were served.
+    pub fn labels_modified_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.labels_modified_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many metadata-only `POST /drive/v3/files` calls were served.
+    pub fn metadata_creates_served(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.metadata_creates_served)
+            .unwrap_or(0)
+    }
 }
 
 impl Drop for LiveMockDriveServer {
@@ -870,6 +910,7 @@ fn route_request(
         }
         ("GET", "/drive/v3/changes") => handle_changes_list(req, &mut st),
         ("GET", "/drive/v3/files") => handle_files_list(req, &st),
+        ("POST", "/drive/v3/files") => handle_file_create_metadata(req, &mut st),
         ("POST", "/upload/drive/v3/files") => handle_upload_init(req, None, &mut st, base_url),
         _ => {
             if let Some(file_id) = req.path.strip_prefix("/upload/drive/v3/files/") {
@@ -893,6 +934,18 @@ fn route_request(
                         } else if req.method == "PATCH" {
                             return handle_revision_patch(req, file_id, rev_id, &mut st);
                         }
+                    }
+                }
+                if let Some(file_id) = rest.strip_suffix("/comments") {
+                    if req.method == "GET" {
+                        return handle_comments_list(req, file_id, &mut st);
+                    } else if req.method == "POST" {
+                        return handle_comment_create(req, file_id, &mut st);
+                    }
+                }
+                if let Some(file_id) = rest.strip_suffix("/modifyLabels") {
+                    if req.method == "POST" {
+                        return handle_modify_labels(req, file_id, &mut st);
                     }
                 }
                 if let Some(file_id) = rest.strip_suffix("/export") {
@@ -1449,6 +1502,7 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
                 })
         });
 
+    let existing_meta = st.files.get(&file_id).cloned();
     let file = DriveFile {
         id: file_id,
         name: sess.name,
@@ -1463,6 +1517,15 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
         drive_id: sess.drive_id,
         shortcut_details: None,
         capabilities: inherited_caps,
+        app_properties: existing_meta
+            .as_ref()
+            .map(|f| f.app_properties.clone())
+            .unwrap_or_default(),
+        properties: existing_meta
+            .as_ref()
+            .map(|f| f.properties.clone())
+            .unwrap_or_default(),
+        label_info: existing_meta.and_then(|f| f.label_info),
     };
 
     let saved = st.upsert_file_and_content(file, sess.buffer);
@@ -1482,6 +1545,10 @@ struct PatchMetadataBody {
     trashed: Option<bool>,
     #[serde(rename = "mimeType", default)]
     mime_type: Option<String>,
+    #[serde(rename = "appProperties", default)]
+    app_properties: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    properties: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 fn handle_file_patch(req: &HttpRequest, file_id: &str, st: &mut MockServerState) -> HttpResponse {
@@ -1504,6 +1571,10 @@ fn handle_file_patch(req: &HttpRequest, file_id: &str, st: &mut MockServerState)
         st.permission_denied_count += 1;
         return permission_denied_response("User does not have canTrash/canDelete capability");
     }
+    if (body.app_properties.is_some() || body.properties.is_some()) && !caps.can_edit {
+        st.permission_denied_count += 1;
+        return permission_denied_response("User does not have canEdit capability for properties");
+    }
     if (req.query.contains_key("addParents") || req.query.contains_key("removeParents"))
         && !caps.can_move_item_within_drive
     {
@@ -1519,6 +1590,24 @@ fn handle_file_patch(req: &HttpRequest, file_id: &str, st: &mut MockServerState)
     }
     if let Some(mime) = body.mime_type {
         file.mime_type = mime;
+    }
+    if let Some(ap) = body.app_properties {
+        for (k, v) in ap {
+            if v.is_null() {
+                file.app_properties.remove(&k);
+            } else if let Some(s) = v.as_str() {
+                file.app_properties.insert(k, s.to_string());
+            }
+        }
+    }
+    if let Some(pr) = body.properties {
+        for (k, v) in pr {
+            if v.is_null() {
+                file.properties.remove(&k);
+            } else if let Some(s) = v.as_str() {
+                file.properties.insert(k, s.to_string());
+            }
+        }
     }
 
     if let Some(remove_raw) = req.query.get("removeParents") {
@@ -1689,6 +1778,261 @@ fn handle_revision_patch(
     }
     let val = serde_json::to_value(&rev.meta).unwrap_or_default();
     HttpResponse::json(200, &val)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateMetadataBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "mimeType", default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    parents: Option<Vec<String>>,
+    #[serde(rename = "driveId", default)]
+    drive_id: Option<String>,
+    #[serde(rename = "shortcutDetails", default)]
+    shortcut_details: Option<ShortcutDetails>,
+    #[serde(rename = "appProperties", default)]
+    app_properties: BTreeMap<String, String>,
+    #[serde(default)]
+    properties: BTreeMap<String, String>,
+}
+
+fn handle_file_create_metadata(req: &HttpRequest, st: &mut MockServerState) -> HttpResponse {
+    let parsed: CreateMetadataBody = if req.body.is_empty() {
+        CreateMetadataBody::default()
+    } else {
+        serde_json::from_slice(&req.body).unwrap_or_default()
+    };
+    let parents = parsed.parents.unwrap_or_default();
+    let drive_id = parsed.drive_id;
+
+    let can_add = if let Some(first_parent) = parents.first() {
+        if let Some(pf) = st.files.get(first_parent) {
+            effective_capabilities(pf, &st.shared_drives).can_add_children
+        } else if let Some(ref did) = drive_id {
+            st.shared_drives
+                .get(did)
+                .map(SharedDrive::effective_capabilities)
+                .map(|c| c.can_add_children)
+                .unwrap_or(true)
+        } else {
+            true
+        }
+    } else if let Some(ref did) = drive_id {
+        st.shared_drives
+            .get(did)
+            .map(SharedDrive::effective_capabilities)
+            .map(|c| c.can_add_children)
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    if !can_add {
+        st.permission_denied_count += 1;
+        return permission_denied_response(
+            "User does not have canAddChildren capability in target folder or Shared Drive",
+        );
+    }
+
+    st.next_file_seq += 1;
+    st.metadata_creates_served += 1;
+    let file_id = format!("srv_meta_{:04}", st.next_file_seq);
+    let inherited_caps = drive_id
+        .as_deref()
+        .and_then(|did| st.shared_drives.get(did))
+        .and_then(|sd| {
+            sd.capabilities
+                .or_else(|| sd.role.map(|r| r.capabilities()))
+        });
+    let file = DriveFile {
+        id: file_id,
+        name: parsed.name.unwrap_or_else(|| "Untitled".to_string()),
+        mime_type: parsed
+            .mime_type
+            .unwrap_or_else(|| MIME_OCTET_STREAM.to_string()),
+        parents,
+        md5_checksum: None,
+        sha256_checksum: None,
+        size: 0,
+        modified_time: String::new(),
+        version: Some(1),
+        trashed: false,
+        drive_id,
+        shortcut_details: parsed.shortcut_details,
+        capabilities: inherited_caps,
+        app_properties: parsed.app_properties,
+        properties: parsed.properties,
+        label_info: None,
+    };
+    let saved = st.upsert_file_and_content(file, Vec::new());
+    let val = serde_json::to_value(&saved).unwrap_or_default();
+    HttpResponse::json(200, &val)
+}
+
+fn handle_comments_list(
+    req: &HttpRequest,
+    file_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    if !st.files.contains_key(file_id) {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    }
+    st.comments_served_count += 1;
+    let include_deleted = req
+        .query
+        .get("includeDeleted")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let all_comments: Vec<DriveComment> = st
+        .comments
+        .get(file_id)
+        .map(|list| {
+            list.iter()
+                .filter(|c| include_deleted || !c.deleted)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let start = req
+        .query
+        .get("pageToken")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page_size = req
+        .query
+        .get("pageSize")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .max(1);
+    let effective = match st.forced_page_size {
+        Some(forced) => page_size.min(forced.max(1)),
+        None => page_size,
+    };
+    let clamped = start.min(all_comments.len());
+    let end = clamped.saturating_add(effective).min(all_comments.len());
+    let slice = all_comments.get(clamped..end).unwrap_or(&[]);
+    let next_token = if end < all_comments.len() {
+        Some(end.to_string())
+    } else {
+        None
+    };
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "comments".to_string(),
+        serde_json::to_value(slice).unwrap_or_default(),
+    );
+    if let Some(tok) = next_token {
+        map.insert("nextPageToken".to_string(), serde_json::Value::String(tok));
+    }
+    HttpResponse::json(200, &serde_json::Value::Object(map))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateCommentBody {
+    #[serde(default)]
+    content: String,
+    #[serde(rename = "quotedFileContent", default)]
+    quoted_file_content: Option<QuotedFileContent>,
+}
+
+fn handle_comment_create(
+    req: &HttpRequest,
+    file_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    if !st.files.contains_key(file_id) {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    }
+    let body: CreateCommentBody = serde_json::from_slice(&req.body).unwrap_or_default();
+    st.next_comment_seq += 1;
+    st.comments_served_count += 1;
+    let seq = st.next_comment_seq;
+    let comment = DriveComment {
+        id: format!("cmt_{seq:04}"),
+        created_time: format!("2026-06-01T12:00:{:02}Z", seq % 60),
+        modified_time: format!("2026-06-01T12:00:{:02}Z", seq % 60),
+        author: CommentAuthor {
+            display_name: st
+                .about_user
+                .as_ref()
+                .and_then(|u| u.display_name.clone())
+                .unwrap_or_else(|| "Drive User".to_string()),
+            email_address: st.about_user.as_ref().and_then(|u| u.email_address.clone()),
+            me: true,
+        },
+        content: body.content,
+        html_content: None,
+        resolved: false,
+        deleted: false,
+        quoted_file_content: body.quoted_file_content,
+        anchor: None,
+        replies: Vec::new(),
+    };
+    st.comments
+        .entry(file_id.to_string())
+        .or_default()
+        .push(comment.clone());
+    let val = serde_json::to_value(&comment).unwrap_or_default();
+    HttpResponse::json(200, &val)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ModifyLabelsBody {
+    #[serde(rename = "labelModifications", default)]
+    label_modifications: Vec<LabelModification>,
+}
+
+fn handle_modify_labels(
+    req: &HttpRequest,
+    file_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    let Some(mut file) = st.files.get(file_id).cloned() else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    };
+    let caps = effective_capabilities(&file, &st.shared_drives);
+    if !caps.can_edit {
+        st.permission_denied_count += 1;
+        return permission_denied_response("User does not have canEdit capability for labels");
+    }
+    let body: ModifyLabelsBody = serde_json::from_slice(&req.body).unwrap_or_default();
+    let mut labels_map: BTreeMap<String, DriveLabel> = file
+        .label_info
+        .take()
+        .map(|info| info.labels.into_iter().map(|l| (l.id.clone(), l)).collect())
+        .unwrap_or_default();
+
+    for m in body.label_modifications {
+        if m.remove_label {
+            labels_map.remove(&m.label_id);
+        } else {
+            let entry = labels_map
+                .entry(m.label_id.clone())
+                .or_insert_with(|| DriveLabel {
+                    id: m.label_id.clone(),
+                    revision_id: Some("1".to_string()),
+                    fields: BTreeMap::new(),
+                });
+            for (fk, fv) in m.field_modifications {
+                entry.fields.insert(fk, fv);
+            }
+        }
+    }
+
+    let final_labels: Vec<DriveLabel> = labels_map.into_values().collect();
+    file.label_info = if final_labels.is_empty() {
+        None
+    } else {
+        Some(DriveLabelInfo {
+            labels: final_labels.clone(),
+        })
+    };
+    let content = st.contents.get(file_id).cloned().unwrap_or_default();
+    let _ = st.upsert_file_and_content(file, content);
+    st.labels_modified_count += 1;
+    HttpResponse::json(200, &serde_json::json!({ "modifiedLabels": final_labels }))
 }
 
 fn percent_decode(input: &str) -> String {

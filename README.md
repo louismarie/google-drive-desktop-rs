@@ -28,22 +28,22 @@ Clone and work on https://github.com/louismarie/google-drive-desktop-rs.
 
 ---
 
-## Current Parity & Benchmark Snapshot (v0.5.0 — Pass 5)
+## Current Parity & Benchmark Snapshot (v0.6.0 — Pass 6)
 
 | Metric | Result |
 |---|---|
-| **Parity Corpus Score** | **73 / 73 (100.0%)** — see [PARITY.md](./PARITY.md) |
-| **Core Unit Tests** | **65 / 65 PASS** (`#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/unchecked indexing in lib) |
-| **Live HTTP, 3-Client Chaos & Watch Tests** | **21 / 21 PASS** (3-client real-disk chaos convergence with duplicate creations, Shared Drive moves/edits, trash/restore, `410` resync & mid-upload crash recovery, conflict resolver strategies, Drive v3 revisions list/restore/`keepForever`, `403 storageQuotaExceeded` / `teamDriveFileLimitExceeded` pause & auto-resume, Stream Files LRU cache/hydration, HTTP `Range` download resume, OAuth2 `401` refresh + `0600` token store, Workspace stale export re-sync & `convert=true`, live `WatchDaemon`, Shared Drive 403/capabilities, security confinement) |
+| **Parity Corpus Score** | **102 / 102 (100.0%)** — see [PARITY.md](./PARITY.md) |
+| **Core Unit Tests** | **68 / 68 PASS** (`#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/unchecked indexing in lib) |
+| **Live HTTP, VFS, 3-Client Chaos & Watch Tests** | **23 / 23 PASS** (live POSIX VFS <-> Drive v3 HTTP round-trip with Stream Files hydration, HTTP `Range` partial reads, `create`/`write`/`truncate`/`flush`, `rename`/`mkdir`/`unlink`/`rmdir`, duplicate-name disambiguation, read-only Shared Drive `EACCES`, CAS dedup/COW/GC, Drive v3 `comments.list` + Workspace sidecar export, `appProperties`/`properties` & `modifyLabels`, cross-drive shortcut RBAC, 3-client real-disk chaos convergence, conflict resolver strategies, Drive v3 revisions list/restore/`keepForever`, `403 storageQuotaExceeded` / `teamDriveFileLimitExceeded` pause & auto-resume, Stream Files LRU cache/hydration, OAuth2 `401` refresh + `0600` token store, Workspace stale export re-sync & `convert=true`, live `WatchDaemon`, security confinement) |
 | **CLI Integration Tests** | **8 / 8 PASS** (`plan`, `tree`, `sync`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status --json`, `doctor --repair`, `metrics`) |
-| **Randomized Fuzzing (`proptest`)** | **20 suites PASS** (`PROPTEST_CASES=2000` verified — 114 workspace tests total: quota/permission classifier mutual exclusion, Drive v3 revision & storageQuota string/int serde, Prometheus label escaping & exposition format, remote untrash/restore safety, Stream Files LRU dirty/pinned protection, streaming SHA-256 & MD5, `Content-Range` & `Range` parsers, Workspace stub/conversion matrix, OAuth secret redaction, deterministic jitter backoff, adversarial Drive v3 JSON & confinement, Shared Drive capability matrices, `410` resync, watch coalescer, change streams, crash traces, sanitizer, chunks) |
-| **5,000-Item Tree Materialization** | **50.80 ms/run** (**98,426 items/sec** avg over 10 release runs) |
-| **10,000-Item Tree Materialization** | **118.05 ms/run** (**84,710 items/sec** avg over 10 release runs) |
-| **10,000-Row SQLite WAL Bulk Commit / Reload** | **703.60 ms** commit / **22.50 ms** full reload |
-| **20,000-Item Tree Materialization** | **233.86 ms/run** (**85,520 items/sec** avg over 10 release runs) |
-| **20,000-Row SQLite WAL Bulk Commit / Reload** | **585.95 ms** commit / **63.61 ms** full reload |
-| **Full 73-Fixture Corpus (5 runs)** | **10,683.07 ms/iter** (includes 3-client real-disk chaos convergence, conflict resolver strategies, Drive v3 revisions list/restore/`keepForever`, `403 storageQuotaExceeded` / `teamDriveFileLimitExceeded`, `status --json`, `doctor`, Prometheus `/metrics`, Stream Files LRU, HTTP `Range` resume, OAuth2 `401` refresh, Workspace export matrix, live `WatchDaemon`, SQLite WAL, `308` recovery, `410`/`400` resyncs, and 5k/10k/20k trees) |
-| **Peak RSS (`VmHWM`)** | **123.84 MiB** |
+| **Randomized Fuzzing (`proptest`)** | **25 suites PASS** (`PROPTEST_CASES=2000` verified — 124 workspace tests total: randomized POSIX VFS model checking, CAS dedup/COW/GC invariants, Drive v3 `appProperties` validation & diff round-trip, cross-drive shortcut cycle/capability enforcement, comments export permutation determinism, quota/permission classifier mutual exclusion, Drive v3 revision & storageQuota string/int serde, Prometheus label escaping & exposition format, remote untrash/restore safety, Stream Files LRU dirty/pinned protection, streaming SHA-256 & MD5, `Content-Range` & `Range` parsers, Workspace stub/conversion matrix, OAuth secret redaction, deterministic jitter backoff, adversarial Drive v3 JSON & confinement, Shared Drive capability matrices, `410` resync, watch coalescer, change streams, crash traces, sanitizer, chunks) |
+| **5,000-Item Tree Materialization** | **84.33 ms/run** (**59,292 items/sec** avg over 10 release runs) |
+| **10,000-Item Tree Materialization** | **115.13 ms/run** (**86,856 items/sec** avg over 10 release runs) |
+| **10,000-Row SQLite WAL Bulk Commit / Reload** | **315.32 ms** commit / **39.53 ms** full reload |
+| **20,000-Item Tree Materialization** | **299.09 ms/run** (**66,870 items/sec** avg over 10 release runs) |
+| **20,000-Row SQLite WAL Bulk Commit / Reload** | **1,098.31 ms** commit / **76.79 ms** full reload |
+| **Full 102-Fixture Corpus (5 runs)** | **22,434.52 ms/iter** (includes POSIX VFS projection engine & live HTTP VFS round-trips, CAS dedup/COW/GC, Drive v3 comments/labels/`appProperties`, cross-drive shortcuts, 3-client real-disk chaos convergence, conflict resolver strategies, Drive v3 revisions list/restore/`keepForever`, `403 storageQuotaExceeded` / `teamDriveFileLimitExceeded`, `status --json`, `doctor`, Prometheus `/metrics`, Stream Files LRU, HTTP `Range` resume, OAuth2 `401` refresh, Workspace export matrix, live `WatchDaemon`, SQLite WAL, `308` recovery, `410`/`400` resyncs, and 5k/10k/20k trees) |
+| **Peak RSS (`VmHWM`)** | **140.14 MiB** |
 
 ## Parity & Stability Verification Harness
 
@@ -51,13 +51,16 @@ Every feature in this repository is gated by a **differential parity harness** (
 
 - **Oracle:** Deterministic Drive v3 sync state-machine oracle + real stateful in-process HTTP Google Drive API v3 mock server (`changes.list`, `fileId`-keyed duplicate siblings, Shared Drives capabilities/roles, Shortcuts, Workspace `/export`, `308 Resume Incomplete` chunked uploads, `403`/`410`/`429`/`5xx` fault & token-expiry injection) + SQLite WAL persistence + live `WatchDaemon` + `proptest` fuzzing.
 - **Modes:**
-  - `cargo run -p gdrive_desktop-parity -- verify` — runs the Rust engine against all 73 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
+  - `cargo run -p gdrive_desktop-parity -- verify` — runs the Rust engine against all 102 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
   - `cargo run -p gdrive_desktop-parity -- verify --live-oracle` — runs the parity verification harness in live-oracle mode.
   - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, unit tests, `proptest` fuzzing, live HTTP tests, parity harness, release binary check).
   - `./scripts/bench.sh` — reproducible 5k/10k/20k tree, SQLite WAL, latency, and peak-RSS benchmark suite.
 
 ### Parity Matrix Targets
 
+- [x] **Pure-Rust POSIX VFS Projection Engine (`vfs.rs`):** Deterministic inode-mapped POSIX VFS layer (`lookup`, `getattr`, `readdir`, `open`, `read` with transparent on-demand Stream Files HTTP hydration + `Range` `206 Partial Content` partial reads, `create`, `write` dirty COW staging, `truncate`, `rename`, `unlink`, `mkdir`, `rmdir`, `flush`, `release`) directly over Google Drive's ID-addressed graph; preserves exact bijective sibling disambiguation (`Report.pdf` / `Report (f2).pdf`), enforces `EACCES` on read-only Shared Drives (`canEdit=false`) and Workspace stub immutability, and verifies end-to-end live VFS <-> Drive v3 HTTP round-trips + randomized `proptest` VFS model checking
+- [x] **Content-Addressed Deduplicated Stream Cache (`cas.rs`):** Deduplicates cached stream blobs on disk by `(md5Checksum, sha256)` with copy-on-write edit isolation (mutating one file never affects siblings sharing the same blob), atomic `cas-index.json` persistence, full integrity verification (`verify_integrity`), and reference-counted `gc` strictly protecting `PinnedOffline` and dirty writeback entries
+- [x] **Drive v3 Comments, Labels, `appProperties`/`properties` & Cross-Drive Shortcuts:** Paginated Drive v3 `comments.list` / `comments.create` + deterministic Markdown/JSON sidecar export alongside Workspace documents, custom `appProperties`/`properties` validation (124-byte UTF-8 / 30+30 caps) & `diff_properties` null-delete sync, `POST .../modifyLabels` with SQLite WAL persistence, and cross-drive shortcuts (My Drive -> Shared Drive file/folder with inherited target capabilities, transparent folder traversal, and `ELOOP`/`ENOENT` cycle & dangling-target safety)
 - [x] **3-Client Real-Disk Chaos Convergence & Conflict Resolver CLI (`conflicts`, `resolve`):** Live 3-client concurrent disk sync across duplicate-name creations, Shared Drive edits/moves, trash/restore, `410` pageToken resets, and mid-upload crashes converging with two-phase collision-free path alignment and zero silent data loss; persistent SQLite WAL conflict tracking plus `resolve <id|path> --strategy keep-local|keep-remote|keep-both` cleanly updating SQLite WAL, local disk, and Drive v3
 - [x] **Drive v3 Revision History, Point-in-Time Restore & `403 storageQuotaExceeded` Recovery:** Real Drive v3 `GET /drive/v3/files/{id}/revisions`, `GET /drive/v3/files/{id}/revisions/{revId}?alt=media`, and `PATCH .../revisions/{revId}` (`keepForever`) with safe point-in-time restore that automatically backs up dirty local edits to `.gdrive-local-copies/`; `403 storageQuotaExceeded` & `403 teamDriveFileLimitExceeded` per-drive upload pause keeping local edits intact and downloads/deletions working so freeing space automatically resumes uploads, surfaced via `GET /drive/v3/about?fields=storageQuota`
 - [x] **Production Observability (`status --json`, `doctor`, & Prometheus `/metrics`):** Machine-readable `status --json` (per-drive/Shared Drive state, storage quota, Stream Files cache residency bytes, pending transfer queues, conflicts), `doctor [--repair]` (SQLite WAL `PRAGMA integrity_check`, orphan `.part` & stale download session recovery, shortcut cycle, parent cycle & duplicate-name audit), and Prometheus 0.0.4 text exposition + built-in HTTP `/metrics` & `/healthz` exporter
@@ -70,7 +73,7 @@ Every feature in this repository is gated by a **differential parity harness** (
 - [x] **Adversarial Security & OS Edge-Case Hardening:** Strict path confinement (`confine_relative_path`) blocking traversal (`../../etc/passwd`), NUL/slash/Bidi injection, Windows reserved device names (`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`), >200-byte filename truncation, multi-parent & circular folder graphs, and `lstat`-based safe local disk scanning (never following escaping/cyclic symlinks or hanging on POSIX FIFOs/devices)
 - [x] **Persistent SQLite WAL sync database (`rusqlite` bundled):** `startPageToken` per My Drive & per Shared Drive (`driveId`), ID-indexed metadata + residency/LRU/capabilities/roles, atomic transactions, `audit_log` (with automatic secret redaction), and crash-surviving pending resumable upload & download sessions
 - [x] **ID-addressed tree model & three-way conflict resolution:** Deterministic sibling duplicate disambiguation, Workspace placeholders/exports, shortcut cycle breaking, zero silent data loss, and 20,000-item tree + SQLite WAL scale proof
-- [ ] Interactive OAuth2 PKCE browser login flow + native OS VFS/FUSE/FileProvider mount daemon
+- [ ] Interactive OAuth2 PKCE browser login flow + kernel FUSE/FileProvider mount bridge over `DriveVfs`
 
 See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
 
@@ -122,13 +125,13 @@ google-drive-desktop-rs sync --local ./local_dir --mock-remote ./remote_dir
 ```text
 google-drive-desktop-rs/
 ├── crates/
-│   ├── gdrive_desktop-core/     # Pure Rust Drive v3 engine, Stream Files LRU cache, SQLite WAL DB, HTTP Range/Revisions/Quota/OAuth2 client, WatchDaemon, observability/doctor/metrics, security confinement + 65 unit & 20 proptest suites
+│   ├── gdrive_desktop-core/     # Pure Rust Drive v3 engine, POSIX VFS projection (`vfs.rs`), CAS stream dedup (`cas.rs`), comments/labels/appProperties, cross-drive shortcuts, Stream Files LRU cache, SQLite WAL DB, HTTP Range/Revisions/Quota/OAuth2 client, WatchDaemon, observability/doctor/metrics, security confinement + 68 unit & 25 proptest suites
 │   ├── gdrive_desktop-cli/      # CLI binary (`google-drive-desktop-rs`: plan, tree, sync, hydrate, evict-cache, watch, conflicts, resolve, revisions, about, status, doctor, metrics)
-│   └── gdrive_desktop-parity/   # Stateful HTTP Drive v3 + Revisions + Quota + OAuth2 mock server, 21 live HTTP/3-client-chaos/watch tests, 73-fixture parity runner & 20k scale bench
+│   └── gdrive_desktop-parity/   # Stateful HTTP Drive v3 + Comments + Labels + Revisions + Quota + OAuth2 mock server, 23 live HTTP/VFS/3-client-chaos/watch tests, 102-fixture parity runner & 20k scale bench
 ├── parity/
-│   ├── manifest.json            # 73-case fixture registry
+│   ├── manifest.json            # 102-case fixture registry
 │   ├── parity-report.json       # Machine-readable parity report
-│   └── fixtures/                # 3-client chaos, conflict resolver, revisions/restore, quota pause/resume, status/doctor/Prometheus, Stream Files LRU, Workspace export matrix, HTTP Range resume, OAuth2 401 refresh, WatchDaemon, Shared Drives, 410/400 resync, security, SQLite WAL & 20k scale fixtures
+│   └── fixtures/                # POSIX VFS, CAS dedup/COW/GC, comments/labels/appProperties, cross-drive shortcuts, 3-client chaos, conflict resolver, revisions/restore, quota pause/resume, status/doctor/Prometheus, Stream Files LRU, Workspace export matrix, HTTP Range resume, OAuth2 401 refresh, WatchDaemon, Shared Drives, 410/400 resync, security, SQLite WAL & 20k scale fixtures
 ├── scripts/
 │   ├── verify-parity.sh         # Complete verification gate (used by CI & agents)
 │   └── bench.sh                 # Latency & peak-RSS benchmark runner

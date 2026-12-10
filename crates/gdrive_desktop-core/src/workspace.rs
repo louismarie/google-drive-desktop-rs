@@ -1,6 +1,7 @@
 use crate::error::GDriveError;
 use crate::model::{
-    MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    DriveComment, MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET,
+    MIME_GOOGLE_SLIDES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -543,4 +544,201 @@ pub fn apply_workspace_extension(
     } else {
         format!("{sanitized_name}{suffix}")
     }
+}
+
+/// Output format for exporting Drive v3 comments alongside Workspace documents.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentExportFormat {
+    /// Human-readable Markdown sidecar (`<doc>.comments.md`).
+    #[default]
+    Markdown,
+    /// Structured JSON sidecar (`<doc>.comments.json`).
+    Json,
+}
+
+impl CommentExportFormat {
+    /// Sidecar filename suffix for this comment export format.
+    pub const fn sidecar_suffix(self) -> &'static str {
+        match self {
+            Self::Markdown => ".comments.md",
+            Self::Json => ".comments.json",
+        }
+    }
+}
+
+/// Filter options for Drive v3 comments export.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommentExportOptions {
+    /// Include resolved comments in the exported sidecar (default `true`).
+    #[serde(default = "default_true")]
+    pub include_resolved: bool,
+    /// Include deleted comments/replies in the exported sidecar (default `false`).
+    #[serde(default)]
+    pub include_deleted: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CommentExportOptions {
+    fn default() -> Self {
+        Self {
+            include_resolved: true,
+            include_deleted: false,
+        }
+    }
+}
+
+/// Structured JSON sidecar bundle for exported Drive v3 document comments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommentsExportBundle {
+    pub file_id: String,
+    pub total_comments: usize,
+    pub unresolved_count: usize,
+    pub resolved_count: usize,
+    pub total_replies: usize,
+    pub comments: Vec<DriveComment>,
+}
+
+/// Computes the deterministic sidecar path for comments exported alongside `doc_local_path`.
+///
+/// Examples:
+/// - `My Drive/Spec.docx` + `Markdown` -> `My Drive/Spec.comments.md`
+/// - `My Drive/Spec.gdoc` + `Json` -> `My Drive/Spec.comments.json`
+/// - `Notes` + `Markdown` -> `Notes.comments.md`
+pub fn comments_sidecar_path(doc_local_path: &str, format: CommentExportFormat) -> String {
+    let suffix = format.sidecar_suffix();
+    let (dir_prefix, file_name) = match doc_local_path.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, doc_local_path),
+    };
+    let stem = match file_name.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s,
+        _ => file_name,
+    };
+    let sidecar_name = format!("{stem}{suffix}");
+    match dir_prefix {
+        Some(dir) if !dir.is_empty() => format!("{dir}/{sidecar_name}"),
+        _ => sidecar_name,
+    }
+}
+
+/// Filters and deterministically sorts Drive v3 comments + nested replies according to `opts`.
+pub fn filter_and_sort_comments(
+    comments: &[DriveComment],
+    opts: &CommentExportOptions,
+) -> Vec<DriveComment> {
+    let mut filtered: Vec<DriveComment> = comments
+        .iter()
+        .filter(|c| {
+            if !opts.include_deleted && c.deleted {
+                return false;
+            }
+            if !opts.include_resolved && c.resolved {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .map(|mut c| {
+            if !opts.include_deleted {
+                c.replies.retain(|r| !r.deleted);
+            }
+            c.replies.sort_by(|a, b| {
+                a.created_time
+                    .cmp(&b.created_time)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            c
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        a.created_time
+            .cmp(&b.created_time)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    filtered
+}
+
+/// Renders a deterministic Markdown comments sidecar preserving unresolved/resolved state,
+/// quoted passages, authors, timestamps, and nested replies.
+pub fn render_comments_markdown(
+    doc_name: &str,
+    file_id: &str,
+    comments: &[DriveComment],
+    opts: &CommentExportOptions,
+) -> String {
+    let sorted = filter_and_sort_comments(comments, opts);
+    let unresolved = sorted.iter().filter(|c| !c.resolved).count();
+    let resolved = sorted.iter().filter(|c| c.resolved).count();
+
+    let mut out = String::new();
+    out.push_str(&format!("# Comments — {doc_name}\n\n"));
+    out.push_str(&format!(
+        "- File ID: `{file_id}`\n- Unresolved: `{unresolved}`\n- Resolved: `{resolved}`\n\n"
+    ));
+
+    for c in &sorted {
+        let badge = if c.resolved { "RESOLVED" } else { "OPEN" };
+        let author = if c.author.display_name.is_empty() {
+            "Unknown"
+        } else {
+            c.author.display_name.as_str()
+        };
+        out.push_str(&format!(
+            "## [{badge}] {} — {author} ({})\n\n",
+            c.id, c.created_time
+        ));
+        if let Some(ref quoted) = c.quoted_file_content {
+            if !quoted.value.is_empty() {
+                out.push_str(&format!("> {}\n\n", quoted.value));
+            }
+        }
+        out.push_str(&c.content);
+        out.push_str("\n\n");
+        for r in &c.replies {
+            let r_author = if r.author.display_name.is_empty() {
+                "Unknown"
+            } else {
+                r.author.display_name.as_str()
+            };
+            let action_tag = r
+                .action
+                .as_deref()
+                .map(|a| format!(" [{a}]"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- **{r_author}** ({}){action_tag}: {}\n",
+                r.created_time, r.content
+            ));
+        }
+        if !c.replies.is_empty() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Renders a deterministic JSON comments sidecar bundle (`CommentsExportBundle`).
+pub fn render_comments_json(
+    file_id: &str,
+    comments: &[DriveComment],
+    opts: &CommentExportOptions,
+) -> Result<String, GDriveError> {
+    let sorted = filter_and_sort_comments(comments, opts);
+    let unresolved_count = sorted.iter().filter(|c| !c.resolved).count();
+    let resolved_count = sorted.iter().filter(|c| c.resolved).count();
+    let total_replies = sorted.iter().map(|c| c.replies.len()).sum();
+    let bundle = CommentsExportBundle {
+        file_id: file_id.to_string(),
+        total_comments: sorted.len(),
+        unresolved_count,
+        resolved_count,
+        total_replies,
+        comments: sorted,
+    };
+    Ok(serde_json::to_string_pretty(&bundle)?)
 }

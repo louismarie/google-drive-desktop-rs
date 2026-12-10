@@ -1,8 +1,8 @@
 use crate::auth::redact_auth_patterns;
 use crate::error::GDriveError;
 use crate::model::{
-    DriveFile, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole, ShortcutDetails,
-    StorageQuota,
+    DriveFile, DriveLabelInfo, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole,
+    ShortcutDetails, StorageQuota,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,12 @@ pub struct DbItemRecord {
     pub cached_bytes: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub locally_dirty: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_info: Option<DriveLabelInfo>,
 }
 
 /// Persistent resumable HTTP `Range` download session surviving crashes.
@@ -179,6 +185,9 @@ impl DbItemRecord {
             last_accessed_ns: 0,
             cached_bytes: 0,
             locally_dirty: false,
+            app_properties: file.app_properties.clone(),
+            properties: file.properties.clone(),
+            label_info: file.label_info.clone(),
         }
     }
 
@@ -202,6 +211,9 @@ impl DbItemRecord {
             drive_id: self.drive_id.clone(),
             shortcut_details,
             capabilities: self.capabilities,
+            app_properties: self.app_properties.clone(),
+            properties: self.properties.clone(),
+            label_info: self.label_info.clone(),
         }
     }
 }
@@ -306,7 +318,10 @@ impl SyncDb {
                 residency TEXT NOT NULL DEFAULT 'cached',
                 last_accessed_ns INTEGER NOT NULL DEFAULT 0,
                 cached_bytes INTEGER NOT NULL DEFAULT 0,
-                locally_dirty INTEGER NOT NULL DEFAULT 0
+                locally_dirty INTEGER NOT NULL DEFAULT 0,
+                app_properties_json TEXT,
+                properties_json TEXT,
+                label_info_json TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_parent
@@ -424,6 +439,9 @@ impl SyncDb {
         )?;
         ensure_column(&self.conn, "shared_drives", "role", "TEXT")?;
         ensure_column(&self.conn, "shared_drives", "capabilities_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "app_properties_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "properties_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "label_info_json", "TEXT")?;
         Ok(())
     }
 
@@ -667,7 +685,8 @@ impl SyncDb {
                         mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
                         modified_time, version, trashed,
                         shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
+                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
+                        app_properties_json, properties_json, label_info_json
                  FROM items WHERE file_id = ?1",
                 params![file_id],
                 row_to_item,
@@ -688,7 +707,8 @@ impl SyncDb {
                         mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
                         modified_time, version, trashed,
                         shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
+                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
+                        app_properties_json, properties_json, label_info_json
                  FROM items WHERE local_rel_path = ?1 AND trashed = 0
                  ORDER BY file_id ASC LIMIT 1",
                 params![local_rel_path],
@@ -771,7 +791,8 @@ impl SyncDb {
                     mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
                     modified_time, version, trashed,
                     shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
+                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
+                    app_properties_json, properties_json, label_info_json
              FROM items
              WHERE trashed = 0 AND residency = 'cached' AND locally_dirty = 0
              ORDER BY last_accessed_ns ASC, file_id ASC",
@@ -828,7 +849,8 @@ impl SyncDb {
                     mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
                     modified_time, version, trashed,
                     shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
+                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
+                    app_properties_json, properties_json, label_info_json
              FROM items ORDER BY file_id ASC",
         )?;
         let rows = stmt.query_map([], row_to_item)?;
@@ -1317,14 +1339,30 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
         .capabilities
         .map(|c| serde_json::to_string(&c))
         .transpose()?;
+    let app_props_json = if item.app_properties.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&item.app_properties)?)
+    };
+    let props_json = if item.properties.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&item.properties)?)
+    };
+    let label_info_json = item
+        .label_info
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO items (
             file_id, parent_id, drive_id, remote_name, local_rel_path,
             mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
             modified_time, version, trashed,
             shortcut_target_id, shortcut_target_mime, placeholder_mode,
-            capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
+            app_properties_json, properties_json, label_info_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
          ON CONFLICT(file_id) DO UPDATE SET
             parent_id = excluded.parent_id,
             drive_id = excluded.drive_id,
@@ -1345,7 +1383,10 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
             residency = excluded.residency,
             last_accessed_ns = excluded.last_accessed_ns,
             cached_bytes = excluded.cached_bytes,
-            locally_dirty = excluded.locally_dirty",
+            locally_dirty = excluded.locally_dirty,
+            app_properties_json = excluded.app_properties_json,
+            properties_json = excluded.properties_json,
+            label_info_json = excluded.label_info_json",
     )?;
     stmt.execute(params![
         item.file_id,
@@ -1368,7 +1409,10 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
         item.residency.as_str(),
         item.last_accessed_ns,
         cached_bytes_i64,
-        dirty_i64
+        dirty_i64,
+        app_props_json,
+        props_json,
+        label_info_json
     ])?;
     Ok(())
 }
@@ -1401,7 +1445,18 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
     let residency_raw: String = row.get(17)?;
     let cached_bytes_i64: i64 = row.get(19)?;
     let dirty_i64: i64 = row.get(20)?;
+    let app_props_raw: Option<String> = row.get(21)?;
+    let props_raw: Option<String> = row.get(22)?;
+    let label_info_raw: Option<String> = row.get(23)?;
     let capabilities = caps_raw.and_then(|raw| serde_json::from_str::<FileCapabilities>(&raw).ok());
+    let app_properties = app_props_raw
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default();
+    let properties = props_raw
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default();
+    let label_info =
+        label_info_raw.and_then(|raw| serde_json::from_str::<DriveLabelInfo>(&raw).ok());
     Ok(DbItemRecord {
         file_id: row.get(0)?,
         parent_id: row.get(1)?,
@@ -1424,6 +1479,9 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
         last_accessed_ns: row.get(18)?,
         cached_bytes: u64::try_from(cached_bytes_i64).unwrap_or(0),
         locally_dirty: dirty_i64 != 0,
+        app_properties,
+        properties,
+        label_info,
     })
 }
 

@@ -1161,6 +1161,9 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             last_accessed_ns: 0,
             cached_bytes: 0,
             locally_dirty: false,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         };
         let sc = DbItemRecord {
             file_id: "sc_1".into(),
@@ -1184,6 +1187,9 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             last_accessed_ns: 0,
             cached_bytes: 0,
             locally_dirty: false,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         };
         db.upsert_items_tx(&[item.clone(), sc.clone()]).unwrap();
 
@@ -2315,4 +2321,248 @@ fn test_doctor_repair_orphan_parts_shortcut_cycles_and_prometheus_metrics() {
     let body = resp.into_string().unwrap();
     assert_eq!(body, metrics);
     server.wait();
+}
+
+#[test]
+fn vfs_disambiguation_workspace_immutability_and_cross_drive_shortcuts() {
+    use gdrive_desktop_core::{
+        CasStore, CrossDriveShortcutResolution, DriveVfs, SharedDriveRole, VfsConfig, VfsErrno,
+        VfsNodeKind, VfsOpenFlags, MIME_FOLDER, MIME_GOOGLE_DOC, ROOT_INODE,
+    };
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cas = CasStore::open(&tmp.path().join("cas")).unwrap();
+    let sds = vec![
+        SharedDrive::new("sd_ro", "Compliance").with_role(SharedDriveRole::Reader),
+        SharedDrive::new("sd_org", "Eng").with_role(SharedDriveRole::Organizer),
+    ];
+    let files = vec![
+        DriveFile::regular("f1", "Report.pdf", "aaa").with_size(10),
+        DriveFile::regular("f2", "Report.pdf", "bbb").with_size(20),
+        DriveFile::regular("doc1", "Spec", "").with_mime_type(MIME_GOOGLE_DOC),
+        DriveFile::regular("ro_f", "Rule.pdf", "ccc")
+            .with_drive("sd_ro")
+            .with_size(30),
+        DriveFile::folder("org_d", "Src").with_drive("sd_org"),
+        DriveFile::shortcut("sc_ro", "RuleLink", "ro_f", None),
+        DriveFile::shortcut("sc_dir", "SrcLink", "org_d", Some(MIME_FOLDER.into())),
+    ];
+    let tree = DriveTree::from_files(&files, &sds);
+    let mut vfs = DriveVfs::new(tree, VfsConfig::default(), cas).unwrap();
+
+    let my_ino = vfs.resolve_path("My Drive").unwrap();
+    let r1 = vfs.lookup(my_ino, "Report.pdf").unwrap();
+    let r2 = vfs.lookup(my_ino, "Report (f2).pdf").unwrap();
+    assert_eq!(r1.file_id.as_deref(), Some("f1"));
+    assert_eq!(r2.file_id.as_deref(), Some("f2"));
+
+    // Workspace stub immutability.
+    let ws = vfs.lookup(my_ino, "Spec.gdoc").unwrap();
+    assert_eq!(ws.kind, VfsNodeKind::WorkspaceStub);
+    assert_eq!(
+        vfs.open(ws.ino, VfsOpenFlags::read_write())
+            .err()
+            .map(|e| e.errno),
+        Some(VfsErrno::Eacces)
+    );
+    assert_eq!(
+        vfs.write(ws.ino, 0, b"nope").err().map(|e| e.errno),
+        Some(VfsErrno::Eacces)
+    );
+    let stub_bytes = vfs.read(ws.ino, 0, 1024).unwrap();
+    assert!(String::from_utf8(stub_bytes).unwrap().contains("doc1"));
+
+    // Cross-drive shortcut capability inheritance.
+    let res = vfs
+        .tree()
+        .resolve_cross_drive_shortcut("sc_ro", vfs.materialized());
+    assert!(matches!(
+        res,
+        CrossDriveShortcutResolution::Resolved(ref i)
+            if i.is_cross_drive && !i.target_capabilities.can_edit && i.shortcut_capabilities.can_trash
+    ));
+    let sc_ro_ino = vfs.resolve_path("My Drive/RuleLink").unwrap();
+    assert_eq!(
+        vfs.write(sc_ro_ino, 0, b"x").err().map(|e| e.errno),
+        Some(VfsErrno::Eacces)
+    );
+    // Unlinking shortcut in My Drive succeeds without trashing target!
+    vfs.unlink(my_ino, "RuleLink").unwrap();
+    assert!(!vfs.tree().files.get("ro_f").unwrap().trashed);
+
+    // Cross-drive folder shortcut allows creating a file inside Organizer Shared Drive!
+    let sc_dir_ino = vfs.resolve_path("My Drive/SrcLink").unwrap();
+    let created = vfs.create(sc_dir_ino, "lib.rs", None).unwrap();
+    assert_eq!(created.drive_id.as_deref(), Some("sd_org"));
+    let _ = ROOT_INODE;
+}
+
+#[test]
+fn cas_dedup_cow_isolation_and_refcounted_gc_with_pinned_and_dirty() {
+    use gdrive_desktop_core::{CasStore, FileResidency, GDriveError};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cas_dir = tmp.path().join("cas");
+    let mut cas = CasStore::open(&cas_dir).unwrap();
+
+    let payload = b"shared-deduplicated-block-payload-2026";
+    let a = cas
+        .put_and_attach("fa", payload, FileResidency::Cached, 10)
+        .unwrap();
+    let b = cas
+        .put_and_attach("fb", payload, FileResidency::PinnedOffline, 20)
+        .unwrap();
+    assert!(b.deduplicated);
+    assert_eq!(a.key, b.key);
+    assert_eq!(cas.stats().unique_blobs, 1);
+    assert_eq!(cas.blob_meta(&a.key).unwrap().ref_count, 2);
+
+    // COW edit on fa must not touch fb.
+    cas.write_cow_at("fa", 0, b"COW!!!", 30).unwrap();
+    assert_eq!(cas.read_bytes("fb", 31).unwrap().unwrap(), payload);
+    assert!(cas
+        .read_bytes("fa", 32)
+        .unwrap()
+        .unwrap()
+        .starts_with(b"COW!!!"));
+
+    // GC(0) protects dirty fa AND pinned fb!
+    let gc1 = cas.gc(Some(0)).unwrap();
+    assert!(gc1.evicted_file_ids.is_empty());
+    assert_eq!(gc1.protected_pinned_ids, vec!["fb"]);
+    assert_eq!(gc1.protected_dirty_ids, vec!["fa"]);
+
+    // Commit fa -> now 2 physical blobs; GC(0) evicts clean fa but retains pinned fb!
+    cas.commit_cow("fa", 40).unwrap();
+    assert_eq!(cas.stats().unique_blobs, 2);
+    let gc2 = cas.gc(Some(0)).unwrap();
+    assert_eq!(gc2.evicted_file_ids, vec!["fa"]);
+    assert_eq!(gc2.blobs_deleted, 1);
+    assert_eq!(cas.stats().unique_blobs, 1);
+    assert_eq!(cas.read_bytes("fb", 50).unwrap().unwrap(), payload);
+
+    // Save index, reopen, verify integrity, then test corruption detection.
+    cas.save_index().unwrap();
+    let blob_path = cas.blob_path(&b.key);
+    drop(cas);
+    let reopened = CasStore::open(&cas_dir).unwrap();
+    assert_eq!(reopened.verify_integrity().unwrap(), 1);
+    fs::write(&blob_path, b"corrupted!").unwrap();
+    assert!(matches!(
+        reopened.verify_integrity(),
+        Err(GDriveError::ChecksumMismatch { .. })
+    ));
+}
+
+#[test]
+fn drive_properties_labels_sqlite_persistence_and_comments_export() {
+    use gdrive_desktop_core::{
+        comments_sidecar_path, diff_properties, render_comments_json, render_comments_markdown,
+        validate_drive_properties, CommentAuthor, CommentExportFormat, CommentExportOptions,
+        DriveComment, DriveLabel, DriveLabelField, DriveLabelInfo, DriveReply, QuotedFileContent,
+    };
+    use tempfile::TempDir;
+
+    let mut cur = BTreeMap::new();
+    cur.insert("k1".into(), "v1".into());
+    cur.insert("drop_me".into(), "old".into());
+    let mut desired = BTreeMap::new();
+    desired.insert("k1".into(), "v2".into());
+    desired.insert("k2".into(), "new".into());
+    validate_drive_properties(&cur, &desired).unwrap();
+
+    let patch = diff_properties(&cur, &desired);
+    assert_eq!(patch.get("k1"), Some(&Some("v2".into())));
+    assert_eq!(patch.get("k2"), Some(&Some("new".into())));
+    assert_eq!(patch.get("drop_me"), Some(&None));
+
+    // Persist appProperties, properties, and labelInfo in SQLite WAL!
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "level".into(),
+        DriveLabelField {
+            id: "level".into(),
+            value_type: "selection".into(),
+            values: vec!["INTERNAL".into()],
+        },
+    );
+    let lbl_info = DriveLabelInfo {
+        labels: vec![DriveLabel {
+            id: "lbl_1".into(),
+            revision_id: Some("1".into()),
+            fields,
+        }],
+    };
+    let file = DriveFile::regular("f_meta", "Ledger.csv", "abc")
+        .with_app_properties(desired.clone())
+        .with_property("owner_team", "core")
+        .with_label_info(lbl_info.clone());
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("meta.db");
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        db.upsert_item(&DbItemRecord::from_drive_file(
+            &file,
+            Some("Ledger.csv".into()),
+            42,
+            None,
+        ))
+        .unwrap();
+    }
+    let loaded = SyncDb::open(&db_path)
+        .unwrap()
+        .get_item("f_meta")
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.app_properties, desired);
+    assert_eq!(
+        loaded.properties.get("owner_team").map(String::as_str),
+        Some("core")
+    );
+    assert_eq!(loaded.label_info, Some(lbl_info));
+
+    // Comments export sidecar formatting.
+    assert_eq!(
+        comments_sidecar_path("Docs/Spec.docx", CommentExportFormat::Markdown),
+        "Docs/Spec.comments.md"
+    );
+    assert_eq!(
+        comments_sidecar_path("Docs/Spec.gdoc", CommentExportFormat::Json),
+        "Docs/Spec.comments.json"
+    );
+    let comments = vec![DriveComment {
+        id: "c1".into(),
+        created_time: "2026-06-01T10:00:00Z".into(),
+        modified_time: "2026-06-01T10:00:00Z".into(),
+        author: CommentAuthor {
+            display_name: "Alice".into(),
+            email_address: None,
+            me: false,
+        },
+        content: "Please double-check".into(),
+        html_content: None,
+        resolved: false,
+        deleted: false,
+        quoted_file_content: Some(QuotedFileContent {
+            mime_type: "text/plain".into(),
+            value: "formula".into(),
+        }),
+        anchor: None,
+        replies: vec![],
+    }];
+    let md = render_comments_markdown(
+        "Spec",
+        "f_meta",
+        &comments,
+        &CommentExportOptions::default(),
+    );
+    let js = render_comments_json("f_meta", &comments, &CommentExportOptions::default()).unwrap();
+    assert!(md.contains("[OPEN] c1"));
+    assert!(md.contains("> formula"));
+    assert!(js.contains("\"unresolved_count\": 1"));
+    let _ = DriveReply::default();
 }

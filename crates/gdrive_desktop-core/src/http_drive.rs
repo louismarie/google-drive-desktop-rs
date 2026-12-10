@@ -4,14 +4,20 @@ use crate::auth::{
 use crate::checksum::{Md5Hasher, Sha256Hasher};
 use crate::db::{ResumableDownloadSession, ResumableUploadSession, SyncDb};
 use crate::error::GDriveError;
-use crate::model::{AboutInfo, ChangeListPage, DriveChange, DriveFile, DriveRevision, SharedDrive};
+use crate::model::{
+    AboutInfo, ChangeListPage, DriveChange, DriveComment, DriveFile, DriveLabelInfo, DriveRevision,
+    LabelModification, SharedDrive,
+};
 use crate::sync::{DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY};
 use crate::transfer::{
     compute_backoff_duration_with_jitter, BoundedTransferPool, PoolExecutionReport, TokenBucket,
 };
-use crate::workspace::{render_workspace_stub, resolve_upload_conversion, WorkspaceKind};
+use crate::workspace::{
+    comments_sidecar_path, render_comments_json, render_comments_markdown, render_workspace_stub,
+    resolve_upload_conversion, CommentExportFormat, CommentExportOptions, WorkspaceKind,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -208,6 +214,31 @@ pub struct FileMetadataPatch {
     pub add_parents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_parents: Vec<String>,
+    /// Private per-app metadata updates (`None` deletes the key via JSON `null`).
+    #[serde(
+        rename = "appProperties",
+        alias = "app_properties",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub app_properties: BTreeMap<String, Option<String>>,
+    /// Public metadata updates (`None` deletes the key via JSON `null`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommentsListResponse {
+    #[serde(default)]
+    comments: Vec<DriveComment>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModifyLabelsResponse {
+    #[serde(rename = "modifiedLabels", default)]
+    modified_labels: Vec<crate::model::DriveLabel>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1229,6 +1260,34 @@ impl DriveHttpClient {
                 serde_json::Value::String(mime.clone()),
             );
         }
+        if !patch.app_properties.is_empty() {
+            let mut ap = serde_json::Map::new();
+            for (k, v) in &patch.app_properties {
+                match v {
+                    Some(val) => {
+                        ap.insert(k.clone(), serde_json::Value::String(val.clone()));
+                    }
+                    None => {
+                        ap.insert(k.clone(), serde_json::Value::Null);
+                    }
+                }
+            }
+            body_map.insert("appProperties".to_string(), serde_json::Value::Object(ap));
+        }
+        if !patch.properties.is_empty() {
+            let mut pr = serde_json::Map::new();
+            for (k, v) in &patch.properties {
+                match v {
+                    Some(val) => {
+                        pr.insert(k.clone(), serde_json::Value::String(val.clone()));
+                    }
+                    None => {
+                        pr.insert(k.clone(), serde_json::Value::Null);
+                    }
+                }
+            }
+            body_map.insert("properties".to_string(), serde_json::Value::Object(pr));
+        }
         let body = serde_json::to_string(&serde_json::Value::Object(body_map))?;
 
         let resp = self.send_with_retry(|| {
@@ -1238,6 +1297,392 @@ impl DriveHttpClient {
                 .map_err(Box::new)
         })?;
         read_json_response(resp)
+    }
+
+    /// `POST /drive/v3/files?supportsAllDrives=true` — creates a metadata-only Drive resource
+    /// (folder, shortcut, or empty file with `appProperties`/`properties`).
+    pub fn create_file_metadata(&self, file: &DriveFile) -> Result<DriveFile, GDriveError> {
+        let url = format!(
+            "{}/drive/v3/files?supportsAllDrives=true",
+            self.config.drive_base_url
+        );
+        let mut body_map = serde_json::Map::new();
+        body_map.insert(
+            "name".to_string(),
+            serde_json::Value::String(file.name.clone()),
+        );
+        body_map.insert(
+            "mimeType".to_string(),
+            serde_json::Value::String(file.mime_type.clone()),
+        );
+        if !file.parents.is_empty() {
+            body_map.insert(
+                "parents".to_string(),
+                serde_json::Value::Array(
+                    file.parents
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(ref did) = file.drive_id {
+            body_map.insert(
+                "driveId".to_string(),
+                serde_json::Value::String(did.clone()),
+            );
+        }
+        if let Some(ref sc) = file.shortcut_details {
+            body_map.insert("shortcutDetails".to_string(), serde_json::to_value(sc)?);
+        }
+        if !file.app_properties.is_empty() {
+            body_map.insert(
+                "appProperties".to_string(),
+                serde_json::to_value(&file.app_properties)?,
+            );
+        }
+        if !file.properties.is_empty() {
+            body_map.insert(
+                "properties".to_string(),
+                serde_json::to_value(&file.properties)?,
+            );
+        }
+        let body = serde_json::to_string(&serde_json::Value::Object(body_map))?;
+        let resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.post(&url))
+                .set("Content-Type", "application/json; charset=UTF-8")
+                .send_string(&body)
+                .map_err(Box::new)
+        })?;
+        read_json_response(resp)
+    }
+
+    /// Downloads a Drive file's full media bytes into memory with streaming MD5 + SHA-256 verification.
+    pub fn download_bytes(
+        &self,
+        file_id: &str,
+        expected_md5: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(Vec<u8>, String, String), GDriveError> {
+        validate_file_id(file_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}?alt=media&supportsAllDrives=true",
+            self.config.drive_base_url,
+            percent_encode(file_id)
+        );
+        let resp = self.send_with_retry(|| {
+            let req = self.with_auth(self.agent.get(&url));
+            req.call().map_err(Box::new)
+        })?;
+
+        let mut reader = resp.into_reader();
+        let mut out = Vec::new();
+        let mut md5 = Md5Hasher::new();
+        let mut sha256 = Sha256Hasher::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = buf.get(..n) {
+                self.download_bucket.consume(n as u64);
+                out.extend_from_slice(slice);
+                md5.update(slice);
+                sha256.update(slice);
+            }
+        }
+        let actual_md5 = md5.finalize_hex();
+        let actual_sha256 = sha256.finalize_hex();
+        if let Some(exp) = expected_md5 {
+            if !actual_md5.eq_ignore_ascii_case(exp) {
+                return Err(GDriveError::ChecksumMismatch {
+                    file_id: file_id.to_string(),
+                    expected: exp.to_string(),
+                    actual: actual_md5,
+                });
+            }
+        }
+        if let Some(exp) = expected_sha256 {
+            if !actual_sha256.eq_ignore_ascii_case(exp) {
+                return Err(GDriveError::ChecksumMismatch {
+                    file_id: file_id.to_string(),
+                    expected: exp.to_string(),
+                    actual: actual_sha256,
+                });
+            }
+        }
+        Ok((out, actual_md5, actual_sha256))
+    }
+
+    /// Reads an exact byte range `[offset, offset + length)` via HTTP `Range: bytes=start-end`
+    /// (`206 Partial Content`, with `416` EOF and `200 OK` fallback slicing).
+    pub fn download_range_bytes(
+        &self,
+        file_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, GDriveError> {
+        validate_file_id(file_id)?;
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let end_inclusive = offset.saturating_add((length as u64).saturating_sub(1));
+        let range_hdr = format!("bytes={offset}-{end_inclusive}");
+        let url = format!(
+            "{}/drive/v3/files/{}?alt=media&supportsAllDrives=true",
+            self.config.drive_base_url,
+            percent_encode(file_id)
+        );
+        let call_res = self.send_with_retry(|| {
+            self.with_auth(self.agent.get(&url))
+                .set("Range", &range_hdr)
+                .call()
+                .map_err(Box::new)
+        });
+
+        let resp = match call_res {
+            Ok(r) => r,
+            Err(GDriveError::Http {
+                status: Some(416), ..
+            }) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let status = resp.status();
+        let mut reader = resp.into_reader();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = buf.get(..n) {
+                self.download_bucket.consume(n as u64);
+                out.extend_from_slice(slice);
+            }
+        }
+
+        if status == 206 {
+            Ok(out)
+        } else {
+            let start = usize::try_from(offset).unwrap_or(out.len()).min(out.len());
+            let end = start.saturating_add(length).min(out.len());
+            Ok(out.get(start..end).unwrap_or(&[]).to_vec())
+        }
+    }
+
+    /// Uploads an in-memory byte buffer using Drive v3 resumable upload (`POST` or `PATCH`),
+    /// verifying returned MD5 against the local buffer.
+    pub fn upload_bytes_resumable(
+        &self,
+        req: &UploadInitRequest,
+        bytes: &[u8],
+    ) -> Result<DriveFile, GDriveError> {
+        let mut init = req.clone();
+        init.total_size = bytes.len() as u64;
+        let session_uri = self.initiate_resumable_upload(&init)?;
+        let mut md5 = Md5Hasher::new();
+        md5.update(bytes);
+        let expected_md5 = md5.finalize_hex();
+
+        if bytes.is_empty() {
+            let status = self.upload_chunk(&session_uri, 0, 0, &[])?;
+            return match status {
+                ResumableStatus::Complete(file) => {
+                    verify_uploaded_md5(&file, &expected_md5)?;
+                    Ok(*file)
+                }
+                ResumableStatus::Incomplete { next_offset } => Err(GDriveError::Protocol(format!(
+                    "empty upload remained incomplete at offset {next_offset}"
+                ))),
+            };
+        }
+
+        let chunk_sz = usize::try_from(self.config.chunk_size).unwrap_or(262_144);
+        let mut offset: usize = 0;
+        let total = bytes.len();
+        while offset < total {
+            let end = offset.saturating_add(chunk_sz).min(total);
+            let slice = bytes
+                .get(offset..end)
+                .ok_or_else(|| GDriveError::Protocol("internal upload slice error".to_string()))?;
+            match self.upload_chunk(&session_uri, offset as u64, total as u64, slice)? {
+                ResumableStatus::Incomplete { next_offset } => {
+                    let next_usize = usize::try_from(next_offset).unwrap_or(end);
+                    if next_usize <= offset {
+                        return Err(GDriveError::Protocol(format!(
+                            "upload did not advance offset from {offset}"
+                        )));
+                    }
+                    offset = next_usize;
+                }
+                ResumableStatus::Complete(file) => {
+                    verify_uploaded_md5(&file, &expected_md5)?;
+                    return Ok(*file);
+                }
+            }
+        }
+
+        match self.query_resumable_upload_status(&session_uri, total as u64)? {
+            ResumableStatus::Complete(file) => {
+                verify_uploaded_md5(&file, &expected_md5)?;
+                Ok(*file)
+            }
+            ResumableStatus::Incomplete { next_offset } => Err(GDriveError::Protocol(format!(
+                "upload remained incomplete at offset {next_offset}/{total}"
+            ))),
+        }
+    }
+
+    /// `GET /drive/v3/files/{fileId}/comments` — lists all comments + replies with full pagination.
+    pub fn list_comments(
+        &self,
+        file_id: &str,
+        include_deleted: bool,
+        page_size: Option<usize>,
+    ) -> Result<Vec<DriveComment>, GDriveError> {
+        validate_file_id(file_id)?;
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+
+        loop {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/comments?includeDeleted={}&fields=comments(id,createdTime,modifiedTime,author,content,htmlContent,resolved,deleted,quotedFileContent,anchor,replies),nextPageToken",
+                self.config.drive_base_url,
+                percent_encode(file_id),
+                include_deleted
+            );
+            if let Some(ps) = page_size {
+                url.push_str(&format!("&pageSize={}", ps.max(1)));
+            }
+            if let Some(ref tok) = page_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(GDriveError::Protocol(format!(
+                        "comments.list repeated nextPageToken: {tok}"
+                    )));
+                }
+                url.push_str("&pageToken=");
+                url.push_str(&percent_encode(tok));
+            }
+
+            let resp = self.send_with_retry(|| {
+                let req = self.with_auth(self.agent.get(&url));
+                req.call().map_err(Box::new)
+            })?;
+            let page: CommentsListResponse = read_json_response(resp)?;
+            out.extend(page.comments);
+
+            match page.next_page_token {
+                Some(tok) if !tok.trim().is_empty() => page_token = Some(tok),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// `POST /drive/v3/files/{fileId}/comments` — creates a new comment on `file_id`.
+    pub fn create_comment(
+        &self,
+        file_id: &str,
+        content: &str,
+        quoted_text: Option<&str>,
+    ) -> Result<DriveComment, GDriveError> {
+        validate_file_id(file_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}/comments?fields=*",
+            self.config.drive_base_url,
+            percent_encode(file_id)
+        );
+        let mut body_map = serde_json::Map::new();
+        body_map.insert(
+            "content".to_string(),
+            serde_json::Value::String(content.to_string()),
+        );
+        if let Some(qt) = quoted_text {
+            body_map.insert(
+                "quotedFileContent".to_string(),
+                serde_json::json!({ "mimeType": "text/plain", "value": qt }),
+            );
+        }
+        let body = serde_json::to_string(&serde_json::Value::Object(body_map))?;
+        let resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.post(&url))
+                .set("Content-Type", "application/json; charset=UTF-8")
+                .send_string(&body)
+                .map_err(Box::new)
+        })?;
+        read_json_response(resp)
+    }
+
+    /// `POST /drive/v3/files/{fileId}/modifyLabels` — adds, updates, or removes Drive Labels.
+    pub fn modify_labels(
+        &self,
+        file_id: &str,
+        modifications: &[LabelModification],
+    ) -> Result<DriveLabelInfo, GDriveError> {
+        validate_file_id(file_id)?;
+        let url = format!(
+            "{}/drive/v3/files/{}/modifyLabels",
+            self.config.drive_base_url,
+            percent_encode(file_id)
+        );
+        let body = serde_json::to_string(&serde_json::json!({
+            "labelModifications": modifications
+        }))?;
+        let resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.post(&url))
+                .set("Content-Type", "application/json; charset=UTF-8")
+                .send_string(&body)
+                .map_err(Box::new)
+        })?;
+        let parsed: ModifyLabelsResponse = read_json_response(resp)?;
+        Ok(DriveLabelInfo {
+            labels: parsed.modified_labels,
+        })
+    }
+
+    /// Exports a Google Workspace document AND fetches Drive v3 `comments.list` to write a
+    /// deterministic sidecar file (`.comments.md` or `.comments.json`) alongside the document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_workspace_with_comments(
+        &self,
+        file_id: &str,
+        doc_name: &str,
+        workspace_mime_type: &str,
+        export_mime_type: Option<&str>,
+        dest_path: &Path,
+        comment_format: CommentExportFormat,
+        comment_opts: &CommentExportOptions,
+    ) -> Result<(DownloadedFile, Option<PathBuf>, usize), GDriveError> {
+        let doc_dl = self.export_workspace_file_to_path(
+            file_id,
+            workspace_mime_type,
+            export_mime_type,
+            dest_path,
+        )?;
+        let comments = self.list_comments(file_id, comment_opts.include_deleted, None)?;
+        if comments.is_empty() {
+            return Ok((doc_dl, None, 0));
+        }
+
+        let sidecar_rel = comments_sidecar_path(&dest_path.to_string_lossy(), comment_format);
+        let sidecar_path = PathBuf::from(sidecar_rel);
+        let payload = match comment_format {
+            CommentExportFormat::Markdown => {
+                render_comments_markdown(doc_name, file_id, &comments, comment_opts)
+            }
+            CommentExportFormat::Json => render_comments_json(file_id, &comments, comment_opts)?,
+        };
+        let filtered_count =
+            crate::workspace::filter_and_sort_comments(&comments, comment_opts).len();
+        if filtered_count == 0 {
+            return Ok((doc_dl, None, 0));
+        }
+        write_bytes_atomically(&sidecar_path, payload.as_bytes())?;
+        Ok((doc_dl, Some(sidecar_path), filtered_count))
     }
 
     /// `DELETE /drive/v3/files/{fileId}?supportsAllDrives=true` — permanently deletes a file to free quota.

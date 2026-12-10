@@ -1,6 +1,8 @@
 use crate::checksum::md5_hex;
 use crate::error::GDriveError;
-use crate::model::{ChangeListPage, DriveFile, SharedDrive, MIME_SHORTCUT};
+use crate::model::{
+    effective_capabilities, ChangeListPage, DriveFile, FileCapabilities, SharedDrive, MIME_SHORTCUT,
+};
 use crate::security::is_windows_reserved_device_name;
 use crate::workspace::{
     apply_workspace_extension, build_workspace_placeholder, WorkspacePlaceholder, WorkspacePolicy,
@@ -59,6 +61,43 @@ pub enum ShortcutResolution {
         reason: BrokenShortcutReason,
     },
     Cycle {
+        chain: Vec<String>,
+    },
+}
+
+/// Rich cross-drive shortcut resolution including source/target Drive scopes and inherited
+/// target capabilities (e.g. a My Drive shortcut pointing into a read-only Shared Drive).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossDriveShortcutInfo {
+    pub shortcut_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_drive_id: Option<String>,
+    pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_drive_id: Option<String>,
+    pub target_path: String,
+    pub target_mime_type: String,
+    pub target_is_folder: bool,
+    pub is_cross_drive: bool,
+    pub hops: usize,
+    /// Capabilities on the shortcut node itself (e.g. full access in My Drive -> can unlink/rename shortcut).
+    pub shortcut_capabilities: FileCapabilities,
+    /// Effective capabilities inherited from the resolved target file/folder & its Shared Drive.
+    pub target_capabilities: FileCapabilities,
+}
+
+/// Full resolution outcome for a same-drive or cross-drive shortcut including capability inheritance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CrossDriveShortcutResolution {
+    Resolved(CrossDriveShortcutInfo),
+    Broken {
+        shortcut_id: String,
+        target_id: String,
+        reason: BrokenShortcutReason,
+    },
+    Cycle {
+        shortcut_id: String,
         chain: Vec<String>,
     },
 }
@@ -500,6 +539,81 @@ impl DriveTree {
             parent_cycles: raw_cycles.into_iter().collect(),
             orphaned_ids,
         })
+    }
+
+    /// Resolves a shortcut (including cross-drive My Drive <-> Shared Drive and multi-hop chains)
+    /// together with both the shortcut node's own capabilities and the resolved target's inherited
+    /// capabilities (`target_capabilities`), while safely detecting cycles and dangling/trashed targets.
+    pub fn resolve_cross_drive_shortcut(
+        &self,
+        shortcut_id: &str,
+        materialized: &MaterializedTree,
+    ) -> CrossDriveShortcutResolution {
+        let Some(shortcut_file) = self.files.get(shortcut_id) else {
+            return CrossDriveShortcutResolution::Broken {
+                shortcut_id: shortcut_id.to_string(),
+                target_id: shortcut_id.to_string(),
+                reason: BrokenShortcutReason::MissingTarget,
+            };
+        };
+
+        let shortcut_caps = effective_capabilities(shortcut_file, &self.shared_drives);
+        let base_res = resolve_shortcut(shortcut_id, &self.files, &materialized.entries);
+        match base_res {
+            ShortcutResolution::Resolved {
+                target_id,
+                target_path,
+                target_mime_type,
+                hops,
+            } => {
+                let Some(target_file) = self.files.get(&target_id) else {
+                    return CrossDriveShortcutResolution::Broken {
+                        shortcut_id: shortcut_id.to_string(),
+                        target_id,
+                        reason: BrokenShortcutReason::MissingTarget,
+                    };
+                };
+                let target_caps = effective_capabilities(target_file, &self.shared_drives);
+                let is_cross_drive = shortcut_file.drive_id != target_file.drive_id;
+                CrossDriveShortcutResolution::Resolved(CrossDriveShortcutInfo {
+                    shortcut_id: shortcut_id.to_string(),
+                    source_drive_id: shortcut_file.drive_id.clone(),
+                    target_id,
+                    target_drive_id: target_file.drive_id.clone(),
+                    target_path,
+                    target_mime_type,
+                    target_is_folder: target_file.is_folder(),
+                    is_cross_drive,
+                    hops,
+                    shortcut_capabilities: shortcut_caps,
+                    target_capabilities: target_caps,
+                })
+            }
+            ShortcutResolution::Broken { target_id, reason } => {
+                CrossDriveShortcutResolution::Broken {
+                    shortcut_id: shortcut_id.to_string(),
+                    target_id,
+                    reason,
+                }
+            }
+            ShortcutResolution::Cycle { chain } => CrossDriveShortcutResolution::Cycle {
+                shortcut_id: shortcut_id.to_string(),
+                chain,
+            },
+        }
+    }
+
+    /// Resolves all active shortcuts in `materialized` with full cross-drive capability inheritance.
+    pub fn resolve_all_cross_drive_shortcuts(
+        &self,
+        materialized: &MaterializedTree,
+    ) -> BTreeMap<String, CrossDriveShortcutResolution> {
+        let mut out = BTreeMap::new();
+        for shortcut_id in materialized.shortcuts.keys() {
+            let res = self.resolve_cross_drive_shortcut(shortcut_id, materialized);
+            out.insert(shortcut_id.clone(), res);
+        }
+        out
     }
 }
 

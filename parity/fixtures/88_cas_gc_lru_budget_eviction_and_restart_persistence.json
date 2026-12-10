@@ -1,0 +1,4 @@
+{
+  "kind": "cas_gc_lru_budget_eviction_and_restart_persistence",
+  "budget_bytes": 1024
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "vfs_live_http_range_reads_partial_content",
+  "payload": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+}

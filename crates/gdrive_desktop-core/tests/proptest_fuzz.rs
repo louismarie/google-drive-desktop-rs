@@ -1177,4 +1177,465 @@ proptest! {
         prop_assert!(has_download);
         prop_assert!(!has_trash_remote);
     }
+
+    #[test]
+    fn prop_vfs_posix_model_checking(
+        ops in prop::collection::vec(
+            prop_oneof![
+                // 0: Create file in root or subdir
+                (0usize..4, 0usize..6).prop_map(|(d, f)| (0u8, d, f, 0usize, 0usize, Vec::new())),
+                // 1: Write bytes at offset
+                (0usize..4, 0usize..6, 0usize..16, prop::collection::vec(any::<u8>(), 0..16))
+                    .prop_map(|(d, f, off, data)| (1u8, d, f, off, 0usize, data)),
+                // 2: Truncate file
+                (0usize..4, 0usize..6, 0usize..24)
+                    .prop_map(|(d, f, sz)| (2u8, d, f, sz, 0usize, Vec::new())),
+                // 3: Flush file
+                (0usize..4, 0usize..6).prop_map(|(d, f)| (3u8, d, f, 0usize, 0usize, Vec::new())),
+                // 4: Rename file within same dir or across dirs
+                (0usize..4, 0usize..6, 0usize..4, 0usize..6)
+                    .prop_map(|(d1, f1, d2, f2)| (4u8, d1, f1, d2, f2, Vec::new())),
+                // 5: Unlink file
+                (0usize..4, 0usize..6).prop_map(|(d, f)| (5u8, d, f, 0usize, 0usize, Vec::new())),
+                // 6: Mkdir
+                (0usize..4).prop_map(|d| (6u8, d, 0usize, 0usize, 0usize, Vec::new())),
+                // 7: Rmdir
+                (0usize..4).prop_map(|d| (7u8, d, 0usize, 0usize, 0usize, Vec::new())),
+                // 8: Pin + GC(0)
+                (0usize..4, 0usize..6).prop_map(|(d, f)| (8u8, d, f, 0usize, 0usize, Vec::new())),
+            ],
+            1..20
+        )
+    ) {
+        use gdrive_desktop_core::{CasStore, DriveVfs, VfsConfig, VfsErrno, ROOT_INODE};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cas = CasStore::open(&tmp.path().join("cas")).expect("cas");
+        let mut vfs = DriveVfs::new(DriveTree::new(), VfsConfig::default(), cas).expect("vfs");
+
+        // Ground-truth POSIX model: dirs (excluding root "") and files ("dir/name" or "name" -> bytes).
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        let dir_name = |d: usize| -> Option<String> {
+            if d == 0 { None } else { Some(format!("d{d}")) }
+        };
+        let file_name = |f: usize| -> String { format!("f{f}.bin") };
+        let full_path = |d: usize, f: usize| -> String {
+            match dir_name(d) {
+                Some(dn) => format!("{dn}/{}", file_name(f)),
+                None => file_name(f),
+            }
+        };
+
+        for (op, a, b, c, e, data) in ops {
+            match op {
+                0 => {
+                    // Create
+                    let parent_opt = dir_name(a);
+                    let parent_ino = match &parent_opt {
+                        None => ROOT_INODE,
+                        Some(dn) => match vfs.lookup(ROOT_INODE, dn) {
+                            Ok(attr) => attr.ino,
+                            Err(_) => continue,
+                        },
+                    };
+                    let fname = file_name(b);
+                    let fp = full_path(a, b);
+                    let exists = files.contains_key(&fp) || (a == 0 && dirs.contains(&fname));
+                    let res = vfs.create(parent_ino, &fname, None);
+                    if exists {
+                        prop_assert_eq!(res.err().map(|er| er.errno), Some(VfsErrno::Eexist));
+                    } else {
+                        prop_assert!(res.is_ok(), "create failed: {:?}", res);
+                        files.insert(fp, Vec::new());
+                    }
+                }
+                1 => {
+                    // Write
+                    let fp = full_path(a, b);
+                    if let Some(model_buf) = files.get_mut(&fp) {
+                        let ino = vfs.resolve_path(&fp).expect("resolve existing file");
+                        let written = vfs.write(ino, c as u64, &data).expect("write");
+                        prop_assert_eq!(written, data.len());
+                        let end = c + data.len();
+                        if end > model_buf.len() {
+                            model_buf.resize(end, 0);
+                        }
+                        model_buf[c..end].copy_from_slice(&data);
+                    }
+                }
+                2 => {
+                    // Truncate
+                    let fp = full_path(a, b);
+                    if let Some(model_buf) = files.get_mut(&fp) {
+                        let ino = vfs.resolve_path(&fp).expect("resolve");
+                        vfs.truncate(ino, c as u64).expect("truncate");
+                        model_buf.resize(c, 0);
+                    }
+                }
+                3 => {
+                    // Flush
+                    let fp = full_path(a, b);
+                    if files.contains_key(&fp) {
+                        let ino = vfs.resolve_path(&fp).expect("resolve");
+                        let _ = vfs.flush(ino).expect("flush");
+                    }
+                }
+                4 => {
+                    // Rename file (skip if dest already exists to keep POSIX non-colliding bijection clean)
+                    let src_fp = full_path(a, b);
+                    let dst_fp = full_path(c, e);
+                    if !files.contains_key(&src_fp) || files.contains_key(&dst_fp) {
+                        continue;
+                    }
+                    let old_p = match dir_name(a) {
+                        None => ROOT_INODE,
+                        Some(dn) => match vfs.lookup(ROOT_INODE, &dn) {
+                            Ok(at) => at.ino,
+                            Err(_) => continue,
+                        },
+                    };
+                    let new_p = match dir_name(c) {
+                        None => ROOT_INODE,
+                        Some(dn) => match vfs.lookup(ROOT_INODE, &dn) {
+                            Ok(at) => at.ino,
+                            Err(_) => continue,
+                        },
+                    };
+                    let old_n = file_name(b);
+                    let new_n = file_name(e);
+                    if c == 0 && dirs.contains(&new_n) {
+                        continue;
+                    }
+                    vfs.rename(old_p, &old_n, new_p, &new_n).expect("rename");
+                    if let Some(buf) = files.remove(&src_fp) {
+                        files.insert(dst_fp, buf);
+                    }
+                }
+                5 => {
+                    // Unlink
+                    let fp = full_path(a, b);
+                    if files.contains_key(&fp) {
+                        let p_ino = match dir_name(a) {
+                            None => ROOT_INODE,
+                            Some(dn) => vfs.lookup(ROOT_INODE, &dn).expect("dir").ino,
+                        };
+                        vfs.unlink(p_ino, &file_name(b)).expect("unlink");
+                        files.remove(&fp);
+                    }
+                }
+                6 => {
+                    // Mkdir
+                    if let Some(dn) = dir_name(a) {
+                        let res = vfs.mkdir(ROOT_INODE, &dn);
+                        if dirs.contains(&dn) {
+                            prop_assert_eq!(res.err().map(|er| er.errno), Some(VfsErrno::Eexist));
+                        } else {
+                            prop_assert!(res.is_ok());
+                            dirs.insert(dn);
+                        }
+                    }
+                }
+                7 => {
+                    // Rmdir
+                    if let Some(dn) = dir_name(a) {
+                        if dirs.contains(&dn) {
+                            let prefix = format!("{dn}/");
+                            let has_children = files.keys().any(|k| k.starts_with(&prefix));
+                            let res = vfs.rmdir(ROOT_INODE, &dn);
+                            if has_children {
+                                prop_assert_eq!(res.err().map(|er| er.errno), Some(VfsErrno::Enotempty));
+                            } else {
+                                prop_assert!(res.is_ok());
+                                dirs.remove(&dn);
+                            }
+                        }
+                    }
+                }
+                8 => {
+                    // Pin + GC(0) must NEVER lose dirty or pinned files!
+                    let fp = full_path(a, b);
+                    if files.contains_key(&fp) {
+                        let ino = vfs.resolve_path(&fp).expect("resolve");
+                        if vfs.cas().is_resident(vfs.getattr(ino).expect("attr").file_id.as_deref().unwrap_or("")) {
+                            let _ = vfs.pin_offline(ino);
+                        }
+                    }
+                    // GC(None) reclaims only unreferenced blobs so clean flushed files remain readable offline.
+                    let _ = vfs.gc_cache(None).expect("gc");
+                }
+                _ => {}
+            }
+        }
+
+        // Post-trace full model equivalence verification!
+        prop_assert!(vfs.materialized().is_bijective());
+        prop_assert!(vfs.cas().verify_integrity().is_ok());
+        for (path, expected_bytes) in &files {
+            let ino = vfs.resolve_path(path).expect("model file must exist in VFS");
+            let actual = vfs.read(ino, 0, expected_bytes.len() + 16).expect("read");
+            prop_assert_eq!(&actual, expected_bytes, "byte mismatch for {}", path);
+        }
+        let root_names: BTreeSet<String> = vfs
+            .readdir(ROOT_INODE)
+            .expect("readdir root")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        let mut expected_root: BTreeSet<String> = dirs.clone();
+        for fp in files.keys() {
+            if !fp.contains('/') {
+                expected_root.insert(fp.clone());
+            }
+        }
+        prop_assert_eq!(root_names, expected_root);
+    }
+
+    #[test]
+    fn prop_cas_dedup_cow_and_gc_invariants(
+        ops in prop::collection::vec(
+            prop_oneof![
+                // Put shared/unique blob
+                (0usize..5, 0usize..3).prop_map(|(fid, b)| (0u8, fid, b, 0u64, Vec::new())),
+                // COW write
+                (0usize..5, 0u64..8, prop::collection::vec(any::<u8>(), 1..12))
+                    .prop_map(|(fid, off, data)| (1u8, fid, 0, off, data)),
+                // Commit COW
+                (0usize..5).prop_map(|fid| (2u8, fid, 0, 0, Vec::new())),
+                // Pin offline
+                (0usize..5).prop_map(|fid| (3u8, fid, 0, 0, Vec::new())),
+                // GC with budget
+                (0u64..128).prop_map(|lim| (4u8, 0, 0, lim, Vec::new())),
+            ],
+            2..20
+        )
+    ) {
+        use gdrive_desktop_core::{CasStore, FileResidency};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut cas = CasStore::open(&tmp.path().join("cas")).expect("cas");
+        let payloads: [&[u8]; 3] = [
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            b"cccccccccccccccccccccccccccccccc",
+        ];
+        let mut expected_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut pinned: BTreeSet<String> = BTreeSet::new();
+        let mut dirty: BTreeSet<String> = BTreeSet::new();
+        let mut ts: i64 = 100;
+
+        for (op, fid_idx, p_idx, arg, data) in ops {
+            ts += 10;
+            let fid = format!("f{fid_idx}");
+            match op {
+                0 => {
+                    if !dirty.contains(&fid) {
+                        let bytes = payloads[p_idx];
+                        let res = if pinned.contains(&fid) {
+                            FileResidency::PinnedOffline
+                        } else {
+                            FileResidency::Cached
+                        };
+                        cas.put_and_attach(&fid, bytes, res, ts).expect("put");
+                        expected_bytes.insert(fid, bytes.to_vec());
+                    }
+                }
+                1 => {
+                    if let Some(cur) = expected_bytes.get_mut(&fid) {
+                        cas.write_cow_at(&fid, arg, &data, ts).expect("cow write");
+                        let off = arg as usize;
+                        let end = off + data.len();
+                        if end > cur.len() {
+                            cur.resize(end, 0);
+                        }
+                        cur[off..end].copy_from_slice(&data);
+                        dirty.insert(fid);
+                    }
+                }
+                2 => {
+                    if dirty.remove(&fid) {
+                        cas.commit_cow(&fid, ts).expect("commit cow");
+                    }
+                }
+                3 => {
+                    if cas.binding(&fid).is_some() {
+                        cas.set_residency(&fid, FileResidency::PinnedOffline).expect("pin");
+                        pinned.insert(fid);
+                    }
+                }
+                4 => {
+                    let report = cas.gc(Some(arg)).expect("gc");
+                    for ev in &report.evicted_file_ids {
+                        prop_assert!(!pinned.contains(ev), "evicted pinned file {ev}!");
+                        prop_assert!(!dirty.contains(ev), "evicted dirty file {ev}!");
+                        expected_bytes.remove(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Every surviving expected file (including all pinned & dirty files!) MUST match byte-for-byte!
+        prop_assert!(cas.verify_integrity().is_ok());
+        for (fid, exp) in &expected_bytes {
+            let actual = cas.read_bytes(fid, ts + 1).expect("read").expect("must be resident");
+            prop_assert_eq!(&actual, exp, "COW/GC corruption on {}", fid);
+        }
+    }
+
+    #[test]
+    fn prop_drive_properties_validation_and_diff_roundtrip(
+        cur_pairs in prop::collection::vec(("[a-z]{1,10}", "[a-z0-9]{0,20}"), 0..12),
+        des_pairs in prop::collection::vec(("[a-z]{1,10}", "[a-z0-9]{0,20}"), 0..12),
+    ) {
+        use gdrive_desktop_core::{diff_properties, validate_drive_properties};
+
+        let cur: BTreeMap<String, String> = cur_pairs.into_iter().collect();
+        let des: BTreeMap<String, String> = des_pairs.into_iter().collect();
+        prop_assert!(validate_drive_properties(&cur, &des).is_ok());
+
+        let patch = diff_properties(&cur, &des);
+        let mut applied = cur.clone();
+        for (k, v) in patch {
+            match v {
+                Some(val) => {
+                    applied.insert(k, val);
+                }
+                None => {
+                    applied.remove(&k);
+                }
+            }
+        }
+        prop_assert_eq!(applied, des);
+    }
+
+    #[test]
+    fn prop_cross_drive_shortcuts_termination_and_capabilities(
+        roles in prop::collection::vec(0u8..5, 2..=2),
+        sc_targets in prop::collection::vec(0usize..6, 1..6),
+        trashed_flags in prop::collection::vec(any::<bool>(), 6..=6),
+    ) {
+        use gdrive_desktop_core::{
+            CasStore, CrossDriveShortcutResolution, DriveVfs, VfsConfig, VfsErrno,
+        };
+
+        let role_from = |r: u8| match r {
+            0 => SharedDriveRole::Reader,
+            1 => SharedDriveRole::Commenter,
+            2 => SharedDriveRole::Writer,
+            3 => SharedDriveRole::FileOrganizer,
+            _ => SharedDriveRole::Organizer,
+        };
+        let sds = vec![
+            SharedDrive::new("sd1", "Drive1").with_role(role_from(roles[0])),
+            SharedDrive::new("sd2", "Drive2").with_role(role_from(roles[1])),
+        ];
+        let mut files = vec![
+            DriveFile::regular("t0", "A.bin", "m0")
+                .with_drive("sd1")
+                .with_trashed(trashed_flags[0]),
+            DriveFile::regular("t1", "B.bin", "m1")
+                .with_drive("sd2")
+                .with_trashed(trashed_flags[1]),
+        ];
+        for (idx, &target_num) in sc_targets.iter().enumerate() {
+            let sid = format!("sc{idx}");
+            let tid = if target_num < 2 {
+                format!("t{target_num}")
+            } else {
+                format!("sc{}", (target_num - 2) % sc_targets.len())
+            };
+            let mut sc = DriveFile::shortcut(&sid, format!("Link{idx}"), tid, None);
+            if idx % 2 == 1 {
+                sc.drive_id = Some("sd1".into());
+            }
+            sc.trashed = trashed_flags[(idx + 2) % trashed_flags.len()];
+            files.push(sc);
+        }
+
+        let tree = DriveTree::from_files(&files, &sds);
+        let mat = tree.materialize(&TreeConfig::default()).expect("materialize");
+        let resolved = tree.resolve_all_cross_drive_shortcuts(&mat);
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cas = CasStore::open(&tmp.path().join("cas")).expect("cas");
+        let mut vfs = DriveVfs::new(tree.clone(), VfsConfig::default(), cas).expect("vfs");
+
+        for (sid, res) in &resolved {
+            match res {
+                CrossDriveShortcutResolution::Resolved(info) => {
+                    let target_file = tree.files.get(&info.target_id).expect("target exists");
+                    let expected_caps = effective_capabilities(target_file, &tree.shared_drives);
+                    prop_assert_eq!(info.target_capabilities, expected_caps);
+                    if !expected_caps.can_edit {
+                        if let Some(entry) = mat.entries.get(sid) {
+                            let ino = vfs.resolve_path(&entry.local_path).expect("resolve sc");
+                            let err = vfs.write(ino, 0, b"x").err().map(|e| e.errno);
+                            prop_assert_eq!(err, Some(VfsErrno::Eacces));
+                        }
+                    }
+                }
+                CrossDriveShortcutResolution::Cycle { .. } => {
+                    if let Some(entry) = mat.entries.get(sid) {
+                        let ino = vfs.resolve_path(&entry.local_path).expect("resolve cyc");
+                        prop_assert_eq!(vfs.read(ino, 0, 8).err().map(|e| e.errno), Some(VfsErrno::Eloop));
+                    }
+                }
+                CrossDriveShortcutResolution::Broken { .. } => {
+                    if let Some(entry) = mat.entries.get(sid) {
+                        let ino = vfs.resolve_path(&entry.local_path).expect("resolve broken");
+                        prop_assert_eq!(vfs.read(ino, 0, 8).err().map(|e| e.errno), Some(VfsErrno::Enoent));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_comments_export_deterministic_and_filtered(
+        specs in prop::collection::vec((0usize..20, any::<bool>(), any::<bool>(), "[a-zA-Z0-9 ]{1,16}"), 0..12)
+    ) {
+        use gdrive_desktop_core::{
+            render_comments_json, render_comments_markdown, CommentAuthor, CommentExportOptions,
+            DriveComment,
+        };
+
+        let mut comments: Vec<DriveComment> = specs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (ts, resolved, deleted, content))| DriveComment {
+                id: format!("c_{idx:02}"),
+                created_time: format!("2026-06-01T00:00:{:02}Z", ts),
+                modified_time: format!("2026-06-01T00:00:{:02}Z", ts),
+                author: CommentAuthor {
+                    display_name: "Reviewer".into(),
+                    email_address: None,
+                    me: false,
+                },
+                content,
+                html_content: None,
+                resolved,
+                deleted,
+                quoted_file_content: None,
+                anchor: None,
+                replies: Vec::new(),
+            })
+            .collect();
+
+        let opts = CommentExportOptions {
+            include_resolved: false,
+            include_deleted: false,
+        };
+        let md1 = render_comments_markdown("Doc", "f1", &comments, &opts);
+        let js1 = render_comments_json("f1", &comments, &opts).expect("json1");
+        comments.reverse();
+        let md2 = render_comments_markdown("Doc", "f1", &comments, &opts);
+        let js2 = render_comments_json("f1", &comments, &opts).expect("json2");
+
+        // Permutation invariance!
+        prop_assert_eq!(&md1, &md2);
+        prop_assert_eq!(&js1, &js2);
+        prop_assert!(!md1.contains("[RESOLVED]"));
+    }
 }

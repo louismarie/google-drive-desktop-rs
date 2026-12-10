@@ -1,0 +1,5 @@
+{
+  "kind": "vfs_lookup_getattr_readdir_disambiguation",
+  "duplicate_name": "Report.pdf",
+  "expected_second_local_name": "Report (f2).pdf"
+}

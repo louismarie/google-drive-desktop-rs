@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod pass6_eval;
+
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
     collect_sync_status, compute_backoff_duration_with_jitter, disambiguate_local_names,
@@ -638,7 +640,13 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
             "doctor_shortcut_cycles_and_duplicates" => eval_doctor_shortcuts_and_dups(fixture),
             "prometheus_metrics_exporter" => eval_prometheus_metrics_exporter(fixture),
             "pass5_enterprise_workflow_e2e" => eval_pass5_enterprise_workflow_e2e(fixture),
-            other => Err(format!("unknown fixture kind: {other}").into()),
+            other => {
+                let kind_owned = other.to_string();
+                match pass6_eval::eval_pass6_fixture(&kind_owned, fixture) {
+                    Some(res) => res,
+                    None => Err(format!("unknown fixture kind: {kind_owned}").into()),
+                }
+            }
         };
     }
 
@@ -948,6 +956,9 @@ fn eval_sqlite_wal(
                 last_accessed_ns: 0,
                 cached_bytes: 0,
                 locally_dirty: false,
+                app_properties: BTreeMap::new(),
+                properties: BTreeMap::new(),
+                label_info: None,
             };
             let err = db.commit_sync_state_tx(&[bad_item], &[], &bad_tokens);
             matches!(err, Err(GDriveError::InvalidFileId(_)))

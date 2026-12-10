@@ -367,6 +367,151 @@
       "id": "73_pass5_enterprise_workflow_e2e",
       "description": "End-to-end Pass 5 enterprise workflow combining conflict resolution, revision history/restore, storageQuotaExceeded recovery, status --json, doctor, and Prometheus metrics",
       "fixture": "fixtures/73_pass5_enterprise_workflow_e2e.json"
+    },
+    {
+      "id": "74_vfs_lookup_getattr_readdir_disambiguation",
+      "description": "POSIX VFS lookup, getattr, and readdir preserving exact bijective sibling disambiguation (Report.pdf / Report (f2).pdf)",
+      "fixture": "fixtures/74_vfs_lookup_getattr_readdir_disambiguation.json"
+    },
+    {
+      "id": "75_vfs_live_http_stream_hydration_and_cache_hit",
+      "description": "Live POSIX VFS transparent Stream Files HTTP hydration on first read with MD5+SHA-256 verification and zero-HTTP CAS hit on second read",
+      "fixture": "fixtures/75_vfs_live_http_stream_hydration_and_cache_hit.json"
+    },
+    {
+      "id": "76_vfs_live_http_range_reads_partial_content",
+      "description": "Live POSIX VFS RangeHttp mode issuing exact HTTP Range: bytes=start-end (206 Partial Content) reads including middle, tail, and past-EOF slices",
+      "fixture": "fixtures/76_vfs_live_http_range_reads_partial_content.json"
+    },
+    {
+      "id": "77_vfs_create_write_truncate_flush_live_roundtrip",
+      "description": "Live POSIX VFS create, open, write, truncate, and flush round-trip uploading to Drive v3 while preserving stable inode across fileId assignment",
+      "fixture": "fixtures/77_vfs_create_write_truncate_flush_live_roundtrip.json"
+    },
+    {
+      "id": "78_vfs_rename_dedisambiguation_and_move_live",
+      "description": "Live POSIX VFS rename of disambiguated sibling (Report (f2).pdf) and folder move via mkdir + rename propagating exact Drive v3 PATCH",
+      "fixture": "fixtures/78_vfs_rename_dedisambiguation_and_move_live.json"
+    },
+    {
+      "id": "79_vfs_unlink_rmdir_enotempty_and_live_trash",
+      "description": "Live POSIX VFS unlink/rmdir enforcing EISDIR and ENOTEMPTY, trashing files/folders on Drive v3, and releasing CAS blob references",
+      "fixture": "fixtures/79_vfs_unlink_rmdir_enotempty_and_live_trash.json"
+    },
+    {
+      "id": "80_vfs_readonly_shared_drive_eacces_enforcement",
+      "description": "Live POSIX VFS enforcing EACCES on Reader and Commenter Shared Drives across open/write/truncate/create/mkdir/rename/unlink/rmdir with zero server 403s",
+      "fixture": "fixtures/80_vfs_readonly_shared_drive_eacces_enforcement.json"
+    },
+    {
+      "id": "81_vfs_shared_drive_writer_vs_file_organizer_rbac",
+      "description": "Live POSIX VFS enforcing Drive v3 Writer (create/write/rename allowed; move/unlink/rmdir EACCES) vs FileOrganizer (move/unlink/rmdir allowed) RBAC",
+      "fixture": "fixtures/81_vfs_shared_drive_writer_vs_file_organizer_rbac.json"
+    },
+    {
+      "id": "82_vfs_workspace_stub_immutability_and_read",
+      "description": "POSIX VFS projecting Google Docs/Sheets/Slides .gdoc/.gsheet/.gslides JSON stubs for read/range slicing while enforcing EACCES immutability on write/truncate",
+      "fixture": "fixtures/82_vfs_workspace_stub_immutability_and_read.json"
+    },
+    {
+      "id": "83_vfs_open_handle_flags_append_and_truncate",
+      "description": "POSIX VFS open(read_only, read_write, append_only, write_truncate), read_fh/write_fh flag enforcement, and release invalidation",
+      "fixture": "fixtures/83_vfs_open_handle_flags_append_and_truncate.json"
+    },
+    {
+      "id": "84_vfs_two_client_live_http_roundtrip",
+      "description": "Two independent POSIX VFS clients mounted over live Drive v3 HTTP server exchanging creates, writes, flushes, renames, and refreshes cleanly",
+      "fixture": "fixtures/84_vfs_two_client_live_http_roundtrip.json"
+    },
+    {
+      "id": "85_cas_deduplication_identical_blobs_md5_sha256",
+      "description": "Content-addressed stream cache deduplicating 5 distinct Drive fileIds with identical content into 1 physical (md5, sha256) blob with exact refcount",
+      "fixture": "fixtures/85_cas_deduplication_identical_blobs_md5_sha256.json"
+    },
+    {
+      "id": "86_cas_cow_edit_isolation_shared_blob",
+      "description": "CAS copy-on-write edit isolation ensuring writes/truncates to one file sharing a deduplicated blob never corrupt sibling files and split refcounts on commit",
+      "fixture": "fixtures/86_cas_cow_edit_isolation_shared_blob.json"
+    },
+    {
+      "id": "87_cas_gc_refcount_shared_pinned_and_dirty_safety",
+      "description": "CAS reference-counted GC reclaiming unreferenced blobs, detaching clean cached files, and retaining shared blobs referenced by PinnedOffline or dirty files",
+      "fixture": "fixtures/87_cas_gc_refcount_shared_pinned_and_dirty_safety.json"
+    },
+    {
+      "id": "88_cas_gc_lru_budget_eviction_and_restart_persistence",
+      "description": "CAS deterministic LRU budget eviction deleting physical blobs at refcount 0, persisting cas-index.json, and verifying integrity across restart",
+      "fixture": "fixtures/88_cas_gc_lru_budget_eviction_and_restart_persistence.json"
+    },
+    {
+      "id": "89_vfs_cas_integrated_dedup_cow_and_gc",
+      "description": "Integrated live VFS + CAS workflow hydrating duplicate remote files to 1 physical blob, COW-editing one, protecting dirty file across gc(0), and flushing",
+      "fixture": "fixtures/89_vfs_cas_integrated_dedup_cow_and_gc.json"
+    },
+    {
+      "id": "90_comments_list_pagination_and_replies",
+      "description": "Live HTTP Drive v3 comments.list multi-page pagination with unresolved, resolved, deleted filtering, nested replies, and comments.create",
+      "fixture": "fixtures/90_comments_list_pagination_and_replies.json"
+    },
+    {
+      "id": "91_workspace_export_with_comments_markdown_and_json",
+      "description": "Live HTTP Workspace document export generating deterministic .comments.md and .comments.json sidecars preserving unresolved/resolved threads and replies",
+      "fixture": "fixtures/91_workspace_export_with_comments_markdown_and_json.json"
+    },
+    {
+      "id": "92_app_properties_and_properties_live_sync_and_delete",
+      "description": "Live HTTP Drive v3 appProperties and public properties sync via diff_properties (upsert + JSON null delete), SQLite WAL persistence, and VFS getattr exposure",
+      "fixture": "fixtures/92_app_properties_and_properties_live_sync_and_delete.json"
+    },
+    {
+      "id": "93_app_properties_drive_v3_limits_validation",
+      "description": "Drive API v3 custom properties validation enforcing exact 124-byte UTF-8 key+value limit, non-empty keys, and 30 appProperties / 30 public properties caps",
+      "fixture": "fixtures/93_app_properties_drive_v3_limits_validation.json"
+    },
+    {
+      "id": "94_drive_labels_modify_and_sqlite_persistence",
+      "description": "Live HTTP POST /drive/v3/files/{fileId}/modifyLabels adding/updating/removing structured Drive Labels, 403 enforcement on read-only drives, and SQLite WAL persistence",
+      "fixture": "fixtures/94_drive_labels_modify_and_sqlite_persistence.json"
+    },
+    {
+      "id": "95_cross_drive_shortcut_file_capability_inheritance",
+      "description": "Cross-drive My Drive shortcut pointing to Reader vs Writer Shared Drive files enforcing target canEdit on write while allowing shortcut unlink in My Drive",
+      "fixture": "fixtures/95_cross_drive_shortcut_file_capability_inheritance.json"
+    },
+    {
+      "id": "96_cross_drive_shortcut_folder_traversal_and_rbac",
+      "description": "Cross-drive My Drive shortcut pointing to Shared Drive folders supporting transparent VFS readdir/lookup and enforcing target folder canAddChildren on create/mkdir",
+      "fixture": "fixtures/96_cross_drive_shortcut_folder_traversal_and_rbac.json"
+    },
+    {
+      "id": "97_cross_drive_shortcut_multihop_cycle_and_dangling_safety",
+      "description": "Multi-hop cross-drive shortcut resolution, cross-drive shortcut cycle detection (ELOOP), and dangling/trashed target safety (ENOENT) in DriveTree and VFS",
+      "fixture": "fixtures/97_cross_drive_shortcut_multihop_cycle_and_dangling_safety.json"
+    },
+    {
+      "id": "98_vfs_malicious_names_and_ancestor_move_guards",
+      "description": "Adversarial POSIX VFS guards rejecting invalid names (EINVAL), directory-into-descendant moves (EINVAL), file/dir rename mismatches, and cross-drive renames (EACCES)",
+      "fixture": "fixtures/98_vfs_malicious_names_and_ancestor_move_guards.json"
+    },
+    {
+      "id": "99_vfs_scale_5000_item_projection_lookup_readdir",
+      "description": "5,000-item Drive tree projected into POSIX VFS verified bijective with deterministic readdir, resolve_path, lookup, and getattr",
+      "fixture": "fixtures/99_vfs_scale_5000_item_projection_lookup_readdir.json"
+    },
+    {
+      "id": "100_pass6_full_virtual_drive_desktop_e2e",
+      "description": "Complete Pass 6 end-to-end virtual-drive workflow combining live POSIX VFS, CAS dedup/COW/GC, Workspace comments export, appProperties/labels, and cross-drive shortcuts",
+      "fixture": "fixtures/100_pass6_full_virtual_drive_desktop_e2e.json"
+    },
+    {
+      "id": "101_vfs_cas_persistence_and_integrity_corruption_guard",
+      "description": "CAS index restart persistence and disk bit-flip corruption detection returning typed ChecksumMismatch via verify_integrity",
+      "fixture": "fixtures/101_vfs_cas_persistence_and_integrity_corruption_guard.json"
+    },
+    {
+      "id": "102_vfs_randomized_model_check_determinism",
+      "description": "Multi-step POSIX VFS model-checking trace (create, write, read, truncate, rename, mkdir, rmdir, unlink, flush, gc) cross-verified against reference filesystem model",
+      "fixture": "fixtures/102_vfs_randomized_model_check_determinism.json"
     }
   ]
 }

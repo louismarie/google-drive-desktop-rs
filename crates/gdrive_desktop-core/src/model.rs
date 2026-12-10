@@ -1,3 +1,4 @@
+use crate::error::GDriveError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -308,6 +309,22 @@ pub struct DriveFile {
     pub shortcut_details: Option<ShortcutDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<FileCapabilities>,
+    #[serde(
+        rename = "appProperties",
+        alias = "app_properties",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub app_properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
+    #[serde(
+        rename = "labelInfo",
+        alias = "label_info",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub label_info: Option<DriveLabelInfo>,
 }
 
 impl DriveFile {
@@ -327,6 +344,9 @@ impl DriveFile {
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         }
     }
 
@@ -346,6 +366,9 @@ impl DriveFile {
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         }
     }
 
@@ -373,6 +396,9 @@ impl DriveFile {
                 target_mime_type,
             }),
             capabilities: None,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         }
     }
 
@@ -450,6 +476,36 @@ impl DriveFile {
         self.capabilities = Some(role.capabilities());
         self
     }
+
+    /// Builder helper to insert a private `appProperties` key/value pair.
+    pub fn with_app_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.app_properties.insert(key.into(), value.into());
+        self
+    }
+
+    /// Builder helper to set the full `appProperties` map.
+    pub fn with_app_properties(mut self, props: BTreeMap<String, String>) -> Self {
+        self.app_properties = props;
+        self
+    }
+
+    /// Builder helper to insert a public `properties` key/value pair.
+    pub fn with_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.properties.insert(key.into(), value.into());
+        self
+    }
+
+    /// Builder helper to set the full public `properties` map.
+    pub fn with_properties(mut self, props: BTreeMap<String, String>) -> Self {
+        self.properties = props;
+        self
+    }
+
+    /// Builder helper to attach Drive v3 `labelInfo`.
+    pub fn with_label_info(mut self, label_info: DriveLabelInfo) -> Self {
+        self.label_info = Some(label_info);
+        self
+    }
 }
 
 /// Resolves effective Drive v3 [`FileCapabilities`] for `file`, falling back to its Shared Drive
@@ -505,6 +561,9 @@ impl From<&DriveItem> for DriveFile {
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
+            app_properties: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            label_info: None,
         }
     }
 }
@@ -747,4 +806,254 @@ impl ConflictResolutionStrategy {
             _ => None,
         }
     }
+}
+
+/// Maximum UTF-8 byte length of `key + value` for a Google Drive v3 `appProperties` or `properties` entry.
+pub const MAX_DRIVE_PROPERTY_BYTES: usize = 124;
+/// Maximum number of private `appProperties` keys per file per app in Drive API v3.
+pub const MAX_DRIVE_APP_PROPERTIES: usize = 30;
+/// Maximum number of public `properties` keys per file in Drive API v3.
+pub const MAX_DRIVE_PUBLIC_PROPERTIES: usize = 30;
+/// Maximum combined custom properties per file in Drive API v3.
+pub const MAX_DRIVE_TOTAL_PROPERTIES: usize = 100;
+
+/// Google Drive API v3 `User` / author object embedded in comments and replies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CommentAuthor {
+    #[serde(
+        rename = "displayName",
+        alias = "display_name",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub display_name: String,
+    #[serde(
+        rename = "emailAddress",
+        alias = "email_address",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub email_address: Option<String>,
+    #[serde(default)]
+    pub me: bool,
+}
+
+/// Google Drive API v3 `Comment.quotedFileContent` snippet anchored inside a Workspace document.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct QuotedFileContent {
+    #[serde(
+        rename = "mimeType",
+        alias = "mime_type",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+}
+
+/// Google Drive API v3 `Reply` resource nested inside a [`DriveComment`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DriveReply {
+    pub id: String,
+    #[serde(
+        rename = "createdTime",
+        alias = "created_time",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_time: String,
+    #[serde(
+        rename = "modifiedTime",
+        alias = "modified_time",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub modified_time: String,
+    #[serde(default)]
+    pub author: CommentAuthor,
+    #[serde(default)]
+    pub content: String,
+    #[serde(
+        rename = "htmlContent",
+        alias = "html_content",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub html_content: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// Google Drive API v3 `Comment` resource returned by `comments.list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DriveComment {
+    pub id: String,
+    #[serde(
+        rename = "createdTime",
+        alias = "created_time",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub created_time: String,
+    #[serde(
+        rename = "modifiedTime",
+        alias = "modified_time",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub modified_time: String,
+    #[serde(default)]
+    pub author: CommentAuthor,
+    #[serde(default)]
+    pub content: String,
+    #[serde(
+        rename = "htmlContent",
+        alias = "html_content",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub html_content: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(
+        rename = "quotedFileContent",
+        alias = "quoted_file_content",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quoted_file_content: Option<QuotedFileContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<DriveReply>,
+}
+
+/// Google Drive API v3 `LabelField` value inside `File.labelInfo`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DriveLabelField {
+    pub id: String,
+    #[serde(
+        rename = "valueType",
+        alias = "value_type",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub value_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+}
+
+/// Google Drive API v3 `Label` attached to a file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DriveLabel {
+    pub id: String,
+    #[serde(
+        rename = "revisionId",
+        alias = "revision_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, DriveLabelField>,
+}
+
+/// Google Drive API v3 `File.labelInfo` container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DriveLabelInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<DriveLabel>,
+}
+
+/// Request item for `POST /drive/v3/files/{fileId}/modifyLabels`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LabelModification {
+    #[serde(rename = "labelId", alias = "label_id")]
+    pub label_id: String,
+    #[serde(rename = "removeLabel", alias = "remove_label", default)]
+    pub remove_label: bool,
+    #[serde(
+        rename = "fieldModifications",
+        alias = "field_modifications",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub field_modifications: BTreeMap<String, DriveLabelField>,
+}
+
+/// Validates Google Drive API v3 custom property limits for `appProperties` and `properties`.
+///
+/// Enforces:
+/// - Non-empty keys
+/// - `key.len() + value.len() <= 124` UTF-8 bytes per entry
+/// - At most 30 `appProperties`, 30 `properties`, and 100 combined entries
+pub fn validate_drive_properties(
+    app_properties: &BTreeMap<String, String>,
+    properties: &BTreeMap<String, String>,
+) -> Result<(), GDriveError> {
+    if app_properties.len() > MAX_DRIVE_APP_PROPERTIES {
+        return Err(GDriveError::InvalidConfig(format!(
+            "appProperties count {} exceeds Drive v3 limit of {MAX_DRIVE_APP_PROPERTIES}",
+            app_properties.len()
+        )));
+    }
+    if properties.len() > MAX_DRIVE_PUBLIC_PROPERTIES {
+        return Err(GDriveError::InvalidConfig(format!(
+            "properties count {} exceeds Drive v3 limit of {MAX_DRIVE_PUBLIC_PROPERTIES}",
+            properties.len()
+        )));
+    }
+    let combined = app_properties.len().saturating_add(properties.len());
+    if combined > MAX_DRIVE_TOTAL_PROPERTIES {
+        return Err(GDriveError::InvalidConfig(format!(
+            "combined properties count {combined} exceeds Drive v3 limit of {MAX_DRIVE_TOTAL_PROPERTIES}"
+        )));
+    }
+    for (scope, map) in [
+        ("appProperties", app_properties),
+        ("properties", properties),
+    ] {
+        for (k, v) in map {
+            if k.is_empty() {
+                return Err(GDriveError::InvalidConfig(format!(
+                    "{scope} contains an empty key"
+                )));
+            }
+            let total_bytes = k.len().saturating_add(v.len());
+            if total_bytes > MAX_DRIVE_PROPERTY_BYTES {
+                return Err(GDriveError::InvalidConfig(format!(
+                    "{scope} entry {k:?} is {total_bytes} UTF-8 bytes (max {MAX_DRIVE_PROPERTY_BYTES})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes a deterministic Drive API v3 property patch map transitioning `current` to `desired`.
+///
+/// Keys present in `desired` with a new or changed value map to `Some(val)`.
+/// Keys present in `current` but absent from `desired` map to `None` (serialized as JSON `null`
+/// to delete the property on Drive v3).
+pub fn diff_properties(
+    current: &BTreeMap<String, String>,
+    desired: &BTreeMap<String, String>,
+) -> BTreeMap<String, Option<String>> {
+    let mut patch = BTreeMap::new();
+    for (k, v) in desired {
+        if current.get(k) != Some(v) {
+            patch.insert(k.clone(), Some(v.clone()));
+        }
+    }
+    for k in current.keys() {
+        if !desired.contains_key(k) {
+            patch.insert(k.clone(), None);
+        }
+    }
+    patch
 }

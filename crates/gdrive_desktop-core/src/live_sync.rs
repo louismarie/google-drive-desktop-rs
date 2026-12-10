@@ -2110,6 +2110,9 @@ impl DiskSyncClient {
                 drive_id,
                 shortcut_details: None,
                 capabilities: None,
+                app_properties: BTreeMap::new(),
+                properties: BTreeMap::new(),
+                label_info: None,
             });
         }
 

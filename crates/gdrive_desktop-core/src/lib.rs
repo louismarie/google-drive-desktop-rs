@@ -21,6 +21,7 @@
 
 pub mod auth;
 pub mod cache;
+pub mod cas;
 pub mod checksum;
 pub mod db;
 pub mod error;
@@ -33,6 +34,7 @@ pub mod simulator;
 pub mod sync;
 pub mod transfer;
 pub mod tree;
+pub mod vfs;
 pub mod watch;
 pub mod workspace;
 
@@ -43,6 +45,9 @@ pub use auth::{
 pub use cache::{
     parse_cloud_stub, plan_lru_eviction, render_cloud_stub, CacheEvictionReport, CloudStubMarker,
     HydrationReport,
+};
+pub use cas::{
+    CasAttachResult, CasBlobEntry, CasFileBinding, CasGcReport, CasKey, CasStats, CasStore,
 };
 pub use checksum::{md5_digest, md5_hex, sha256_digest, sha256_hex, Md5Hasher, Sha256Hasher};
 pub use db::{
@@ -63,11 +68,14 @@ pub use live_sync::{
     LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME,
 };
 pub use model::{
-    can_add_child_in_parent, effective_capabilities, AboutInfo, AboutUser, ChangeListPage,
-    ConflictResolutionStrategy, DriveChange, DriveFile, DriveItem, DriveRevision, FileCapabilities,
-    FileResidency, SharedDrive, SharedDriveRole, ShortcutDetails, StorageQuota, SyncMode,
-    MIME_FOLDER, MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET,
-    MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT,
+    can_add_child_in_parent, diff_properties, effective_capabilities, validate_drive_properties,
+    AboutInfo, AboutUser, ChangeListPage, CommentAuthor, ConflictResolutionStrategy, DriveChange,
+    DriveComment, DriveFile, DriveItem, DriveLabel, DriveLabelField, DriveLabelInfo, DriveReply,
+    DriveRevision, FileCapabilities, FileResidency, LabelModification, QuotedFileContent,
+    SharedDrive, SharedDriveRole, ShortcutDetails, StorageQuota, SyncMode,
+    MAX_DRIVE_APP_PROPERTIES, MAX_DRIVE_PROPERTY_BYTES, MAX_DRIVE_PUBLIC_PROPERTIES,
+    MAX_DRIVE_TOTAL_PROPERTIES, MIME_FOLDER, MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING,
+    MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT,
 };
 pub use observability::{
     collect_sync_status, escape_prometheus_label, render_prometheus_metrics, run_doctor,
@@ -92,17 +100,23 @@ pub use transfer::{
 };
 pub use tree::{
     disambiguate_with_id, sanitize_filename, split_stem_ext, BrokenShortcutReason,
-    ChangeApplySummary, DriveTree, MaterializedEntry, MaterializedTree, RootMode,
-    ShortcutResolution, TreeConfig,
+    ChangeApplySummary, CrossDriveShortcutInfo, CrossDriveShortcutResolution, DriveTree,
+    MaterializedEntry, MaterializedTree, RootMode, ShortcutResolution, TreeConfig,
+};
+pub use vfs::{
+    DriveVfs, VfsAttr, VfsConfig, VfsDirEntry, VfsErrno, VfsError, VfsFlushReport,
+    VfsHydrationMode, VfsNodeKind, VfsOpenFlags, VfsStats, ROOT_INODE,
 };
 pub use watch::{
     CoalescedBatch, CoalescedOp, CoalescerConfig, EventCoalescer, FsEvent, FsEventKind,
     WatchConfig, WatchDaemon, WatchDaemonReport,
 };
 pub use workspace::{
-    apply_workspace_extension, build_workspace_placeholder, export_format_for_extension,
-    is_supported_export_mime, parse_workspace_stub, render_workspace_stub,
+    apply_workspace_extension, build_workspace_placeholder, comments_sidecar_path,
+    export_format_for_extension, filter_and_sort_comments, is_supported_export_mime,
+    parse_workspace_stub, render_comments_json, render_comments_markdown, render_workspace_stub,
     render_workspace_stub_with_meta, resolve_upload_conversion, supported_export_formats,
-    workspace_kind_from_stub_extension, ExportFormat, ExportFormatSpec, UploadConversionHint,
-    WorkspaceKind, WorkspacePlaceholder, WorkspacePolicy, WorkspaceStub,
+    workspace_kind_from_stub_extension, CommentExportFormat, CommentExportOptions,
+    CommentsExportBundle, ExportFormat, ExportFormatSpec, UploadConversionHint, WorkspaceKind,
+    WorkspacePlaceholder, WorkspacePolicy, WorkspaceStub,
 };

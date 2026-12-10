@@ -1,0 +1,5 @@
+{
+  "kind": "cas_deduplication_identical_blobs_md5_sha256",
+  "file_count": 5,
+  "payload_size": 4096
+}
