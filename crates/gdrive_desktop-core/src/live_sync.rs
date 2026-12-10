@@ -12,9 +12,11 @@ use crate::http_drive::{
     UploadInitRequest,
 };
 use crate::model::{
-    ConflictResolutionStrategy, DriveChange, DriveFile, DriveRevision, FileResidency, SharedDrive,
-    StorageQuota, SyncMode, MIME_FOLDER, MIME_OCTET_STREAM, MIME_SHORTCUT,
+    ConflictResolutionStrategy, DriveChange, DriveFile, DrivePermission, DriveRevision,
+    FileResidency, PermissionGrantRequest, SharedDrive, StorageQuota, SyncMode, MIME_FOLDER,
+    MIME_OCTET_STREAM, MIME_SHORTCUT,
 };
+use crate::scrub::{run_scrub, ScrubOptions, ScrubReport};
 use crate::security::{confine_relative_path, safe_walk_disk_entries};
 use crate::sync::{plan_sync_v3, ConflictReason, SyncAction, SyncPlanConfig, SyncSnapshot};
 use crate::tree::{sanitize_filename, split_stem_ext, DriveTree, MaterializedTree};
@@ -92,6 +94,20 @@ pub struct RevisionRestoreReport {
     pub dirty_backup_rel_path: Option<String>,
 }
 
+/// Result returned by [`DiskSyncClient::restore_from_trash`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrashRestoreReport {
+    pub file_id: String,
+    pub remote_name: String,
+    pub restored_rel_path: String,
+    pub disambiguated: bool,
+    pub bytes_restored: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_hex: Option<String>,
+}
+
 /// Real on-disk Google Drive API v3 sync client backed by a SQLite WAL database
 /// ([`SyncDb`]) and live HTTP transport ([`DriveHttpClient`]).
 pub struct DiskSyncClient {
@@ -149,6 +165,217 @@ impl DiskSyncClient {
     /// Returns a reference to the live Drive v3 HTTP client.
     pub fn http(&self) -> &DriveHttpClient {
         &self.http
+    }
+
+    /// Updates the mass-delete safety circuit breaker threshold (`0..=100` percent, or `None`).
+    pub fn set_max_delete_percent(&mut self, max_delete_percent: Option<u8>) {
+        self.config.max_delete_percent = max_delete_percent;
+    }
+
+    /// Sets explicit mass-delete override confirmation (`--allow-mass-delete`).
+    pub fn set_allow_mass_delete(&mut self, allow: bool) {
+        self.config.allow_mass_delete = allow;
+    }
+
+    /// Executes a Google Drive API v3 `q=` search expression locally against SQLite WAL
+    /// (zero network round-trips, strictly parameterized SQL).
+    pub fn search_local(&self, q: &str) -> Result<Vec<DbItemRecord>, GDriveError> {
+        self.db.search_query(q)
+    }
+
+    /// Runs the bit-rot integrity scrubber across hydrated local files and optional CAS blobs.
+    pub fn scrub(&mut self, opts: &ScrubOptions) -> Result<ScrubReport, GDriveError> {
+        run_scrub(&self.local_root, &mut self.db, Some(&self.http), opts)
+    }
+
+    /// Lists trashed Drive items from SQLite WAL (and merges any live remote trashed items
+    /// when available on Drive v3).
+    pub fn list_trash(&self) -> Result<Vec<DbItemRecord>, GDriveError> {
+        let mut by_id: BTreeMap<String, DbItemRecord> = self
+            .db
+            .list_trashed_items()?
+            .into_iter()
+            .map(|r| (r.file_id.clone(), r))
+            .collect();
+        if let Ok(remote_trashed) = self.http.list_trashed_files() {
+            for f in remote_trashed {
+                if f.trashed {
+                    by_id
+                        .entry(f.id.clone())
+                        .or_insert_with(|| DbItemRecord::from_drive_file(&f, None, 0, None));
+                }
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    /// Restores a trashed file (`trashed = false`) via Drive v3 and materializes it safely on disk
+    /// with deterministic duplicate-sibling disambiguation so active files are NEVER overwritten.
+    pub fn restore_from_trash(&mut self, file_id: &str) -> Result<TrashRestoreReport, GDriveError> {
+        if file_id.trim().is_empty() {
+            return Err(GDriveError::InvalidFileId(file_id.to_string()));
+        }
+        let restored_remote = self.http.patch_file_metadata(
+            file_id,
+            &FileMetadataPatch {
+                trashed: Some(false),
+                ..FileMetadataPatch::default()
+            },
+        )?;
+
+        // Compute deterministic disambiguated path against all active items in the tree so that
+        // restoring a file whose name collides with a newer active sibling NEVER overwrites it.
+        let shared_drives = self.db.list_shared_drives()?;
+        let mut active_files: BTreeMap<String, DriveFile> = self
+            .db
+            .list_items()?
+            .into_iter()
+            .filter(|r| !r.trashed)
+            .map(|r| (r.file_id.clone(), r.to_drive_file()))
+            .collect();
+        active_files.insert(restored_remote.id.clone(), restored_remote.clone());
+        let all_files: Vec<DriveFile> = active_files.into_values().collect();
+        let tree = DriveTree::from_files(&all_files, &shared_drives);
+        let materialized = tree.materialize(&self.config.tree_config)?;
+        let mat_entry = materialized.entries.get(file_id).ok_or_else(|| {
+            GDriveError::NotFound(format!(
+                "restored item {file_id} missing from materialized tree"
+            ))
+        })?;
+        let mut restored_rel_path = mat_entry.local_path.clone();
+        let mut disambiguated = mat_entry.local_name != sanitize_filename(&restored_remote.name);
+
+        // Extra safety guard: if another active item already occupies `restored_rel_path` on disk
+        // (e.g. when the restored fileId sorts before the existing active sibling's fileId),
+        // disambiguate the restored file with its own `file_id` so active files are NEVER overwritten!
+        if let Some(occupant) = self.db.get_item_by_local_path(&restored_rel_path)? {
+            if occupant.file_id != file_id {
+                let disamb_name =
+                    crate::tree::disambiguate_with_id(&restored_remote.name, file_id, None);
+                restored_rel_path = sibling_rel_path(&restored_rel_path, &disamb_name);
+                disambiguated = true;
+            }
+        }
+
+        let dest = confine_relative_path(&self.local_root, &restored_rel_path)?;
+        let mut bytes_restored = 0u64;
+        let mut md5_out = restored_remote.md5_checksum.clone();
+        let mut sha256_out = restored_remote.sha256_checksum.clone();
+        let residency;
+
+        if restored_remote.is_folder() {
+            fs::create_dir_all(&dest)?;
+            residency = FileResidency::Cached;
+        } else if self.config.sync_mode == SyncMode::StreamFiles {
+            let stub_json = render_cloud_stub(&restored_remote)?;
+            write_bytes_atomically(&dest, stub_json.as_bytes())?;
+            residency = FileResidency::CloudStub;
+        } else {
+            let dl = self.http.download_file_to_path(
+                file_id,
+                &dest,
+                restored_remote.md5_checksum.as_deref(),
+            )?;
+            bytes_restored = dl.bytes_written;
+            md5_out = Some(dl.md5_hex);
+            sha256_out = Some(dl.sha256_hex);
+            residency = FileResidency::Cached;
+        }
+
+        let mut rec = DbItemRecord::from_drive_file(
+            &restored_remote,
+            Some(restored_rel_path.clone()),
+            read_mtime_ns(&dest),
+            None,
+        );
+        rec.trashed = false;
+        rec.residency = residency;
+        rec.cached_bytes = if residency == FileResidency::CloudStub {
+            0
+        } else {
+            bytes_restored
+        };
+        rec.last_accessed_ns = current_wall_ns();
+        rec.locally_dirty = false;
+        self.db.upsert_item(&rec)?;
+
+        self.db.append_audit_event(
+            "trash_restored",
+            Some(file_id),
+            Some(&restored_rel_path),
+            &format!(
+                "restored trashed item {:?} to {restored_rel_path} (disambiguated={disambiguated}, bytes={bytes_restored})",
+                restored_remote.name
+            ),
+        )?;
+
+        Ok(TrashRestoreReport {
+            file_id: file_id.to_string(),
+            remote_name: restored_remote.name,
+            restored_rel_path,
+            disambiguated,
+            bytes_restored,
+            md5_hex: md5_out,
+            sha256_hex: sha256_out,
+        })
+    }
+
+    /// Lists Drive v3 permissions for `id_or_path`.
+    pub fn list_permissions(&self, id_or_path: &str) -> Result<Vec<DrivePermission>, GDriveError> {
+        let fid = self.resolve_file_id_or_literal(id_or_path)?;
+        self.http.list_permissions(&fid, None)
+    }
+
+    /// Grants a Drive v3 permission on `id_or_path` and records an audit event.
+    pub fn grant_permission(
+        &mut self,
+        id_or_path: &str,
+        req: &PermissionGrantRequest,
+    ) -> Result<DrivePermission, GDriveError> {
+        let fid = self.resolve_file_id_or_literal(id_or_path)?;
+        let perm = self.http.grant_permission(&fid, req)?;
+        self.db.append_audit_event(
+            "permission_granted",
+            Some(&fid),
+            None,
+            &format!(
+                "granted permission {} (type={}, role={}, email={:?}, domain={:?})",
+                perm.id,
+                perm.permission_type.as_str(),
+                perm.role.as_str(),
+                perm.email_address,
+                perm.domain
+            ),
+        )?;
+        Ok(perm)
+    }
+
+    /// Revokes a Drive v3 permission on `id_or_path` and records an audit event.
+    pub fn revoke_permission(
+        &mut self,
+        id_or_path: &str,
+        permission_id: &str,
+    ) -> Result<(), GDriveError> {
+        let fid = self.resolve_file_id_or_literal(id_or_path)?;
+        self.http.revoke_permission(&fid, permission_id)?;
+        self.db.append_audit_event(
+            "permission_revoked",
+            Some(&fid),
+            None,
+            &format!("revoked permission {permission_id}"),
+        )?;
+        Ok(())
+    }
+
+    fn resolve_file_id_or_literal(&self, id_or_path: &str) -> Result<String, GDriveError> {
+        if let Some(rec) = self.db.resolve_item_by_id_or_path(id_or_path)? {
+            return Ok(rec.file_id);
+        }
+        let trimmed = id_or_path.trim();
+        if trimmed.is_empty() {
+            return Err(GDriveError::InvalidFileId(id_or_path.to_string()));
+        }
+        Ok(trimmed.to_string())
     }
 
     /// Lists sync conflicts persisted in SQLite WAL.
@@ -1000,6 +1227,46 @@ impl DiskSyncClient {
             config: self.config.clone(),
         };
         let plan = plan_sync_v3(&snapshot)?;
+        if let Some(ref breaker) = plan.mass_delete_breaker {
+            if breaker.tripped {
+                self.db.append_audit_event(
+                    "mass_delete_circuit_breaker_tripped",
+                    None,
+                    None,
+                    &format!(
+                        "halted sync: {}/{} deletions ({} bps; local={}, remote={}) exceeded max_delete_percent={}%",
+                        breaker.total_delete_count,
+                        breaker.baseline_active_count,
+                        breaker.delete_percent_x100,
+                        breaker.trash_local_count,
+                        breaker.trash_remote_count,
+                        breaker.max_delete_percent
+                    ),
+                )?;
+                return Err(GDriveError::MassDeleteCircuitBreaker {
+                    max_delete_percent: breaker.max_delete_percent,
+                    baseline_active: breaker.baseline_active_count,
+                    trash_local_count: breaker.trash_local_count,
+                    trash_remote_count: breaker.trash_remote_count,
+                    total_deletes: breaker.total_delete_count,
+                    delete_percent_x100: breaker.delete_percent_x100,
+                });
+            }
+            if breaker.allowed_override {
+                self.db.append_audit_event(
+                    "mass_delete_override_confirmed",
+                    None,
+                    None,
+                    &format!(
+                        "proceeding with {}/{} deletions ({} bps) under explicit --allow-mass-delete override (limit={}%)",
+                        breaker.total_delete_count,
+                        breaker.baseline_active_count,
+                        breaker.delete_percent_x100,
+                        breaker.max_delete_percent
+                    ),
+                )?;
+            }
+        }
         let actions_planned = plan.actions.len();
 
         let baseline_by_id: BTreeMap<String, DbItemRecord> = baseline_items
@@ -1216,6 +1483,29 @@ impl DiskSyncClient {
                     }
                 }
                 conflicts_preserved += 1;
+                actions_executed += 1;
+            }
+        }
+
+        // 4a.5. Move remotely trashed files (`TrashLocal`) to `.gdrive-trash/` BEFORE any
+        // `Download` / `RenameLocal` / `MoveLocal` writes a replacement file at the same path!
+        for action in &plan.actions {
+            if let SyncAction::TrashLocal {
+                file_id,
+                local_path,
+                ..
+            } = action
+            {
+                let rel = local_id_to_rel
+                    .get(file_id)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        baseline_by_id
+                            .get(file_id)
+                            .and_then(|r| r.local_rel_path.as_deref())
+                    })
+                    .unwrap_or(local_path.as_str());
+                move_to_local_trash(&self.local_root, rel)?;
                 actions_executed += 1;
             }
         }
@@ -1621,22 +1911,8 @@ impl DiskSyncClient {
                     }
                     actions_executed += 1;
                 }
-                SyncAction::TrashLocal {
-                    file_id,
-                    local_path,
-                    ..
-                } => {
-                    let rel = local_id_to_rel
-                        .get(file_id)
-                        .map(String::as_str)
-                        .or_else(|| {
-                            baseline_by_id
-                                .get(file_id)
-                                .and_then(|r| r.local_rel_path.as_deref())
-                        })
-                        .unwrap_or(local_path.as_str());
-                    move_to_local_trash(&self.local_root, rel)?;
-                    actions_executed += 1;
+                SyncAction::TrashLocal { .. } => {
+                    // Already executed in pass 4a.5 before downloads/renames to prevent clobbering replacements.
                 }
                 SyncAction::Upload { .. } => {
                     // Already executed in pass 4b.6 before downloads to prevent duplicate-name clobbering.
@@ -2107,6 +2383,10 @@ impl DiskSyncClient {
                 modified_time: String::new(),
                 version: None,
                 trashed: false,
+                starred: false,
+                shared_with_me: false,
+                owners: Vec::new(),
+                full_text: None,
                 drive_id,
                 shortcut_details: None,
                 capabilities: None,

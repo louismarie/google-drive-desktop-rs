@@ -4,11 +4,22 @@ use crate::model::{
     DriveFile, DriveLabelInfo, FileCapabilities, FileResidency, SharedDrive, SharedDriveRole,
     ShortcutDetails, StorageQuota,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::query::{parse_and_compile_query, SqlParam};
+use rusqlite::{
+    params, params_from_iter, types::Value as SqliteValue, Connection, OptionalExtension,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const ITEMS_SELECT_COLUMNS: &str = "file_id, parent_id, drive_id, remote_name, local_rel_path,
+    mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
+    modified_time, version, trashed,
+    shortcut_target_id, shortcut_target_mime, placeholder_mode,
+    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
+    app_properties_json, properties_json, label_info_json,
+    extra_parents_json, starred, shared_with_me, owners_json, full_text";
 
 /// Canonical key used in `page_tokens` for the user's primary "My Drive" scope.
 pub const MY_DRIVE_TOKEN_KEY: &str = "my_drive";
@@ -74,6 +85,16 @@ pub struct DbItemRecord {
     pub properties: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_info: Option<DriveLabelInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_parents: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starred: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_with_me: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<String>,
 }
 
 /// Persistent resumable HTTP `Range` download session surviving crashes.
@@ -160,6 +181,7 @@ impl DbItemRecord {
         mtime_ns: i64,
         placeholder_mode: Option<String>,
     ) -> Self {
+        let extra_parents: Vec<String> = file.parents.iter().skip(1).cloned().collect();
         Self {
             file_id: file.id.clone(),
             parent_id: file.primary_parent().map(str::to_string),
@@ -188,6 +210,11 @@ impl DbItemRecord {
             app_properties: file.app_properties.clone(),
             properties: file.properties.clone(),
             label_info: file.label_info.clone(),
+            extra_parents,
+            starred: file.starred,
+            shared_with_me: file.shared_with_me,
+            owners: file.owners.clone(),
+            full_text: file.full_text.clone(),
         }
     }
 
@@ -197,17 +224,23 @@ impl DbItemRecord {
             target_id: tid.clone(),
             target_mime_type: self.shortcut_target_mime.clone(),
         });
+        let mut parents: Vec<String> = self.parent_id.clone().into_iter().collect();
+        parents.extend(self.extra_parents.iter().cloned());
         DriveFile {
             id: self.file_id.clone(),
             name: self.remote_name.clone(),
             mime_type: self.mime_type.clone(),
-            parents: self.parent_id.clone().into_iter().collect(),
+            parents,
             md5_checksum: self.md5_checksum.clone(),
             sha256_checksum: self.sha256_checksum.clone(),
             size: self.size,
             modified_time: self.modified_time.clone(),
             version: self.version,
             trashed: self.trashed,
+            starred: self.starred,
+            shared_with_me: self.shared_with_me,
+            owners: self.owners.clone(),
+            full_text: self.full_text.clone(),
             drive_id: self.drive_id.clone(),
             shortcut_details,
             capabilities: self.capabilities,
@@ -321,15 +354,69 @@ impl SyncDb {
                 locally_dirty INTEGER NOT NULL DEFAULT 0,
                 app_properties_json TEXT,
                 properties_json TEXT,
-                label_info_json TEXT
+                label_info_json TEXT,
+                extra_parents_json TEXT,
+                starred INTEGER NOT NULL DEFAULT 0,
+                shared_with_me INTEGER NOT NULL DEFAULT 0,
+                owners_json TEXT,
+                full_text TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_parent
                 ON items (drive_id, parent_id);
+            CREATE INDEX IF NOT EXISTS idx_items_parent_id
+                ON items (parent_id);
             CREATE INDEX IF NOT EXISTS idx_items_local_path
                 ON items (local_rel_path);
             CREATE INDEX IF NOT EXISTS idx_items_residency_lru
                 ON items (residency, locally_dirty, last_accessed_ns);
+            CREATE INDEX IF NOT EXISTS idx_items_remote_name
+                ON items (remote_name);
+            CREATE INDEX IF NOT EXISTS idx_items_mime_type
+                ON items (mime_type);
+            CREATE INDEX IF NOT EXISTS idx_items_modified_time
+                ON items (modified_time);
+            DROP INDEX IF EXISTS idx_items_flags;
+            CREATE INDEX IF NOT EXISTS idx_items_trashed_true
+                ON items (file_id) WHERE trashed = 1;
+            CREATE INDEX IF NOT EXISTS idx_items_starred_true
+                ON items (file_id) WHERE starred = 1;
+            CREATE INDEX IF NOT EXISTS idx_items_shared_true
+                ON items (file_id) WHERE shared_with_me = 1;
+
+            CREATE TABLE IF NOT EXISTS item_parents (
+                parent_id TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                PRIMARY KEY (parent_id, file_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_parents_file
+                ON item_parents (file_id);
+
+            CREATE TABLE IF NOT EXISTS item_owners (
+                owner_email TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                PRIMARY KEY (owner_email, file_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_owners_file
+                ON item_owners (file_id);
+
+            CREATE TABLE IF NOT EXISTS item_app_properties (
+                prop_key TEXT NOT NULL,
+                prop_value TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                PRIMARY KEY (prop_key, prop_value, file_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_app_props_file
+                ON item_app_properties (file_id);
+
+            CREATE TABLE IF NOT EXISTS item_properties (
+                prop_key TEXT NOT NULL,
+                prop_value TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                PRIMARY KEY (prop_key, prop_value, file_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_props_file
+                ON item_properties (file_id);
 
             CREATE TABLE IF NOT EXISTS resumable_uploads (
                 session_uri TEXT PRIMARY KEY,
@@ -442,6 +529,22 @@ impl SyncDb {
         ensure_column(&self.conn, "items", "app_properties_json", "TEXT")?;
         ensure_column(&self.conn, "items", "properties_json", "TEXT")?;
         ensure_column(&self.conn, "items", "label_info_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "extra_parents_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "starred", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &self.conn,
+            "items",
+            "shared_with_me",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&self.conn, "items", "owners_json", "TEXT")?;
+        ensure_column(&self.conn, "items", "full_text", "TEXT")?;
+        // Backfill `item_parents` for any legacy rows migrated from pre-v0.7 databases.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO item_parents (parent_id, file_id)
+             SELECT parent_id, file_id FROM items WHERE parent_id IS NOT NULL",
+            [],
+        )?;
         Ok(())
     }
 
@@ -607,7 +710,7 @@ impl SyncDb {
         if item.file_id.trim().is_empty() {
             return Err(GDriveError::InvalidFileId(item.file_id.clone()));
         }
-        upsert_item_with_conn(&self.conn, item)
+        upsert_item_with_conn(&self.conn, item, false)
     }
 
     /// Atomically upserts a batch of Drive item records inside one SQLite transaction.
@@ -617,7 +720,7 @@ impl SyncDb {
             if item.file_id.trim().is_empty() {
                 return Err(GDriveError::InvalidFileId(item.file_id.clone()));
             }
-            upsert_item_with_conn(&tx, item)?;
+            upsert_item_with_conn(&tx, item, false)?;
         }
         tx.commit()?;
         Ok(())
@@ -636,11 +739,15 @@ impl SyncDb {
         let tx = self.conn.transaction()?;
 
         tx.execute("DELETE FROM items", [])?;
+        tx.execute("DELETE FROM item_parents", [])?;
+        tx.execute("DELETE FROM item_owners", [])?;
+        tx.execute("DELETE FROM item_app_properties", [])?;
+        tx.execute("DELETE FROM item_properties", [])?;
         for item in items {
             if item.file_id.trim().is_empty() {
                 return Err(GDriveError::InvalidFileId(item.file_id.clone()));
             }
-            upsert_item_with_conn(&tx, item)?;
+            upsert_item_with_conn(&tx, item, true)?;
         }
 
         tx.execute("DELETE FROM shared_drives", [])?;
@@ -678,19 +785,10 @@ impl SyncDb {
 
     /// Fetches an item by `file_id`.
     pub fn get_item(&self, file_id: &str) -> Result<Option<DbItemRecord>, GDriveError> {
+        let sql = format!("SELECT {ITEMS_SELECT_COLUMNS} FROM items WHERE file_id = ?1");
         let row = self
             .conn
-            .query_row(
-                "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                        mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
-                        modified_time, version, trashed,
-                        shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
-                        app_properties_json, properties_json, label_info_json
-                 FROM items WHERE file_id = ?1",
-                params![file_id],
-                row_to_item,
-            )
+            .query_row(&sql, params![file_id], row_to_item)
             .optional()?;
         Ok(row)
     }
@@ -700,20 +798,13 @@ impl SyncDb {
         &self,
         local_rel_path: &str,
     ) -> Result<Option<DbItemRecord>, GDriveError> {
+        let sql = format!(
+            "SELECT {ITEMS_SELECT_COLUMNS} FROM items WHERE local_rel_path = ?1 AND trashed = 0
+             ORDER BY file_id ASC LIMIT 1"
+        );
         let row = self
             .conn
-            .query_row(
-                "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                        mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
-                        modified_time, version, trashed,
-                        shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                        capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
-                        app_properties_json, properties_json, label_info_json
-                 FROM items WHERE local_rel_path = ?1 AND trashed = 0
-                 ORDER BY file_id ASC LIMIT 1",
-                params![local_rel_path],
-                row_to_item,
-            )
+            .query_row(&sql, params![local_rel_path], row_to_item)
             .optional()?;
         Ok(row)
     }
@@ -786,17 +877,13 @@ impl SyncDb {
     /// Lists clean `Cached` non-trashed items in strict deterministic LRU order
     /// (`last_accessed_ns ASC, file_id ASC`). `PinnedOffline`, `CloudStub`, and dirty items are excluded.
     pub fn list_lru_evictable_items(&self) -> Result<Vec<DbItemRecord>, GDriveError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                    mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
-                    modified_time, version, trashed,
-                    shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
-                    app_properties_json, properties_json, label_info_json
+        let sql = format!(
+            "SELECT {ITEMS_SELECT_COLUMNS}
              FROM items
              WHERE trashed = 0 AND residency = 'cached' AND locally_dirty = 0
-             ORDER BY last_accessed_ns ASC, file_id ASC",
-        )?;
+             ORDER BY last_accessed_ns ASC, file_id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_item)?;
         let mut out = Vec::new();
         for row in rows {
@@ -834,26 +921,87 @@ impl SyncDb {
         Ok(summary)
     }
 
-    /// Deletes an item by `file_id`.
+    /// Deletes an item by `file_id` and cleans up auxiliary search index rows.
     pub fn delete_item(&mut self, file_id: &str) -> Result<bool, GDriveError> {
         let n = self
             .conn
             .execute("DELETE FROM items WHERE file_id = ?1", params![file_id])?;
+        let _ = self.conn.execute(
+            "DELETE FROM item_parents WHERE file_id = ?1",
+            params![file_id],
+        )?;
+        let _ = self.conn.execute(
+            "DELETE FROM item_owners WHERE file_id = ?1",
+            params![file_id],
+        )?;
+        let _ = self.conn.execute(
+            "DELETE FROM item_app_properties WHERE file_id = ?1",
+            params![file_id],
+        )?;
+        let _ = self.conn.execute(
+            "DELETE FROM item_properties WHERE file_id = ?1",
+            params![file_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Updates locally indexed `full_text` content for `file_id` (used by `fullText contains`).
+    pub fn set_item_full_text(
+        &mut self,
+        file_id: &str,
+        full_text: Option<&str>,
+    ) -> Result<bool, GDriveError> {
+        let n = self.conn.execute(
+            "UPDATE items SET full_text = ?1 WHERE file_id = ?2",
+            params![full_text, file_id],
+        )?;
         Ok(n > 0)
     }
 
     /// Lists all items in deterministic `file_id ASC` order.
     pub fn list_items(&self) -> Result<Vec<DbItemRecord>, GDriveError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT file_id, parent_id, drive_id, remote_name, local_rel_path,
-                    mime_type, md5_checksum, sha256_checksum, size, mtime_ns,
-                    modified_time, version, trashed,
-                    shortcut_target_id, shortcut_target_mime, placeholder_mode,
-                    capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
-                    app_properties_json, properties_json, label_info_json
-             FROM items ORDER BY file_id ASC",
-        )?;
+        let sql = format!("SELECT {ITEMS_SELECT_COLUMNS} FROM items ORDER BY file_id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_item)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all trashed items in deterministic `file_id ASC` order.
+    pub fn list_trashed_items(&self) -> Result<Vec<DbItemRecord>, GDriveError> {
+        let sql = format!(
+            "SELECT {ITEMS_SELECT_COLUMNS} FROM items WHERE trashed = 1 ORDER BY file_id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_item)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Parses and executes a Google Drive API v3 `q=` search expression locally against SQLite WAL
+    /// using strictly parameterized SQL (zero SQL injection, zero network round-trips).
+    pub fn search_query(&self, q: &str) -> Result<Vec<DbItemRecord>, GDriveError> {
+        let (_, compiled) = parse_and_compile_query(q)?;
+        let sql = format!(
+            "SELECT {ITEMS_SELECT_COLUMNS} FROM items WHERE {} ORDER BY items.file_id ASC",
+            compiled.where_clause
+        );
+        let sql_values: Vec<SqliteValue> = compiled
+            .params
+            .into_iter()
+            .map(|p| match p {
+                SqlParam::Text(s) => SqliteValue::Text(s),
+                SqlParam::Int(i) => SqliteValue::Integer(i),
+            })
+            .collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(sql_values), row_to_item)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1329,10 +1477,16 @@ fn ensure_column(
     Ok(())
 }
 
-fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), GDriveError> {
+fn upsert_item_with_conn(
+    conn: &Connection,
+    item: &DbItemRecord,
+    is_fresh_bulk: bool,
+) -> Result<(), GDriveError> {
     let size_i64 = i64::try_from(item.size).unwrap_or(i64::MAX);
     let version_i64 = item.version.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
     let trashed_i64 = i64::from(item.trashed);
+    let starred_i64 = i64::from(item.starred);
+    let shared_with_me_i64 = i64::from(item.shared_with_me);
     let cached_bytes_i64 = i64::try_from(item.cached_bytes).unwrap_or(i64::MAX);
     let dirty_i64 = i64::from(item.locally_dirty);
     let caps_json = item
@@ -1354,6 +1508,16 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let extra_parents_json = if item.extra_parents.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&item.extra_parents)?)
+    };
+    let owners_json = if item.owners.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&item.owners)?)
+    };
     let mut stmt = conn.prepare_cached(
         "INSERT INTO items (
             file_id, parent_id, drive_id, remote_name, local_rel_path,
@@ -1361,8 +1525,9 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
             modified_time, version, trashed,
             shortcut_target_id, shortcut_target_mime, placeholder_mode,
             capabilities_json, residency, last_accessed_ns, cached_bytes, locally_dirty,
-            app_properties_json, properties_json, label_info_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            app_properties_json, properties_json, label_info_json,
+            extra_parents_json, starred, shared_with_me, owners_json, full_text
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
          ON CONFLICT(file_id) DO UPDATE SET
             parent_id = excluded.parent_id,
             drive_id = excluded.drive_id,
@@ -1386,7 +1551,12 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
             locally_dirty = excluded.locally_dirty,
             app_properties_json = excluded.app_properties_json,
             properties_json = excluded.properties_json,
-            label_info_json = excluded.label_info_json",
+            label_info_json = excluded.label_info_json,
+            extra_parents_json = excluded.extra_parents_json,
+            starred = excluded.starred,
+            shared_with_me = excluded.shared_with_me,
+            owners_json = excluded.owners_json,
+            full_text = excluded.full_text",
     )?;
     stmt.execute(params![
         item.file_id,
@@ -1412,8 +1582,64 @@ fn upsert_item_with_conn(conn: &Connection, item: &DbItemRecord) -> Result<(), G
         dirty_i64,
         app_props_json,
         props_json,
-        label_info_json
+        label_info_json,
+        extra_parents_json,
+        starred_i64,
+        shared_with_me_i64,
+        owners_json,
+        item.full_text
     ])?;
+
+    // Maintain normalized auxiliary tables for sub-millisecond `in parents`, `in owners`,
+    // `appProperties has`, and `properties has` queries.
+    if !is_fresh_bulk {
+        let mut del_p = conn.prepare_cached("DELETE FROM item_parents WHERE file_id = ?1")?;
+        del_p.execute(params![item.file_id])?;
+        let mut del_o = conn.prepare_cached("DELETE FROM item_owners WHERE file_id = ?1")?;
+        del_o.execute(params![item.file_id])?;
+        let mut del_ap =
+            conn.prepare_cached("DELETE FROM item_app_properties WHERE file_id = ?1")?;
+        del_ap.execute(params![item.file_id])?;
+        let mut del_pr = conn.prepare_cached("DELETE FROM item_properties WHERE file_id = ?1")?;
+        del_pr.execute(params![item.file_id])?;
+    }
+
+    if item.parent_id.is_some() || !item.extra_parents.is_empty() {
+        let mut ins_p = conn.prepare_cached(
+            "INSERT OR IGNORE INTO item_parents (parent_id, file_id) VALUES (?1, ?2)",
+        )?;
+        if let Some(ref pid) = item.parent_id {
+            ins_p.execute(params![pid, item.file_id])?;
+        }
+        for pid in &item.extra_parents {
+            ins_p.execute(params![pid, item.file_id])?;
+        }
+    }
+    if !item.owners.is_empty() {
+        let mut ins_o = conn.prepare_cached(
+            "INSERT OR IGNORE INTO item_owners (owner_email, file_id) VALUES (?1, ?2)",
+        )?;
+        for owner in &item.owners {
+            ins_o.execute(params![owner.to_ascii_lowercase(), item.file_id])?;
+        }
+    }
+    if !item.app_properties.is_empty() {
+        let mut ins_ap = conn.prepare_cached(
+            "INSERT OR IGNORE INTO item_app_properties (prop_key, prop_value, file_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for (k, v) in &item.app_properties {
+            ins_ap.execute(params![k, v, item.file_id])?;
+        }
+    }
+    if !item.properties.is_empty() {
+        let mut ins_pr = conn.prepare_cached(
+            "INSERT OR IGNORE INTO item_properties (prop_key, prop_value, file_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for (k, v) in &item.properties {
+            ins_pr.execute(params![k, v, item.file_id])?;
+        }
+    }
+
     Ok(())
 }
 
@@ -1448,6 +1674,11 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
     let app_props_raw: Option<String> = row.get(21)?;
     let props_raw: Option<String> = row.get(22)?;
     let label_info_raw: Option<String> = row.get(23)?;
+    let extra_parents_raw: Option<String> = row.get(24)?;
+    let starred_i64: i64 = row.get(25)?;
+    let shared_with_me_i64: i64 = row.get(26)?;
+    let owners_raw: Option<String> = row.get(27)?;
+    let full_text: Option<String> = row.get(28)?;
     let capabilities = caps_raw.and_then(|raw| serde_json::from_str::<FileCapabilities>(&raw).ok());
     let app_properties = app_props_raw
         .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
@@ -1457,6 +1688,12 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
         .unwrap_or_default();
     let label_info =
         label_info_raw.and_then(|raw| serde_json::from_str::<DriveLabelInfo>(&raw).ok());
+    let extra_parents = extra_parents_raw
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+    let owners = owners_raw
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
     Ok(DbItemRecord {
         file_id: row.get(0)?,
         parent_id: row.get(1)?,
@@ -1482,6 +1719,11 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbItemRecord> {
         app_properties,
         properties,
         label_info,
+        extra_parents,
+        starred: starred_i64 != 0,
+        shared_with_me: shared_with_me_i64 != 0,
+        owners,
+        full_text,
     })
 }
 

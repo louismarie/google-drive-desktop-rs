@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod pass6_eval;
+mod pass7_eval;
 
 use clap::{Parser, Subcommand};
 use gdrive_desktop_core::{
@@ -642,9 +643,12 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
             "pass5_enterprise_workflow_e2e" => eval_pass5_enterprise_workflow_e2e(fixture),
             other => {
                 let kind_owned = other.to_string();
-                match pass6_eval::eval_pass6_fixture(&kind_owned, fixture) {
+                match pass6_eval::eval_pass6_fixture(&kind_owned, fixture.clone()) {
                     Some(res) => res,
-                    None => Err(format!("unknown fixture kind: {kind_owned}").into()),
+                    None => match pass7_eval::eval_pass7_fixture(&kind_owned, fixture) {
+                        Some(res) => res,
+                        None => Err(format!("unknown fixture kind: {kind_owned}").into()),
+                    },
                 }
             }
         };
@@ -959,6 +963,11 @@ fn eval_sqlite_wal(
                 app_properties: BTreeMap::new(),
                 properties: BTreeMap::new(),
                 label_info: None,
+                extra_parents: Vec::new(),
+                starred: false,
+                shared_with_me: false,
+                owners: Vec::new(),
+                full_text: None,
             };
             let err = db.commit_sync_state_tx(&[bad_item], &[], &bad_tokens);
             matches!(err, Err(GDriveError::InvalidFileId(_)))
@@ -3873,7 +3882,8 @@ fn run_verify(strict: bool, live_oracle: bool) -> Result<(), Box<dyn std::error:
         let fixture_str = fs::read_to_string(PathBuf::from("parity").join(&c.fixture))?;
         let fixture: serde_json::Value = serde_json::from_str(&fixture_str)?;
         let t0 = Instant::now();
-        let (ok, detail) = eval_fixture(fixture)?;
+        let (ok, detail) =
+            eval_fixture(fixture).map_err(|e| format!("case {} failed: {e}", c.id))?;
         let elapsed_us = t0.elapsed().as_micros();
         if ok {
             passed += 1;
@@ -4069,6 +4079,88 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "20,000-row SQLite WAL bulk commit: {:.2} ms | full reload: {:.2} ms",
             commit_ms, read_ms
+        );
+    }
+
+    // 2c. Dedicated 50,000-item Drive tree materialization + SQLite WAL + sub-ms `q=` local search benchmark!
+    let mut scale_tree_50k = build_scale_tree(500, 49_500);
+    for (idx, file) in scale_tree_50k.files.values_mut().enumerate() {
+        file.modified_time = format!("2026-{:02}-{:02}T10:00:00Z", (idx % 12) + 1, (idx % 28) + 1);
+        if idx % 500 == 0 {
+            file.starred = true;
+            file.app_properties.insert("env".into(), "prod".into());
+        }
+    }
+    let scale_50k_iters = 5usize;
+    let mut scale_50k_total_ms = 0.0f64;
+    let mut last_mat_50k = None;
+    for _ in 0..scale_50k_iters {
+        let t0 = Instant::now();
+        let mat = scale_tree_50k.materialize(&cfg)?;
+        assert_eq!(mat.entries.len(), 50_000);
+        assert!(mat.is_bijective());
+        scale_50k_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        last_mat_50k = Some(mat);
+    }
+    let scale_50k_avg_ms = scale_50k_total_ms / (scale_50k_iters as f64);
+    let items_50k_per_sec = 50_000.0 / (scale_50k_avg_ms / 1000.0);
+    println!(
+        "50,000-item Drive tree materialization: avg {:.2} ms/run ({:.0} items/sec over {} runs)",
+        scale_50k_avg_ms, items_50k_per_sec, scale_50k_iters
+    );
+
+    if let Some(mat_50k) = last_mat_50k {
+        let records: Vec<DbItemRecord> = scale_tree_50k
+            .files
+            .values()
+            .map(|file| {
+                let rel = mat_50k.entries.get(&file.id).map(|e| e.local_path.clone());
+                DbItemRecord::from_drive_file(file, rel, 1_700_000_000, None)
+            })
+            .collect();
+        let sds: Vec<SharedDrive> = scale_tree_50k.shared_drives.values().cloned().collect();
+        let mut tokens = BTreeMap::new();
+        tokens.insert(MY_DRIVE_TOKEN_KEY.to_string(), "50001".to_string());
+
+        let tmp = TempDir::new()?;
+        let db_path = tmp.path().join("bench_50k.db");
+        let t_commit = Instant::now();
+        {
+            let mut db = SyncDb::open(&db_path)?;
+            db.commit_sync_state_tx(&records, &sds, &tokens)?;
+        }
+        let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
+
+        let t_read = Instant::now();
+        let reopened = SyncDb::open(&db_path)?;
+        let loaded = reopened.list_items()?;
+        assert_eq!(loaded.len(), 50_000);
+        let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "50,000-row SQLite WAL bulk commit: {:.2} ms | full reload: {:.2} ms",
+            commit_ms, read_ms
+        );
+
+        let q_iters = 100usize;
+        let q_parent = "'dir_0010' in parents and trashed = false";
+        let t_qp = Instant::now();
+        let mut qp_hits = 0usize;
+        for _ in 0..q_iters {
+            qp_hits = reopened.search_query(q_parent)?.len();
+        }
+        let qp_avg_us = (t_qp.elapsed().as_secs_f64() * 1_000_000.0) / (q_iters as f64);
+
+        let q_prop = "appProperties has { key='env' and value='prod' } and starred = true";
+        let t_qprop = Instant::now();
+        let mut qprop_hits = 0usize;
+        for _ in 0..q_iters {
+            qprop_hits = reopened.search_query(q_prop)?.len();
+        }
+        let qprop_avg_us = (t_qprop.elapsed().as_secs_f64() * 1_000_000.0) / (q_iters as f64);
+
+        println!(
+            "50,000-row local `q=` search: `in parents` avg {:.1} us ({} hits) | `appProperties has` avg {:.1} us ({} hits) over {} runs",
+            qp_avg_us, qp_hits, qprop_avg_us, qprop_hits, q_iters
         );
     }
 

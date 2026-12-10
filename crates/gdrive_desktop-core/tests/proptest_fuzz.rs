@@ -1638,4 +1638,149 @@ proptest! {
         prop_assert_eq!(&js1, &js2);
         prop_assert!(!md1.contains("[RESOLVED]"));
     }
+
+    #[test]
+    fn fuzz_drive_v3_query_arbitrary_strings_never_panic_or_inject_sql(
+        raw_q in prop_oneof![
+            ".{0,120}",
+            "[a-zA-Z0-9_'\"=()!<>{};\\-%* ]{0,100}",
+            Just("name = 'x''; DROP TABLE items; --'".to_string()),
+            Just("((((((((((((((((trashed = false))))))))))))))))".to_string()),
+        ]
+    ) {
+        use gdrive_desktop_core::{parse_drive_query, DbItemRecord, SyncDb};
+
+        let mut db = SyncDb::open_in_memory().expect("in-mem db");
+        let seed = DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_seed", "Seed.txt", "abc")
+                .with_modified_time("2026-05-01T00:00:00Z")
+                .with_starred(true),
+            Some("Seed.txt".into()),
+            0,
+            None,
+        );
+        db.upsert_item(&seed).expect("upsert");
+
+        // Must NEVER panic on any arbitrary input string and MUST NEVER corrupt SQLite tables!
+        let _ = parse_drive_query(&raw_q);
+        let _ = db.search_query(&raw_q);
+        prop_assert_eq!(db.list_items().expect("items intact").len(), 1);
+    }
+
+    #[test]
+    fn prop_drive_v3_query_sqlite_equals_ast_oracle(
+        file_specs in prop::collection::vec(
+            (
+                "[a-zA-Z0-9_% -]{1,12}",
+                prop_oneof![Just("application/pdf"), Just("text/plain"), Just(MIME_GOOGLE_DOC)],
+                prop_oneof![Just("d0"), Just("d1"), Just("d2")],
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+                prop_oneof![Just("alice@example.com"), Just("bob@example.com")],
+                prop_oneof![Just("prod"), Just("staging")],
+                prop_oneof![
+                    Just("2026-01-10T00:00:00Z"),
+                    Just("2026-05-15T12:00:00Z"),
+                    Just("2026-09-20T18:00:00Z"),
+                    Just("")
+                ],
+            ),
+            1..10
+        ),
+        pred_kind in 0usize..10,
+        needle in "[a-zA-Z0-9_%]{1,4}",
+        negate in any::<bool>(),
+    ) {
+        use gdrive_desktop_core::{eval_query_on_record, parse_drive_query, DbItemRecord, SyncDb};
+
+        let mut db = SyncDb::open_in_memory().expect("db");
+        let records: Vec<DbItemRecord> = file_specs
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, mime, parent, trashed, starred, shared, owner, env, mtime))| {
+                let mut f = DriveFile::regular(format!("f_{i:02}"), name, format!("m{i}"))
+                    .with_mime_type(mime)
+                    .with_parent(parent)
+                    .with_trashed(trashed)
+                    .with_starred(starred)
+                    .with_shared_with_me(shared)
+                    .with_owners(vec![owner.to_string()])
+                    .with_app_property("env", env)
+                    .with_full_text(format!("body_{i}_{env}"));
+                f.modified_time = mtime.to_string();
+                DbItemRecord::from_drive_file(&f, Some(f.name.clone()), 0, None)
+            })
+            .collect();
+        db.upsert_items_tx(&records).expect("upsert");
+
+        let base_q = match pred_kind {
+            0 => format!("name contains '{needle}' and trashed = false"),
+            1 => format!("fullText contains '{needle}' or starred = true"),
+            2 => "'d1' in parents and trashed = false".to_string(),
+            3 => "'alice@example.com' in owners and sharedWithMe = true".to_string(),
+            4 => "appProperties has { key='env' and value='prod' }".to_string(),
+            5 => "modifiedTime >= '2026-05-15T12:00:00Z'".to_string(),
+            6 => "modifiedTime < '2026-06-01T00:00:00Z'".to_string(),
+            7 => "mimeType = 'application/pdf' and not (trashed = true)".to_string(),
+            8 => "('d0' in parents or 'd2' in parents) and appProperties has { key='env' and value='staging' }".to_string(),
+            _ => "starred = true and not sharedWithMe".to_string(),
+        };
+        let q = if negate { format!("not ({base_q})") } else { base_q };
+
+        let sql_ids: Vec<String> = db
+            .search_query(&q)
+            .expect("valid compiled query")
+            .into_iter()
+            .map(|r| r.file_id)
+            .collect();
+        let ast = parse_drive_query(&q).expect("valid ast");
+        let mut ast_ids: Vec<String> = records
+            .iter()
+            .filter(|r| eval_query_on_record(&ast, r))
+            .map(|r| r.file_id.clone())
+            .collect();
+        ast_ids.sort();
+
+        prop_assert_eq!(sql_ids, ast_ids);
+    }
+
+    #[test]
+    fn prop_mass_delete_breaker_exact_rational_threshold(
+        baseline_count in 1usize..100,
+        del_local in 0usize..60,
+        del_remote in 0usize..60,
+        max_pct in 0u8..=100,
+        allow_override in any::<bool>(),
+    ) {
+        use gdrive_desktop_core::evaluate_mass_delete_breaker;
+
+        let baseline: Vec<DriveFile> = (0..baseline_count)
+            .map(|i| DriveFile::regular(format!("f{i}"), format!("F{i}.txt"), "h"))
+            .collect();
+        let mut actions = Vec::new();
+        for i in 0..del_local {
+            actions.push(SyncAction::TrashLocal {
+                file_id: format!("fl_{i}"),
+                local_path: format!("fl_{i}.txt"),
+                name: format!("fl_{i}.txt"),
+            });
+        }
+        for i in 0..del_remote {
+            actions.push(SyncAction::TrashRemote {
+                file_id: format!("fr_{i}"),
+                name: format!("fr_{i}.txt"),
+            });
+        }
+
+        let rep = evaluate_mass_delete_breaker(&baseline, &actions, Some(max_pct), allow_override)
+            .expect("valid pct")
+            .expect("breaker present");
+        let total = del_local + del_remote;
+        let expected_exceeds =
+            total > 0 && (total as u128) * 100 > u128::from(max_pct) * (baseline_count as u128);
+        prop_assert_eq!(rep.tripped, expected_exceeds && !allow_override);
+        prop_assert_eq!(rep.allowed_override, expected_exceeds && allow_override);
+        prop_assert_eq!(rep.total_delete_count, total);
+    }
 }

@@ -95,6 +95,14 @@ pub struct SyncPlanConfig {
     pub chunk_size_bytes: u64,
     #[serde(default)]
     pub sync_mode: SyncMode,
+    /// Optional mass-delete safety circuit breaker threshold (`0..=100` percent).
+    /// When set and `allow_mass_delete` is `false`, any sync plan whose destructive deletions
+    /// exceed this percentage of active baseline items halts cleanly before mutating data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delete_percent: Option<u8>,
+    /// Explicit confirmation flag (`--allow-mass-delete`) overriding the circuit breaker.
+    #[serde(default)]
+    pub allow_mass_delete: bool,
 }
 
 fn default_chunk_size() -> u64 {
@@ -107,8 +115,99 @@ impl Default for SyncPlanConfig {
             tree_config: TreeConfig::default(),
             chunk_size_bytes: DEFAULT_CHUNK_SIZE,
             sync_mode: SyncMode::Mirror,
+            max_delete_percent: None,
+            allow_mass_delete: false,
         }
     }
+}
+
+/// Deterministic evaluation result for the mass-delete safety circuit breaker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MassDeleteBreakerReport {
+    pub tripped: bool,
+    pub allowed_override: bool,
+    pub max_delete_percent: u8,
+    pub baseline_active_count: usize,
+    pub trash_local_count: usize,
+    pub trash_remote_count: usize,
+    pub total_delete_count: usize,
+    /// Exact deletion ratio in basis points (`0..=10000`, where `5000` = `50.00%`).
+    pub delete_percent_x100: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub halted_file_ids: Vec<String>,
+}
+
+/// Evaluates the mass-delete safety circuit breaker for a computed list of [`SyncAction`]s.
+///
+/// Returns `None` if `max_delete_percent` is `None`.
+/// Uses exact integer cross-multiplication (`total_deletes * 100 > max_pct * baseline_active`)
+/// to avoid floating-point rounding drift.
+pub fn evaluate_mass_delete_breaker(
+    baseline: &[DriveFile],
+    actions: &[SyncAction],
+    max_delete_percent: Option<u8>,
+    allow_mass_delete: bool,
+) -> Result<Option<MassDeleteBreakerReport>, GDriveError> {
+    let Some(max_pct) = max_delete_percent else {
+        return Ok(None);
+    };
+    if max_pct > 100 {
+        return Err(GDriveError::InvalidConfig(format!(
+            "max_delete_percent must be in 0..=100, got {max_pct}"
+        )));
+    }
+
+    let baseline_active_count = baseline.iter().filter(|f| !f.trashed).count();
+    let mut trash_local_count = 0usize;
+    let mut trash_remote_count = 0usize;
+    let mut halted_ids: BTreeSet<String> = BTreeSet::new();
+
+    for action in actions {
+        match action {
+            SyncAction::TrashLocal { file_id, .. } => {
+                trash_local_count += 1;
+                halted_ids.insert(file_id.clone());
+            }
+            SyncAction::TrashRemote { file_id, .. } => {
+                trash_remote_count += 1;
+                halted_ids.insert(file_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let total_delete_count = trash_local_count.saturating_add(trash_remote_count);
+    let delete_percent_x100 = if baseline_active_count == 0 {
+        0
+    } else {
+        let num = (total_delete_count as u128).saturating_mul(10_000);
+        let den = baseline_active_count as u128;
+        u64::try_from(num / den).unwrap_or(u64::MAX)
+    };
+
+    let exceeds_limit = total_delete_count > 0
+        && baseline_active_count > 0
+        && (total_delete_count as u128).saturating_mul(100)
+            > u128::from(max_pct).saturating_mul(baseline_active_count as u128);
+
+    let tripped = exceeds_limit && !allow_mass_delete;
+    let allowed_override = exceeds_limit && allow_mass_delete;
+
+    Ok(Some(MassDeleteBreakerReport {
+        tripped,
+        allowed_override,
+        max_delete_percent: max_pct,
+        baseline_active_count,
+        trash_local_count,
+        trash_remote_count,
+        total_delete_count,
+        delete_percent_x100,
+        halted_file_ids: if tripped {
+            halted_ids.into_iter().collect()
+        } else {
+            Vec::new()
+        },
+    }))
 }
 
 /// Serializable input bundle for `plan_sync_v3` and `google-drive-desktop-rs plan`.
@@ -233,6 +332,8 @@ pub struct SyncPlan {
     pub actions: Vec<SyncAction>,
     pub remote_tree: MaterializedTree,
     pub local_tree: MaterializedTree,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_delete_breaker: Option<MassDeleteBreakerReport>,
 }
 
 /// Formats a deterministic conflict-copy filename that preserves the original extension.
@@ -553,10 +654,18 @@ pub fn plan_sync_v3(snapshot: &SyncSnapshot) -> Result<SyncPlan, GDriveError> {
         }
     }
 
+    let mass_delete_breaker = evaluate_mass_delete_breaker(
+        &snapshot.baseline,
+        &actions,
+        snapshot.config.max_delete_percent,
+        snapshot.config.allow_mass_delete,
+    )?;
+
     Ok(SyncPlan {
         actions,
         remote_tree,
         local_tree,
+        mass_delete_breaker,
     })
 }
 

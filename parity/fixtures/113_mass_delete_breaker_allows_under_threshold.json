@@ -1,0 +1,6 @@
+{
+  "kind": "mass_delete_breaker_allows_under_threshold",
+  "max_delete_percent": 25,
+  "total_files": 10,
+  "delete_count": 2
+}

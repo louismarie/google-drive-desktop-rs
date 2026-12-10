@@ -396,3 +396,131 @@ fn cli_status_doctor_repair_conflicts_and_metrics_on_real_sqlite_wal() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_search_trash_scrub_and_mass_delete_plan_work() {
+    use gdrive_desktop_core::{md5_hex, sha256_hex, DbItemRecord, DriveFile, SyncDb};
+
+    let dir = std::env::temp_dir().join(format!("gdrive_cli_pass7_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join(".gdrive-sync.db");
+
+    let good_bytes = b"cli-search-scrub-good";
+    fs::write(dir.join("Good.pdf"), good_bytes).unwrap();
+    fs::write(dir.join("Rotted.pdf"), b"CORRUPTED").unwrap();
+
+    {
+        let mut db = SyncDb::open(&db_path).unwrap();
+        let mut r1 = DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_good", "Good.pdf", md5_hex(good_bytes))
+                .with_mime_type("application/pdf")
+                .with_sha256(sha256_hex(good_bytes))
+                .with_size(good_bytes.len() as u64)
+                .with_starred(true)
+                .with_app_property("env", "prod"),
+            Some("Good.pdf".into()),
+            0,
+            None,
+        );
+        r1.cached_bytes = good_bytes.len() as u64;
+
+        let mut r2 = DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_rot", "Rotted.pdf", md5_hex(b"expected-longer-payload"))
+                .with_mime_type("application/pdf")
+                .with_size(23),
+            Some("Rotted.pdf".into()),
+            0,
+            None,
+        );
+        r2.cached_bytes = 23;
+
+        let r3 = DbItemRecord::from_drive_file(
+            &DriveFile::regular("f_trash", "Old.txt", "abc").with_trashed(true),
+            None,
+            0,
+            None,
+        );
+        db.upsert_items_tx(&[r1, r2, r3]).unwrap();
+    }
+
+    // 1. `search` with Drive v3 `q=` syntax
+    let search_out = bin_cmd()
+        .args([
+            "search",
+            "appProperties has { key='env' and value='prod' } and starred = true",
+            "--local",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search_out.status.success());
+    let search_json: serde_json::Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    assert_eq!(search_json.as_array().unwrap().len(), 1);
+    assert_eq!(search_json[0]["file_id"], "f_good");
+
+    // 2. `trash list --json`
+    let trash_out = bin_cmd()
+        .args(["trash", "list", "--local", dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(trash_out.status.success());
+    let trash_json: serde_json::Value = serde_json::from_slice(&trash_out.stdout).unwrap();
+    assert_eq!(trash_json.as_array().unwrap().len(), 1);
+    assert_eq!(trash_json[0]["file_id"], "f_trash");
+
+    // 3. `scrub --repair --json` flags Rotted.pdf & queues rehydration!
+    let scrub_out = bin_cmd()
+        .args([
+            "scrub",
+            "--local",
+            dir.to_str().unwrap(),
+            "--repair",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(scrub_out.status.success());
+    let scrub_json: serde_json::Value = serde_json::from_slice(&scrub_out.stdout).unwrap();
+    assert_eq!(scrub_json["healthy"], false);
+    assert_eq!(scrub_json["files_verified_ok"], 1);
+    assert_eq!(scrub_json["queued_rehydration_ids"][0], "f_rot");
+
+    // 4. `plan --max-delete-percent 20 --json` reports tripped mass-delete breaker
+    let state_path = dir.join("state.json");
+    fs::write(
+        &state_path,
+        serde_json::json!({
+            "baseline": [
+                {"id": "f1", "name": "a.txt", "md5": "h1"},
+                {"id": "f2", "name": "b.txt", "md5": "h2"}
+            ],
+            "local": [
+                {"id": "f1", "name": "a.txt", "md5": "h1"}
+            ],
+            "remote": [
+                {"id": "f1", "name": "a.txt", "md5": "h1"},
+                {"id": "f2", "name": "b.txt", "md5": "h2"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let plan_out = bin_cmd()
+        .args([
+            "plan",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--max-delete-percent",
+            "20",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(plan_out.status.success());
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_json["mass_delete_breaker"]["tripped"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,8 +1,9 @@
 use gdrive_desktop_core::{
-    effective_capabilities, md5_hex, sha256_hex, AboutInfo, AboutUser, ChangeListPage,
-    CommentAuthor, DriveChange, DriveComment, DriveFile, DriveLabel, DriveLabelInfo, DriveRevision,
-    FileCapabilities, LabelModification, QuotedFileContent, SharedDrive, SharedDriveRole,
-    ShortcutDetails, StorageQuota, MIME_OCTET_STREAM,
+    effective_capabilities, eval_query_on_file, md5_hex, parse_drive_query, sha256_hex, AboutInfo,
+    AboutUser, ChangeListPage, CommentAuthor, DriveChange, DriveComment, DriveFile, DriveLabel,
+    DriveLabelInfo, DrivePermission, DriveRevision, FileCapabilities, LabelModification,
+    PermissionGrantRequest, PermissionRole, PermissionType, QuotedFileContent, SharedDrive,
+    SharedDriveRole, ShortcutDetails, StorageQuota, MIME_OCTET_STREAM,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -43,6 +44,7 @@ struct MockServerState {
     contents: BTreeMap<String, Vec<u8>>,
     revisions: BTreeMap<String, Vec<ServerRevision>>,
     comments: BTreeMap<String, Vec<DriveComment>>,
+    permissions: BTreeMap<String, Vec<DrivePermission>>,
     export_payloads: BTreeMap<(String, String), Vec<u8>>,
     shared_drives: BTreeMap<String, SharedDrive>,
     change_log: Vec<DriveChange>,
@@ -50,6 +52,7 @@ struct MockServerState {
     next_file_seq: u64,
     next_session_seq: u64,
     next_comment_seq: u64,
+    next_perm_seq: u64,
     forced_page_size: Option<usize>,
     corrupt_download_id: Option<String>,
     fault_queue: VecDeque<InjectedFault>,
@@ -73,6 +76,7 @@ struct MockServerState {
     revisions_served_count: usize,
     about_requests_served: usize,
     comments_served_count: usize,
+    permissions_served_count: usize,
     labels_modified_count: usize,
     metadata_creates_served: usize,
     /// When `Some(tok)`, all `/drive/v3/*` and `/upload/*` endpoints require `Authorization: Bearer <tok>`.
@@ -643,6 +647,24 @@ impl LiveMockDriveServer {
             .map(|st| st.metadata_creates_served)
             .unwrap_or(0)
     }
+
+    /// Seeds a Drive v3 [`DrivePermission`] onto `file_id`.
+    pub fn seed_permission(&self, file_id: &str, permission: DrivePermission) {
+        if let Ok(mut st) = self.state.lock() {
+            st.permissions
+                .entry(file_id.to_string())
+                .or_default()
+                .push(permission);
+        }
+    }
+
+    /// Returns how many `/permissions` API calls were served.
+    pub fn permissions_served_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.permissions_served_count)
+            .unwrap_or(0)
+    }
 }
 
 impl Drop for LiveMockDriveServer {
@@ -709,6 +731,7 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
         206 => "Partial Content",
         308 => "Resume Incomplete",
         400 => "Bad Request",
@@ -936,6 +959,19 @@ fn route_request(
                         }
                     }
                 }
+                if let Some((file_id, perm_tail)) = rest.split_once("/permissions") {
+                    if perm_tail.is_empty() {
+                        if req.method == "GET" {
+                            return handle_permissions_list(req, file_id, &mut st);
+                        } else if req.method == "POST" {
+                            return handle_permission_grant(req, file_id, &mut st);
+                        }
+                    } else if let Some(perm_id) = perm_tail.strip_prefix('/') {
+                        if req.method == "DELETE" {
+                            return handle_permission_revoke(file_id, perm_id, &mut st);
+                        }
+                    }
+                }
                 if let Some(file_id) = rest.strip_suffix("/comments") {
                     if req.method == "GET" {
                         return handle_comments_list(req, file_id, &mut st);
@@ -1063,7 +1099,30 @@ fn handle_changes_list(req: &HttpRequest, st: &mut MockServerState) -> HttpRespo
 }
 
 fn handle_files_list(req: &HttpRequest, st: &MockServerState) -> HttpResponse {
-    let active: Vec<DriveFile> = st.files.values().filter(|f| !f.trashed).cloned().collect();
+    let active: Vec<DriveFile> = if let Some(raw_q) = req.query.get("q") {
+        let parsed = match parse_drive_query(raw_q) {
+            Ok(expr) => expr,
+            Err(err) => {
+                return HttpResponse::json(
+                    400,
+                    &serde_json::json!({
+                        "error": {
+                            "code": 400,
+                            "message": format!("Invalid Value: {err}"),
+                            "errors": [{ "reason": "invalid", "message": err.to_string() }]
+                        }
+                    }),
+                );
+            }
+        };
+        st.files
+            .values()
+            .filter(|f| eval_query_on_file(&parsed, f))
+            .cloned()
+            .collect()
+    } else {
+        st.files.values().filter(|f| !f.trashed).cloned().collect()
+    };
     let start = req
         .query
         .get("pageToken")
@@ -1514,6 +1573,13 @@ fn finalize_upload_session(sess_id: &str, st: &mut MockServerState) -> HttpRespo
         modified_time: String::new(),
         version: None,
         trashed: false,
+        starred: existing_meta.as_ref().is_some_and(|f| f.starred),
+        shared_with_me: existing_meta.as_ref().is_some_and(|f| f.shared_with_me),
+        owners: existing_meta
+            .as_ref()
+            .map(|f| f.owners.clone())
+            .unwrap_or_default(),
+        full_text: existing_meta.as_ref().and_then(|f| f.full_text.clone()),
         drive_id: sess.drive_id,
         shortcut_details: None,
         capabilities: inherited_caps,
@@ -1858,6 +1924,10 @@ fn handle_file_create_metadata(req: &HttpRequest, st: &mut MockServerState) -> H
         modified_time: String::new(),
         version: Some(1),
         trashed: false,
+        starred: false,
+        shared_with_me: false,
+        owners: Vec::new(),
+        full_text: None,
         drive_id,
         shortcut_details: parsed.shortcut_details,
         capabilities: inherited_caps,
@@ -2033,6 +2103,173 @@ fn handle_modify_labels(
     let _ = st.upsert_file_and_content(file, content);
     st.labels_modified_count += 1;
     HttpResponse::json(200, &serde_json::json!({ "modifiedLabels": final_labels }))
+}
+
+fn handle_permissions_list(
+    req: &HttpRequest,
+    file_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    if !st.files.contains_key(file_id) {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    }
+    st.permissions_served_count += 1;
+    let mut perms = st.permissions.get(file_id).cloned().unwrap_or_default();
+    perms.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let start = req
+        .query
+        .get("pageToken")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page_size = req
+        .query
+        .get("pageSize")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .max(1);
+    let effective = match st.forced_page_size {
+        Some(forced) => page_size.min(forced.max(1)),
+        None => page_size,
+    };
+    let clamped = start.min(perms.len());
+    let end = clamped.saturating_add(effective).min(perms.len());
+    let slice = perms.get(clamped..end).unwrap_or(&[]);
+    let next_token = if end < perms.len() {
+        Some(end.to_string())
+    } else {
+        None
+    };
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "permissions".to_string(),
+        serde_json::to_value(slice).unwrap_or_default(),
+    );
+    if let Some(tok) = next_token {
+        map.insert("nextPageToken".to_string(), serde_json::Value::String(tok));
+    }
+    HttpResponse::json(200, &serde_json::Value::Object(map))
+}
+
+fn handle_permission_grant(
+    req: &HttpRequest,
+    file_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    let Some(file) = st.files.get(file_id).cloned() else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    };
+    let caps = effective_capabilities(&file, &st.shared_drives);
+    if !caps.can_edit {
+        st.permission_denied_count += 1;
+        return HttpResponse::json(
+            403,
+            &serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "message": format!("Insufficient permissions to share fileId {file_id}"),
+                    "errors": [{ "reason": "insufficientFilePermissions", "message": "cannot modify permissions on read-only file" }]
+                }
+            }),
+        );
+    }
+
+    let parsed: PermissionGrantRequest = match serde_json::from_slice(&req.body) {
+        Ok(r) => r,
+        Err(err) => {
+            return HttpResponse::json(
+                400,
+                &serde_json::json!({ "error": { "code": 400, "message": format!("invalid permission JSON: {err}") } }),
+            );
+        }
+    };
+    if let Err(err) = parsed.validate() {
+        return HttpResponse::json(
+            400,
+            &serde_json::json!({ "error": { "code": 400, "message": err.to_string() } }),
+        );
+    }
+
+    st.next_perm_seq += 1;
+    st.permissions_served_count += 1;
+    let perm_id = format!("perm_{:04}", st.next_perm_seq);
+    let display_name = match parsed.permission_type {
+        PermissionType::User | PermissionType::Group => parsed.email_address.clone(),
+        PermissionType::Domain => parsed.domain.clone(),
+        PermissionType::Anyone => Some("Anyone with the link".to_string()),
+    };
+    let perm = DrivePermission {
+        id: perm_id,
+        permission_type: parsed.permission_type,
+        role: parsed.role,
+        email_address: parsed.email_address,
+        domain: parsed.domain,
+        display_name,
+        allow_file_discovery: parsed.allow_file_discovery,
+    };
+    st.permissions
+        .entry(file_id.to_string())
+        .or_default()
+        .push(perm.clone());
+
+    let val = serde_json::to_value(&perm).unwrap_or_default();
+    HttpResponse::json(200, &val)
+}
+
+fn handle_permission_revoke(
+    file_id: &str,
+    permission_id: &str,
+    st: &mut MockServerState,
+) -> HttpResponse {
+    let Some(file) = st.files.get(file_id).cloned() else {
+        return HttpResponse::json(404, &serde_json::json!({ "error": "file not found" }));
+    };
+    let caps = effective_capabilities(&file, &st.shared_drives);
+    if !caps.can_edit {
+        st.permission_denied_count += 1;
+        return HttpResponse::json(
+            403,
+            &serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "message": format!("Insufficient permissions to revoke ACL on fileId {file_id}"),
+                    "errors": [{ "reason": "insufficientFilePermissions", "message": "cannot revoke permissions on read-only file" }]
+                }
+            }),
+        );
+    }
+
+    st.permissions_served_count += 1;
+    let Some(list) = st.permissions.get_mut(file_id) else {
+        return HttpResponse::json(
+            404,
+            &serde_json::json!({ "error": { "code": 404, "message": "permission not found" } }),
+        );
+    };
+
+    if let Some(pos) = list.iter().position(|p| p.id == permission_id) {
+        if list[pos].role == PermissionRole::Owner {
+            st.permission_denied_count += 1;
+            return HttpResponse::json(
+                403,
+                &serde_json::json!({
+                    "error": {
+                        "code": 403,
+                        "message": "Cannot revoke owner permission",
+                        "errors": [{ "reason": "cannotDeleteOwner", "message": "cannot revoke file owner" }]
+                    }
+                }),
+            );
+        }
+        list.remove(pos);
+        HttpResponse::empty(204)
+    } else {
+        HttpResponse::json(
+            404,
+            &serde_json::json!({ "error": { "code": 404, "message": format!("permission {permission_id} not found") } }),
+        )
+    }
 }
 
 fn percent_decode(input: &str) -> String {

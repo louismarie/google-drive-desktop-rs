@@ -1,0 +1,6 @@
+{
+  "kind": "mass_delete_breaker_trips_on_local_deletes",
+  "max_delete_percent": 20,
+  "total_files": 10,
+  "delete_count": 4
+}

@@ -5,8 +5,8 @@ use crate::checksum::{Md5Hasher, Sha256Hasher};
 use crate::db::{ResumableDownloadSession, ResumableUploadSession, SyncDb};
 use crate::error::GDriveError;
 use crate::model::{
-    AboutInfo, ChangeListPage, DriveChange, DriveComment, DriveFile, DriveLabelInfo, DriveRevision,
-    LabelModification, SharedDrive,
+    AboutInfo, ChangeListPage, DriveChange, DriveComment, DriveFile, DriveLabelInfo,
+    DrivePermission, DriveRevision, LabelModification, PermissionGrantRequest, SharedDrive,
 };
 use crate::sync::{DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY};
 use crate::transfer::{
@@ -265,6 +265,14 @@ struct FilesListResponse {
 struct RevisionsListResponse {
     #[serde(default)]
     revisions: Vec<DriveRevision>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PermissionsListResponse {
+    #[serde(default)]
+    permissions: Vec<DrivePermission>,
     #[serde(rename = "nextPageToken", default)]
     next_page_token: Option<String>,
 }
@@ -1692,6 +1700,146 @@ impl DriveHttpClient {
             "{}/drive/v3/files/{}?supportsAllDrives=true",
             self.config.drive_base_url,
             percent_encode(file_id)
+        );
+        let _resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.delete(&url))
+                .call()
+                .map_err(Box::new)
+        })?;
+        Ok(())
+    }
+
+    /// `GET /drive/v3/files?q=...` — lists files matching a Drive API v3 `q=` expression (paginated).
+    pub fn list_files_with_query(
+        &self,
+        q: &str,
+        page_size: Option<usize>,
+    ) -> Result<Vec<DriveFile>, GDriveError> {
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+
+        loop {
+            let mut url = format!(
+                "{}/drive/v3/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}",
+                self.config.drive_base_url,
+                percent_encode(q)
+            );
+            if let Some(ps) = page_size {
+                url.push_str(&format!("&pageSize={}", ps.max(1)));
+            }
+            if let Some(ref tok) = page_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(GDriveError::Protocol(format!(
+                        "files.list repeated nextPageToken: {tok}"
+                    )));
+                }
+                url.push_str("&pageToken=");
+                url.push_str(&percent_encode(tok));
+            }
+
+            let resp = self.send_with_retry(|| {
+                let req = self.with_auth(self.agent.get(&url));
+                req.call().map_err(Box::new)
+            })?;
+            let page: FilesListResponse = read_json_response(resp)?;
+            out.extend(page.files);
+
+            match page.next_page_token {
+                Some(tok) if !tok.trim().is_empty() => page_token = Some(tok),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// `GET /drive/v3/files?q=trashed%20%3D%20true` — lists all trashed files across My Drive & Shared Drives.
+    pub fn list_trashed_files(&self) -> Result<Vec<DriveFile>, GDriveError> {
+        self.list_files_with_query("trashed = true", Some(100))
+    }
+
+    /// `GET /drive/v3/files/{fileId}/permissions?supportsAllDrives=true` — lists permissions (paginated).
+    pub fn list_permissions(
+        &self,
+        file_id: &str,
+        page_size: Option<usize>,
+    ) -> Result<Vec<DrivePermission>, GDriveError> {
+        validate_file_id(file_id)?;
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+
+        loop {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/permissions?supportsAllDrives=true&fields=permissions(id,type,role,emailAddress,domain,displayName,allowFileDiscovery),nextPageToken",
+                self.config.drive_base_url,
+                percent_encode(file_id)
+            );
+            if let Some(ps) = page_size {
+                url.push_str(&format!("&pageSize={}", ps.max(1)));
+            }
+            if let Some(ref tok) = page_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(GDriveError::Protocol(format!(
+                        "permissions.list repeated nextPageToken: {tok}"
+                    )));
+                }
+                url.push_str("&pageToken=");
+                url.push_str(&percent_encode(tok));
+            }
+
+            let resp = self.send_with_retry(|| {
+                let req = self.with_auth(self.agent.get(&url));
+                req.call().map_err(Box::new)
+            })?;
+            let page: PermissionsListResponse = read_json_response(resp)?;
+            out.extend(page.permissions);
+
+            match page.next_page_token {
+                Some(tok) if !tok.trim().is_empty() => page_token = Some(tok),
+                _ => break,
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    /// `POST /drive/v3/files/{fileId}/permissions?supportsAllDrives=true` — grants a Drive v3 permission.
+    pub fn grant_permission(
+        &self,
+        file_id: &str,
+        req: &PermissionGrantRequest,
+    ) -> Result<DrivePermission, GDriveError> {
+        validate_file_id(file_id)?;
+        req.validate()?;
+        let url = format!(
+            "{}/drive/v3/files/{}/permissions?supportsAllDrives=true&fields=id,type,role,emailAddress,domain,displayName,allowFileDiscovery",
+            self.config.drive_base_url,
+            percent_encode(file_id)
+        );
+        let body = serde_json::to_string(req)?;
+        let resp = self.send_with_retry(|| {
+            self.with_auth(self.agent.post(&url))
+                .set("Content-Type", "application/json; charset=UTF-8")
+                .send_string(&body)
+                .map_err(Box::new)
+        })?;
+        read_json_response(resp)
+    }
+
+    /// `DELETE /drive/v3/files/{fileId}/permissions/{permissionId}?supportsAllDrives=true` — revokes a permission.
+    pub fn revoke_permission(&self, file_id: &str, permission_id: &str) -> Result<(), GDriveError> {
+        validate_file_id(file_id)?;
+        if permission_id.trim().is_empty() {
+            return Err(GDriveError::InvalidPermission(
+                "permissionId cannot be empty".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/drive/v3/files/{}/permissions/{}?supportsAllDrives=true",
+            self.config.drive_base_url,
+            percent_encode(file_id),
+            percent_encode(permission_id)
         );
         let _resp = self.send_with_retry(|| {
             self.with_auth(self.agent.delete(&url))

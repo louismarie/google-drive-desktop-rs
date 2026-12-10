@@ -1164,6 +1164,11 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             app_properties: BTreeMap::new(),
             properties: BTreeMap::new(),
             label_info: None,
+            extra_parents: Vec::new(),
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
         };
         let sc = DbItemRecord {
             file_id: "sc_1".into(),
@@ -1190,6 +1195,11 @@ fn test_sqlite_wal_tokens_items_and_atomic_rollback() {
             app_properties: BTreeMap::new(),
             properties: BTreeMap::new(),
             label_info: None,
+            extra_parents: Vec::new(),
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
         };
         db.upsert_items_tx(&[item.clone(), sc.clone()]).unwrap();
 
@@ -2565,4 +2575,281 @@ fn drive_properties_labels_sqlite_persistence_and_comments_export() {
     assert!(md.contains("> formula"));
     assert!(js.contains("\"unresolved_count\": 1"));
     let _ = DriveReply::default();
+}
+
+#[test]
+fn test_query_parser_and_sqlite_all_fields_and_operators() {
+    use gdrive_desktop_core::{eval_query_on_record, parse_drive_query};
+
+    let mut db = SyncDb::open_in_memory().unwrap();
+    let files = [
+        DriveFile::regular("f1", "Spec_2026_100%.pdf", "m1")
+            .with_mime_type("application/pdf")
+            .with_parents(vec!["p_eng".into(), "p_shared".into()])
+            .with_modified_time("2026-04-01T10:00:00Z")
+            .with_starred(true)
+            .with_owners(vec!["alice@example.com".into()])
+            .with_app_property("env", "prod")
+            .with_property("dept", "eng")
+            .with_full_text("Quantum safe ledger specification"),
+        DriveFile::regular("f2", "Draft.txt", "m2")
+            .with_mime_type("text/plain")
+            .with_parent("p_eng")
+            .with_modified_time("2026-01-15T08:00:00Z")
+            .with_trashed(true)
+            .with_shared_with_me(true)
+            .with_owners(vec!["bob@example.com".into()])
+            .with_app_property("env", "dev"),
+    ];
+    let recs: Vec<DbItemRecord> = files
+        .iter()
+        .map(|f| DbItemRecord::from_drive_file(f, Some(f.name.clone()), 0, None))
+        .collect();
+    db.upsert_items_tx(&recs).unwrap();
+
+    let queries = [
+        ("name = 'Spec_2026_100%.pdf'", vec!["f1"]),
+        ("name contains '100%'", vec!["f1"]),
+        ("fullText contains 'quantum safe'", vec!["f1"]),
+        ("'p_shared' in parents", vec!["f1"]),
+        ("'ALICE@EXAMPLE.COM' in owners", vec!["f1"]),
+        (
+            "appProperties has { key='env' and value='prod' }",
+            vec!["f1"],
+        ),
+        ("properties has { key='dept' and value='eng' }", vec!["f1"]),
+        ("starred = true and trashed = false", vec!["f1"]),
+        ("sharedWithMe = true and trashed = true", vec!["f2"]),
+        ("modifiedTime > '2026-02-01T00:00:00Z'", vec!["f1"]),
+        (
+            "not ('p_shared' in parents) and modifiedTime < '2026-02-01T00:00:00Z'",
+            vec!["f2"],
+        ),
+    ];
+    for (q, expected) in queries {
+        let sql_ids: Vec<String> = db
+            .search_query(q)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.file_id)
+            .collect();
+        let ast = parse_drive_query(q).unwrap();
+        let mut ast_ids: Vec<String> = recs
+            .iter()
+            .filter(|r| eval_query_on_record(&ast, r))
+            .map(|r| r.file_id.clone())
+            .collect();
+        ast_ids.sort();
+        assert_eq!(sql_ids, expected, "query={q}");
+        assert_eq!(sql_ids, ast_ids, "AST mismatch on query={q}");
+    }
+}
+
+#[test]
+fn test_query_sql_injection_safety_and_error_cases() {
+    let mut db = SyncDb::open_in_memory().unwrap();
+    let rec = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f1", "Normal.txt", "m1"),
+        Some("Normal.txt".into()),
+        0,
+        None,
+    );
+    db.upsert_item(&rec).unwrap();
+
+    // Parameterized SQLi string literals (with escaped quotes) MUST safely match 0 rows without mutating DB!
+    assert!(db
+        .search_query(r"name = 'x\'; DROP TABLE items; --'")
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .search_query(r"name contains '\' OR 1=1 --'")
+        .unwrap()
+        .is_empty());
+    // Unescaped SQLi breakout attempts MUST be rejected at parse time!
+    assert!(matches!(
+        db.search_query("name = 'x''; DROP TABLE items; --'"),
+        Err(GDriveError::InvalidQuery(_))
+    ));
+    assert_eq!(db.list_items().unwrap().len(), 1);
+
+    // Invalid syntax & type errors MUST return GDriveError::InvalidQuery.
+    for bad in [
+        "",
+        "badField = 'x'",
+        "trashed = 'false'",
+        "name = false",
+        "parents = 'd1'",
+        "appProperties has { key='' }",
+        "name = 'unclosed",
+    ] {
+        assert!(
+            matches!(db.search_query(bad), Err(GDriveError::InvalidQuery(_))),
+            "expected InvalidQuery for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn test_mass_delete_circuit_breaker_exact_thresholds() {
+    use gdrive_desktop_core::evaluate_mass_delete_breaker;
+
+    let baseline: Vec<DriveFile> = (0..10)
+        .map(|i| DriveFile::regular(format!("f{i}"), format!("F{i}.txt"), format!("h{i}")))
+        .collect();
+    let actions: Vec<SyncAction> = (0..3)
+        .map(|i| SyncAction::TrashRemote {
+            file_id: format!("f{i}"),
+            name: format!("F{i}.txt"),
+        })
+        .collect();
+
+    // 3/10 = 30%: limit 25% trips, limit 30% allows, override allows!
+    let rep_trip = evaluate_mass_delete_breaker(&baseline, &actions, Some(25), false)
+        .unwrap()
+        .unwrap();
+    assert!(rep_trip.tripped);
+    assert_eq!(rep_trip.delete_percent_x100, 3000);
+    assert_eq!(rep_trip.halted_file_ids, vec!["f0", "f1", "f2"]);
+
+    let rep_edge = evaluate_mass_delete_breaker(&baseline, &actions, Some(30), false)
+        .unwrap()
+        .unwrap();
+    assert!(!rep_edge.tripped);
+
+    let rep_override = evaluate_mass_delete_breaker(&baseline, &actions, Some(25), true)
+        .unwrap()
+        .unwrap();
+    assert!(!rep_override.tripped);
+    assert!(rep_override.allowed_override);
+
+    assert!(matches!(
+        evaluate_mass_delete_breaker(&baseline, &actions, Some(101), false),
+        Err(GDriveError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn test_permission_grant_validation_matrix() {
+    use gdrive_desktop_core::{PermissionGrantRequest, PermissionRole, PermissionType};
+
+    let ok_user = PermissionGrantRequest {
+        permission_type: PermissionType::User,
+        role: PermissionRole::Writer,
+        email_address: Some("dev@example.com".into()),
+        domain: None,
+        allow_file_discovery: None,
+    };
+    assert!(ok_user.validate().is_ok());
+
+    let ok_anyone = PermissionGrantRequest {
+        permission_type: PermissionType::Anyone,
+        role: PermissionRole::Reader,
+        email_address: None,
+        domain: None,
+        allow_file_discovery: Some(false),
+    };
+    assert!(ok_anyone.validate().is_ok());
+
+    let bad_user = PermissionGrantRequest {
+        permission_type: PermissionType::User,
+        role: PermissionRole::Reader,
+        email_address: Some("not-an-email".into()),
+        domain: None,
+        allow_file_discovery: None,
+    };
+    assert!(matches!(
+        bad_user.validate(),
+        Err(GDriveError::InvalidPermission(_))
+    ));
+
+    let bad_anyone_organizer = PermissionGrantRequest {
+        permission_type: PermissionType::Anyone,
+        role: PermissionRole::Organizer,
+        email_address: None,
+        domain: None,
+        allow_file_discovery: None,
+    };
+    assert!(matches!(
+        bad_anyone_organizer.validate(),
+        Err(GDriveError::InvalidPermission(_))
+    ));
+}
+
+#[test]
+fn test_scrub_detects_bitrot_truncation_missing_and_protects_dirty() {
+    use gdrive_desktop_core::{
+        run_scrub, sha256_hex, FileResidency, ScrubDefectKind, ScrubOptions,
+    };
+    use std::fs;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sync");
+    fs::create_dir_all(&root).unwrap();
+    let mut db = SyncDb::open(&root.join(".gdrive-sync.db")).unwrap();
+
+    let clean_bytes = b"clean-payload-ok";
+    let rot_bytes = b"bitrot-original-bytes";
+    let dirty_bytes = b"unsynced-user-edits";
+
+    fs::write(root.join("clean.bin"), clean_bytes).unwrap();
+    fs::write(root.join("rot.bin"), b"bitrot-CORRUPTD-bytes").unwrap();
+    fs::write(root.join("dirty.bin"), dirty_bytes).unwrap();
+
+    let mut r_clean = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_clean", "clean.bin", md5_hex(clean_bytes))
+            .with_sha256(sha256_hex(clean_bytes))
+            .with_size(clean_bytes.len() as u64),
+        Some("clean.bin".into()),
+        0,
+        None,
+    );
+    r_clean.cached_bytes = clean_bytes.len() as u64;
+
+    let mut r_rot = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_rot", "rot.bin", md5_hex(rot_bytes))
+            .with_sha256(sha256_hex(rot_bytes))
+            .with_size(rot_bytes.len() as u64),
+        Some("rot.bin".into()),
+        0,
+        None,
+    );
+    r_rot.cached_bytes = rot_bytes.len() as u64;
+
+    let mut r_dirty = DbItemRecord::from_drive_file(
+        &DriveFile::regular("f_dirty", "dirty.bin", md5_hex(b"old")).with_size(3),
+        Some("dirty.bin".into()),
+        0,
+        None,
+    );
+    r_dirty.locally_dirty = true;
+    r_dirty.cached_bytes = 3;
+
+    db.upsert_items_tx(&[r_clean, r_rot, r_dirty]).unwrap();
+
+    let report = run_scrub(
+        &root,
+        &mut db,
+        None,
+        &ScrubOptions {
+            cas_dir: None,
+            repair: true,
+            rehydrate: false,
+        },
+    )
+    .unwrap();
+    assert!(!report.healthy);
+    assert_eq!(report.files_scanned, 2);
+    assert_eq!(report.files_verified_ok, 1);
+    assert_eq!(report.dirty_skipped, 1);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].file_id, "f_rot");
+    assert_eq!(report.findings[0].kind, ScrubDefectKind::Sha256Mismatch);
+    assert_eq!(report.queued_rehydration_ids, vec!["f_rot"]);
+    assert_eq!(
+        db.get_item("f_rot").unwrap().unwrap().residency,
+        FileResidency::CloudStub
+    );
+    // Dirty file MUST remain completely untouched!
+    assert_eq!(fs::read(root.join("dirty.bin")).unwrap(), dirty_bytes);
 }

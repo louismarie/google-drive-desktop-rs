@@ -512,6 +512,126 @@
       "id": "102_vfs_randomized_model_check_determinism",
       "description": "Multi-step POSIX VFS model-checking trace (create, write, read, truncate, rename, mkdir, rmdir, unlink, flush, gc) cross-verified against reference filesystem model",
       "fixture": "fixtures/102_vfs_randomized_model_check_determinism.json"
+    },
+    {
+      "id": "103_query_basic_equality_and_boolean_algebra",
+      "description": "Drive v3 q= local parser and SQLite WAL evaluator for =, !=, and, or, not, and parentheses precedence",
+      "fixture": "fixtures/103_query_basic_equality_and_boolean_algebra.json"
+    },
+    {
+      "id": "104_query_contains_and_fulltext_search",
+      "description": "Drive v3 q= name contains and fullText contains with strict SQLite LIKE wildcard escaping (%, _, \\) and case-insensitive matching",
+      "fixture": "fixtures/104_query_contains_and_fulltext_search.json"
+    },
+    {
+      "id": "105_query_in_parents_and_multiparent",
+      "description": "Drive v3 q= 'folderId' in parents indexed lookup across primary and multi-parent Drive graphs plus negated parent membership",
+      "fixture": "fixtures/105_query_in_parents_and_multiparent.json"
+    },
+    {
+      "id": "106_query_owners_starred_and_shared_with_me",
+      "description": "Drive v3 q= 'email' in owners (case-insensitive + Drive v3 User-object JSON), starred, sharedWithMe, and boolean shorthand predicates",
+      "fixture": "fixtures/106_query_owners_starred_and_shared_with_me.json"
+    },
+    {
+      "id": "107_query_modified_time_range_comparisons",
+      "description": "Drive v3 q= modifiedTime <, <=, >, >= range queries with empty-timestamp exclusion on upper-bound checks",
+      "fixture": "fixtures/107_query_modified_time_range_comparisons.json"
+    },
+    {
+      "id": "108_query_app_properties_and_properties_has",
+      "description": "Drive v3 q= appProperties has { key='...' and value='...' }, reversed key/value order, key-only checks, and public properties has",
+      "fixture": "fixtures/108_query_app_properties_and_properties_has.json"
+    },
+    {
+      "id": "109_query_complex_nested_compound_expression",
+      "description": "Complex nested enterprise Drive v3 q= expression combining in parents, appProperties has, modifiedTime, sharedWithMe, mimeType, and not",
+      "fixture": "fixtures/109_query_complex_nested_compound_expression.json"
+    },
+    {
+      "id": "110_query_sql_injection_and_malformed_rejection",
+      "description": "Adversarial SQL injection payloads parameterized safely with zero SQL execution plus malformed/deeply-nested q= rejection via InvalidQuery",
+      "fixture": "fixtures/110_query_sql_injection_and_malformed_rejection.json"
+    },
+    {
+      "id": "111_mass_delete_breaker_trips_on_local_deletes",
+      "description": "Mass-delete safety circuit breaker trips when local deletions exceed --max-delete-percent, halting TrashRemote cleanly with audit log",
+      "fixture": "fixtures/111_mass_delete_breaker_trips_on_local_deletes.json"
+    },
+    {
+      "id": "112_mass_delete_breaker_trips_on_remote_deletes",
+      "description": "Mass-delete safety circuit breaker trips when remote deletions exceed --max-delete-percent, halting TrashLocal so local disk stays intact",
+      "fixture": "fixtures/112_mass_delete_breaker_trips_on_remote_deletes.json"
+    },
+    {
+      "id": "113_mass_delete_breaker_allows_under_threshold",
+      "description": "Mass-delete safety circuit breaker permits routine deletions at or below --max-delete-percent without false trips",
+      "fixture": "fixtures/113_mass_delete_breaker_allows_under_threshold.json"
+    },
+    {
+      "id": "114_mass_delete_breaker_explicit_override",
+      "description": "Explicit --allow-mass-delete confirmation overrides a tripped circuit breaker, completes deletions, and persists audit confirmation",
+      "fixture": "fixtures/114_mass_delete_breaker_explicit_override.json"
+    },
+    {
+      "id": "115_trash_list_and_restore_clean",
+      "description": "Live Drive v3 trash list and trash restore <file-id> untrashes item remotely, verifies MD5 bytes on disk, and updates SQLite WAL",
+      "fixture": "fixtures/115_trash_list_and_restore_clean.json"
+    },
+    {
+      "id": "116_trash_restore_duplicate_name_disambiguation",
+      "description": "Restoring a trashed file colliding with a newer active sibling deterministically disambiguates the restored path with zero overwrite",
+      "fixture": "fixtures/116_trash_restore_duplicate_name_disambiguation.json"
+    },
+    {
+      "id": "117_share_permissions_list_grant_user_group_domain_anyone",
+      "description": "Live Drive v3 /files/{id}/permissions share grant and share list across user, group, domain, and anyone types and reader/commenter/writer/organizer roles",
+      "fixture": "fixtures/117_share_permissions_list_grant_user_group_domain_anyone.json"
+    },
+    {
+      "id": "118_share_permissions_revoke_and_owner_protection",
+      "description": "Live Drive v3 share revoke deletes granted permission, returns 404 for unknown IDs, and enforces 403 protection against revoking file owner",
+      "fixture": "fixtures/118_share_permissions_revoke_and_owner_protection.json"
+    },
+    {
+      "id": "119_share_permissions_readonly_acl_enforcement",
+      "description": "Live Drive v3 403 Forbidden enforcement for share grant on read-only Shared Drives plus strict client-side permission validation",
+      "fixture": "fixtures/119_share_permissions_readonly_acl_enforcement.json"
+    },
+    {
+      "id": "120_scrub_detects_bitrot_and_truncation",
+      "description": "Bit-rot integrity scrubber detects single-bit flips (MD5/SHA-256 mismatch), truncated hydrated files, and missing disk payloads",
+      "fixture": "fixtures/120_scrub_detects_bitrot_and_truncation.json"
+    },
+    {
+      "id": "121_scrub_auto_rehydrate_and_pin_preservation",
+      "description": "Scrubber --rehydrate repairs bit-rotted and truncated files cleanly from Drive v3 HTTP while preserving PinnedOffline residency",
+      "fixture": "fixtures/121_scrub_auto_rehydrate_and_pin_preservation.json"
+    },
+    {
+      "id": "122_scrub_protects_dirty_edits_and_cas_corruption",
+      "description": "Scrubber strictly protects locally_dirty unsynced edits while detecting and quarantining bit-rotted physical CAS blobs",
+      "fixture": "fixtures/122_scrub_protects_dirty_edits_and_cas_corruption.json"
+    },
+    {
+      "id": "123_cli_search_trash_share_scrub_end_to_end",
+      "description": "Live end-to-end governance cycle exercising local q= search, share grant/list, scrub bit-rot auto-repair, circuit breaker, and trash restore",
+      "fixture": "fixtures/123_cli_search_trash_share_scrub_end_to_end.json"
+    },
+    {
+      "id": "124_query_sqlite_vs_ast_differential_equivalence",
+      "description": "Differential verification across 26 Drive v3 q= expressions proving 100% identical match sets between SQLite WAL compiler and AST evaluator",
+      "fixture": "fixtures/124_query_sqlite_vs_ast_differential_equivalence.json"
+    },
+    {
+      "id": "125_scale_50000_item_tree_sqlite_and_q_search",
+      "description": "50,000-item Drive tree materialization (bijective), SQLite WAL bulk persistence, and sub-millisecond indexed q= local search",
+      "fixture": "fixtures/125_scale_50000_item_tree_sqlite_and_q_search.json"
+    },
+    {
+      "id": "126_pass7_enterprise_governance_e2e",
+      "description": "Complete Pass 7 enterprise governance workflow combining Shared Drive q= search, share ACL grant/revoke, scrub auto-repair, mass-delete circuit breaker + override, and disambiguated trash restore",
+      "fixture": "fixtures/126_pass7_enterprise_governance_e2e.json"
     }
   ]
 }

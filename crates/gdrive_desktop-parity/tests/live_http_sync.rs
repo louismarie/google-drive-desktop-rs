@@ -1872,3 +1872,96 @@ fn live_http_comments_labels_app_properties_and_cross_drive_shortcuts() {
         Some(VfsErrno::Eacces)
     );
 }
+
+#[test]
+fn live_pass7_search_share_trash_scrub_and_mass_delete_breaker() {
+    use gdrive_desktop_core::{
+        PermissionGrantRequest, PermissionRole, PermissionType, ScrubOptions,
+    };
+
+    let server = LiveMockDriveServer::start().unwrap();
+    for i in 0..4 {
+        server.seed_file(
+            DriveFile::regular(format!("f_{i}"), format!("Doc_{i}.pdf"), "")
+                .with_mime_type("application/pdf")
+                .with_starred(i == 0)
+                .with_owners(vec!["owner@example.com".into()])
+                .with_app_property("env", if i == 0 { "prod" } else { "dev" }),
+            format!("doc-body-content-{i}").into_bytes(),
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sync");
+    let db_path = tmp.path().join("sync.db");
+    let cfg = SyncPlanConfig {
+        max_delete_percent: Some(25),
+        ..SyncPlanConfig::default()
+    };
+    let mut client = DiskSyncClient::open(
+        &root,
+        &db_path,
+        fast_http_client(&server.base_url(), MIN_CHUNK_GRANULARITY),
+        cfg,
+    )
+    .unwrap();
+    client.sync_once().unwrap();
+
+    // 1. Sub-ms local q= search
+    let prod = client
+        .search_local(
+            "appProperties has { key='env' and value='prod' } and 'owner@example.com' in owners and starred = true",
+        )
+        .unwrap();
+    assert_eq!(prod.len(), 1);
+    assert_eq!(prod[0].file_id, "f_0");
+
+    // 2. Live share grant / list / revoke
+    let perm = client
+        .grant_permission(
+            "f_0",
+            &PermissionGrantRequest {
+                permission_type: PermissionType::User,
+                role: PermissionRole::Commenter,
+                email_address: Some("reviewer@example.com".into()),
+                domain: None,
+                allow_file_discovery: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(client.list_permissions("f_0").unwrap().len(), 1);
+    client.revoke_permission("f_0", &perm.id).unwrap();
+    assert!(client.list_permissions("f_0").unwrap().is_empty());
+
+    // 3. Bit-rot scrub + auto-rehydrate
+    fs::write(root.join("Doc_0.pdf"), b"BIT-ROT").unwrap();
+    let scrub_rep = client
+        .scrub(&ScrubOptions {
+            cas_dir: None,
+            repair: true,
+            rehydrate: true,
+        })
+        .unwrap();
+    assert_eq!(scrub_rep.rehydrated_ids, vec!["f_0"]);
+    assert_eq!(
+        fs::read_to_string(root.join("Doc_0.pdf")).unwrap(),
+        "doc-body-content-0"
+    );
+
+    // 4. Mass-delete circuit breaker trips on 2/4 (50% > 25%), then override succeeds + trash restore!
+    server.trash_file("f_2");
+    server.trash_file("f_3");
+    assert!(matches!(
+        client.sync_once(),
+        Err(GDriveError::MassDeleteCircuitBreaker { .. })
+    ));
+    assert!(root.join("Doc_2.pdf").is_file());
+    client.set_allow_mass_delete(true);
+    client.sync_once().unwrap();
+    let restored = client.restore_from_trash("f_2").unwrap();
+    assert_eq!(restored.file_id, "f_2");
+    assert_eq!(
+        fs::read_to_string(root.join(&restored.restored_rel_path)).unwrap(),
+        "doc-body-content-2"
+    );
+}

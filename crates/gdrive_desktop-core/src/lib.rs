@@ -29,6 +29,8 @@ pub mod http_drive;
 pub mod live_sync;
 pub mod model;
 pub mod observability;
+pub mod query;
+pub mod scrub;
 pub mod security;
 pub mod simulator;
 pub mod sync;
@@ -65,23 +67,31 @@ pub use http_drive::{
 };
 pub use live_sync::{
     ConflictResolutionReport, DiskSyncClient, LiveSyncReport, RevisionRestoreReport,
-    LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME,
+    TrashRestoreReport, LOCAL_COPIES_DIR_NAME, TRASH_DIR_NAME,
 };
 pub use model::{
     can_add_child_in_parent, diff_properties, effective_capabilities, validate_drive_properties,
     AboutInfo, AboutUser, ChangeListPage, CommentAuthor, ConflictResolutionStrategy, DriveChange,
-    DriveComment, DriveFile, DriveItem, DriveLabel, DriveLabelField, DriveLabelInfo, DriveReply,
-    DriveRevision, FileCapabilities, FileResidency, LabelModification, QuotedFileContent,
-    SharedDrive, SharedDriveRole, ShortcutDetails, StorageQuota, SyncMode,
-    MAX_DRIVE_APP_PROPERTIES, MAX_DRIVE_PROPERTY_BYTES, MAX_DRIVE_PUBLIC_PROPERTIES,
-    MAX_DRIVE_TOTAL_PROPERTIES, MIME_FOLDER, MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING,
-    MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES, MIME_OCTET_STREAM, MIME_SHORTCUT,
+    DriveComment, DriveFile, DriveItem, DriveLabel, DriveLabelField, DriveLabelInfo,
+    DrivePermission, DriveReply, DriveRevision, FileCapabilities, FileResidency, LabelModification,
+    PermissionGrantRequest, PermissionRole, PermissionType, QuotedFileContent, SharedDrive,
+    SharedDriveRole, ShortcutDetails, StorageQuota, SyncMode, MAX_DRIVE_APP_PROPERTIES,
+    MAX_DRIVE_PROPERTY_BYTES, MAX_DRIVE_PUBLIC_PROPERTIES, MAX_DRIVE_TOTAL_PROPERTIES, MIME_FOLDER,
+    MIME_GOOGLE_DOC, MIME_GOOGLE_DRAWING, MIME_GOOGLE_FORM, MIME_GOOGLE_SHEET, MIME_GOOGLE_SLIDES,
+    MIME_OCTET_STREAM, MIME_SHORTCUT,
 };
 pub use observability::{
     collect_sync_status, escape_prometheus_label, render_prometheus_metrics, run_doctor,
     BrokenShortcutFinding, DoctorCheck, DoctorReport, DriveScopeStatus, DuplicateNameGroup,
     MetricsCounters, MetricsHttpServer, SharedDriveStatus, ShortcutCycleFinding, SyncStatusReport,
 };
+pub use query::{
+    compile_query_to_sql, escape_like_pattern, eval_query_on_file, eval_query_on_record,
+    parse_and_compile_query, parse_drive_query, CollectionField, CompareOp, CompiledSqlQuery,
+    MapField, QueryExpr, QueryValue, ScalarField, SqlParam, MAX_QUERY_DEPTH, MAX_QUERY_LEN,
+    MAX_QUERY_TOKENS,
+};
+pub use scrub::{run_scrub, ScrubDefectKind, ScrubFinding, ScrubOptions, ScrubReport};
 pub use security::{
     confine_relative_path, is_internal_or_transient_entry, is_safe_relative_posix_path,
     is_transient_editor_filename, is_windows_reserved_device_name, safe_walk_disk_entries,
@@ -91,9 +101,9 @@ pub use simulator::{
     ConvergenceReport, MockDriveServer, SimClient, SimOp, SyncRoundResult, SyncSimulator,
 };
 pub use sync::{
-    conflict_copy_name, disambiguate_local_names, plan_drive_sync, plan_resumable_upload,
-    plan_sync_v3, ConflictReason, SyncAction, SyncPlan, SyncPlanConfig, SyncSnapshot, UploadChunk,
-    DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY,
+    conflict_copy_name, disambiguate_local_names, evaluate_mass_delete_breaker, plan_drive_sync,
+    plan_resumable_upload, plan_sync_v3, ConflictReason, MassDeleteBreakerReport, SyncAction,
+    SyncPlan, SyncPlanConfig, SyncSnapshot, UploadChunk, DEFAULT_CHUNK_SIZE, MIN_CHUNK_GRANULARITY,
 };
 pub use transfer::{
     compute_backoff_duration_with_jitter, BoundedTransferPool, PoolExecutionReport, TokenBucket,

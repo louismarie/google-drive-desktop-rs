@@ -2,11 +2,12 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gdrive_desktop_core::{
-    collect_sync_status, md5_hex, plan_sync_v3, render_prometheus_metrics, run_doctor,
+    collect_sync_status, md5_hex, plan_sync_v3, render_prometheus_metrics, run_doctor, run_scrub,
     safe_walk_disk_entries, ChangeListPage, ConflictResolutionStrategy, DiskSyncClient, DriveFile,
     DriveHttpClient, DriveHttpConfig, DriveTree, MaterializedTree, MetricsCounters,
-    MetricsHttpServer, RootMode, SharedDrive, ShortcutResolution, SyncAction, SyncDb, SyncMode,
-    SyncPlan, SyncPlanConfig, SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy,
+    MetricsHttpServer, PermissionGrantRequest, PermissionRole, PermissionType, RootMode,
+    ScrubOptions, SharedDrive, ShortcutResolution, SyncAction, SyncDb, SyncMode, SyncPlan,
+    SyncPlanConfig, SyncSnapshot, TreeConfig, WatchConfig, WatchDaemon, WorkspacePolicy,
     MIME_OCTET_STREAM,
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,12 @@ enum Command {
         /// Path to sync state JSON (`baseline`, `local`, `remote`, optional `shared_drives`)
         #[arg(long)]
         state: PathBuf,
+        /// Optional mass-delete safety circuit breaker threshold (`0..=100` percent)
+        #[arg(long)]
+        max_delete_percent: Option<u8>,
+        /// Explicitly confirm mass deletions exceeding `--max-delete-percent`
+        #[arg(long)]
+        allow_mass_delete: bool,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -93,6 +100,12 @@ enum Command {
         /// Maximum concurrent transfers in the bounded worker pool
         #[arg(long, default_value_t = 4)]
         max_concurrent_transfers: usize,
+        /// Safety circuit breaker: halt destructive deletions exceeding this percent (`0..=100`) of active baseline items
+        #[arg(long)]
+        max_delete_percent: Option<u8>,
+        /// Explicitly confirm destructive deletions exceeding `--max-delete-percent`
+        #[arg(long)]
+        allow_mass_delete: bool,
         /// Plan actions without modifying files on disk (mock-remote mode)
         #[arg(long)]
         dry_run: bool,
@@ -185,6 +198,12 @@ enum Command {
         /// Optional maximum runtime in milliseconds before graceful shutdown
         #[arg(long)]
         max_duration_ms: Option<u64>,
+        /// Safety circuit breaker: halt destructive deletions exceeding this percent (`0..=100`)
+        #[arg(long)]
+        max_delete_percent: Option<u8>,
+        /// Explicitly confirm destructive deletions exceeding `--max-delete-percent`
+        #[arg(long)]
+        allow_mass_delete: bool,
         /// Emit machine-readable JSON summary report on exit
         #[arg(long)]
         json: bool,
@@ -297,6 +316,181 @@ enum Command {
         /// Optional maximum HTTP requests to serve before graceful exit (with `--listen`)
         #[arg(long)]
         max_requests: Option<usize>,
+    },
+    /// Execute a Google Drive v3 `q=` search expression locally against SQLite WAL (zero network round-trips)
+    Search {
+        /// Drive API v3 `q=` query string (e.g. `'folderId' in parents and mimeType = 'application/pdf' and trashed = false`)
+        query: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List trashed Drive items or restore a trashed file cleanly with duplicate-name disambiguation
+    Trash {
+        #[command(subcommand)]
+        action: TrashCommand,
+    },
+    /// Manage Google Drive v3 file sharing & ACL permissions (`list`, `grant`, `revoke`)
+    Share {
+        #[command(subcommand)]
+        action: ShareCommand,
+    },
+    /// Verify hydrated local files and CAS blobs against MD5/SHA-256 checksums to detect and repair bit-rot
+    Scrub {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional CAS store directory (defaults to `<local>/.gdrive-cas` if present)
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+        /// Optional live Google Drive API v3 base URL (used by `--rehydrate` to re-download corrupt files)
+        #[arg(long)]
+        drive_url: Option<String>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Quarantine corrupt CAS blobs and replace corrupt local files with clean CloudStubs queued for re-hydration
+        #[arg(long)]
+        repair: bool,
+        /// Immediately re-download and verify corrupt/truncated files from Drive v3 (preserving PinnedOffline)
+        #[arg(long)]
+        rehydrate: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrashCommand {
+    /// List trashed Drive items from SQLite WAL (and optional live Drive v3 endpoint)
+    List {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: Option<String>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a trashed file (`trashed=false`) with duplicate-name disambiguation
+    Restore {
+        /// Drive fileId to restore from trash
+        file_id: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShareCommand {
+    /// List Drive v3 permissions on a fileId or local relative path
+    List {
+        /// Drive fileId or local relative path
+        target: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Grant a Drive v3 permission (`user`/`group`/`domain`/`anyone`) with role (`reader`/`commenter`/`writer`/`organizer`)
+    Grant {
+        /// Drive fileId or local relative path
+        target: String,
+        /// Grantee type (`user`, `group`, `domain`, or `anyone`)
+        #[arg(long = "type")]
+        perm_type: String,
+        /// Permission role (`reader`, `commenter`, `writer`, `fileOrganizer`, `organizer`)
+        #[arg(long)]
+        role: String,
+        /// Email address (required for `user` and `group`)
+        #[arg(long)]
+        email: Option<String>,
+        /// Domain name (required for `domain`)
+        #[arg(long)]
+        domain: Option<String>,
+        /// Allow file discovery in search results (optional for `domain` / `anyone`)
+        #[arg(long)]
+        allow_file_discovery: Option<bool>,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an existing Drive v3 permission by permissionId
+    Revoke {
+        /// Drive fileId or local relative path
+        target: String,
+        /// Permission ID to revoke (e.g. `perm_0001`)
+        #[arg(long)]
+        permission_id: String,
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+        /// Live Google Drive API v3 base URL
+        #[arg(long)]
+        drive_url: String,
+        /// SQLite WAL sync database path (defaults to `<local>/.gdrive-sync.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -454,7 +648,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match cli.command {
-        Some(Command::Plan { state, json }) => cmd_plan(&state, json),
+        Some(Command::Plan {
+            state,
+            max_delete_percent,
+            allow_mass_delete,
+            json,
+        }) => cmd_plan(&state, max_delete_percent, allow_mass_delete, json),
         Some(Command::Tree {
             changes,
             export_office,
@@ -472,6 +671,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_upload_bps,
             max_download_bps,
             max_concurrent_transfers,
+            max_delete_percent,
+            allow_mass_delete,
             dry_run,
             json,
         }) => {
@@ -486,6 +687,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     max_upload_bps,
                     max_download_bps,
                     max_concurrent_transfers,
+                    max_delete_percent,
+                    allow_mass_delete,
                     json_out: json,
                 })
             } else if let Some(remote) = mock_remote {
@@ -534,6 +737,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             poll_fallback,
             max_cycles,
             max_duration_ms,
+            max_delete_percent,
+            allow_mass_delete,
             json,
         }) => cmd_watch(WatchCmdArgs {
             local,
@@ -550,6 +755,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             poll_fallback,
             max_cycles,
             max_duration_ms,
+            max_delete_percent,
+            allow_mass_delete,
             json,
         }),
         Some(Command::Conflicts {
@@ -615,9 +822,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             listen.as_deref(),
             max_requests,
         ),
+        Some(Command::Search {
+            query,
+            local,
+            db,
+            json,
+        }) => cmd_search(&query, &local, db.as_deref(), json),
+        Some(Command::Trash { action }) => cmd_trash(action),
+        Some(Command::Share { action }) => cmd_share(action),
+        Some(Command::Scrub {
+            local,
+            db,
+            cas_dir,
+            drive_url,
+            bearer_token,
+            repair,
+            rehydrate,
+            json,
+        }) => cmd_scrub(
+            &local,
+            db.as_deref(),
+            cas_dir,
+            drive_url.as_deref(),
+            bearer_token,
+            repair,
+            rehydrate,
+            json,
+        ),
         None => {
             println!(
-                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
+                "google-drive-desktop-rs v{} — use `plan`, `tree`, `sync`, `search`, `trash`, `share`, `scrub`, `hydrate`, `evict-cache`, `watch`, `conflicts`, `resolve`, `revisions`, `about`, `status`, `doctor`, or `metrics` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -625,9 +859,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn cmd_plan(state_path: &Path, json_out: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_plan(
+    state_path: &Path,
+    max_delete_percent: Option<u8>,
+    allow_mass_delete: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let raw = fs::read_to_string(state_path)?;
-    let snapshot: SyncSnapshot = serde_json::from_str(&raw)?;
+    let mut snapshot: SyncSnapshot = serde_json::from_str(&raw)?;
+    if let Some(pct) = max_delete_percent {
+        snapshot.config.max_delete_percent = Some(pct);
+    }
+    if allow_mass_delete {
+        snapshot.config.allow_mass_delete = true;
+    }
     let plan = plan_sync_v3(&snapshot)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -762,6 +1007,8 @@ struct WatchCmdArgs {
     poll_fallback: bool,
     max_cycles: Option<usize>,
     max_duration_ms: Option<u64>,
+    max_delete_percent: Option<u8>,
+    allow_mass_delete: bool,
     json: bool,
 }
 
@@ -775,6 +1022,8 @@ struct SyncHttpArgs<'a> {
     max_upload_bps: Option<u64>,
     max_download_bps: Option<u64>,
     max_concurrent_transfers: usize,
+    max_delete_percent: Option<u8>,
+    allow_mass_delete: bool,
     json_out: bool,
 }
 
@@ -792,6 +1041,8 @@ fn cmd_watch(args: WatchCmdArgs) -> Result<(), Box<dyn std::error::Error>> {
     if args.stream_files {
         plan_cfg.sync_mode = SyncMode::StreamFiles;
     }
+    plan_cfg.max_delete_percent = args.max_delete_percent;
+    plan_cfg.allow_mass_delete = args.allow_mass_delete;
 
     let resolved_db = args
         .db
@@ -846,6 +1097,8 @@ fn cmd_sync_http(args: SyncHttpArgs<'_>) -> Result<(), Box<dyn std::error::Error
     if args.stream_files {
         plan_cfg.sync_mode = SyncMode::StreamFiles;
     }
+    plan_cfg.max_delete_percent = args.max_delete_percent;
+    plan_cfg.allow_mass_delete = args.allow_mass_delete;
 
     let resolved_db = args
         .db_path
@@ -1383,6 +1636,10 @@ fn scan_remote_dir(
             modified_time: String::new(),
             version: None,
             trashed: false,
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
@@ -1436,6 +1693,10 @@ fn scan_local_dir(
             modified_time: String::new(),
             version: None,
             trashed: false,
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
@@ -1761,4 +2022,257 @@ fn print_human_plan(plan: &SyncPlan) {
             ),
         }
     }
+}
+
+fn cmd_search(
+    query: &str,
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let db = SyncDb::open(&resolved_db)?;
+    let results = db.search_query(query)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else {
+        println!(
+            "Search matched {} item(s) for query: {query}",
+            results.len()
+        );
+        for rec in &results {
+            println!(
+                "  {}  {:?}  path={}  mime={}  trashed={}  starred={}",
+                rec.file_id,
+                rec.remote_name,
+                rec.local_rel_path.as_deref().unwrap_or("<none>"),
+                rec.mime_type,
+                rec.trashed,
+                rec.starred
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_trash(action: TrashCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        TrashCommand::List {
+            local,
+            db,
+            drive_url,
+            bearer_token,
+            json,
+        } => {
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let items = if let Some(url) = drive_url {
+                let mut http_cfg = DriveHttpConfig::with_base_url(url);
+                http_cfg.access_token = bearer_token;
+                let http = DriveHttpClient::new(http_cfg)?;
+                let client =
+                    DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+                client.list_trash()?
+            } else {
+                let sync_db = SyncDb::open(&resolved_db)?;
+                sync_db.list_trashed_items()?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                println!("Trash ({} item(s)):", items.len());
+                for item in &items {
+                    println!(
+                        "  {}  {:?}  size={}  mime={}",
+                        item.file_id, item.remote_name, item.size, item.mime_type
+                    );
+                }
+            }
+            Ok(())
+        }
+        TrashCommand::Restore {
+            file_id,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        } => {
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            let report = client.restore_from_trash(&file_id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Restored {} ({:?}) -> {} (disambiguated={}, bytes={})",
+                    report.file_id,
+                    report.remote_name,
+                    report.restored_rel_path,
+                    report.disambiguated,
+                    report.bytes_restored
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_share(action: ShareCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ShareCommand::List {
+            target,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        } => {
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            let perms = client.list_permissions(&target)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&perms)?);
+            } else {
+                println!("Permissions for {target} ({} entry/entries):", perms.len());
+                for p in &perms {
+                    println!(
+                        "  {}  type={}  role={}  email={:?}  domain={:?}",
+                        p.id,
+                        p.permission_type.as_str(),
+                        p.role.as_str(),
+                        p.email_address,
+                        p.domain
+                    );
+                }
+            }
+            Ok(())
+        }
+        ShareCommand::Grant {
+            target,
+            perm_type,
+            role,
+            email,
+            domain,
+            allow_file_discovery,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        } => {
+            let req = PermissionGrantRequest {
+                permission_type: PermissionType::parse_str(&perm_type)?,
+                role: PermissionRole::parse_str(&role)?,
+                email_address: email,
+                domain,
+                allow_file_discovery,
+            };
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            let granted = client.grant_permission(&target, &req)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&granted)?);
+            } else {
+                println!(
+                    "Granted permission {} on {} (type={}, role={})",
+                    granted.id,
+                    target,
+                    granted.permission_type.as_str(),
+                    granted.role.as_str()
+                );
+            }
+            Ok(())
+        }
+        ShareCommand::Revoke {
+            target,
+            permission_id,
+            local,
+            drive_url,
+            db,
+            bearer_token,
+            json,
+        } => {
+            let mut http_cfg = DriveHttpConfig::with_base_url(drive_url);
+            http_cfg.access_token = bearer_token;
+            let http = DriveHttpClient::new(http_cfg)?;
+            let resolved_db = db.unwrap_or_else(|| local.join(".gdrive-sync.db"));
+            let mut client =
+                DiskSyncClient::open(&local, &resolved_db, http, SyncPlanConfig::default())?;
+            client.revoke_permission(&target, &permission_id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target": target,
+                        "permission_id": permission_id,
+                        "revoked": true
+                    }))?
+                );
+            } else {
+                println!("Revoked permission {permission_id} on {target}");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_scrub(
+    local_dir: &Path,
+    db_path: Option<&Path>,
+    cas_dir: Option<PathBuf>,
+    drive_url: Option<&str>,
+    bearer_token: Option<String>,
+    repair: bool,
+    rehydrate: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved_db = db_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local_dir.join(".gdrive-sync.db"));
+    let mut db = SyncDb::open(&resolved_db)?;
+    let live_http = match drive_url {
+        Some(url) => {
+            let mut cfg = DriveHttpConfig::with_base_url(url);
+            cfg.access_token = bearer_token;
+            Some(DriveHttpClient::new(cfg)?)
+        }
+        None => None,
+    };
+    let opts = ScrubOptions {
+        cas_dir,
+        repair,
+        rehydrate,
+    };
+    let report = run_scrub(local_dir, &mut db, live_http.as_ref(), &opts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Scrub (healthy={}, scanned={}, ok={}, findings={}, cas_scanned={}, cas_corrupt={}, queued={}, rehydrated={})",
+            report.healthy,
+            report.files_scanned,
+            report.files_verified_ok,
+            report.findings.len(),
+            report.cas_blobs_scanned,
+            report.cas_blobs_corrupt.len(),
+            report.queued_rehydration_ids.len(),
+            report.rehydrated_ids.len()
+        );
+    }
+    Ok(())
 }

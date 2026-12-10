@@ -251,6 +251,51 @@ pub enum SyncMode {
     StreamFiles,
 }
 
+fn is_false_ref(b: &bool) -> bool {
+    !*b
+}
+
+fn deserialize_owners<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OwnerEntry {
+        Email(String),
+        UserObj {
+            #[serde(rename = "emailAddress", alias = "email_address", default)]
+            email_address: Option<String>,
+            #[serde(rename = "displayName", alias = "display_name", default)]
+            display_name: Option<String>,
+        },
+    }
+
+    let entries = Option::<Vec<OwnerEntry>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            OwnerEntry::Email(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            OwnerEntry::UserObj {
+                email_address,
+                display_name,
+            } => {
+                if let Some(email) = email_address.filter(|s| !s.trim().is_empty()) {
+                    out.push(email.trim().to_string());
+                } else if let Some(name) = display_name.filter(|s| !s.trim().is_empty()) {
+                    out.push(name.trim().to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Google Drive API v3 `File` resource model (ID-addressed).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriveFile {
@@ -293,6 +338,28 @@ pub struct DriveFile {
     pub version: Option<u64>,
     #[serde(default)]
     pub trashed: bool,
+    #[serde(default, skip_serializing_if = "is_false_ref")]
+    pub starred: bool,
+    #[serde(
+        rename = "sharedWithMe",
+        alias = "shared_with_me",
+        default,
+        skip_serializing_if = "is_false_ref"
+    )]
+    pub shared_with_me: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_owners"
+    )]
+    pub owners: Vec<String>,
+    #[serde(
+        rename = "fullText",
+        alias = "full_text",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub full_text: Option<String>,
     #[serde(
         rename = "driveId",
         alias = "drive_id",
@@ -341,6 +408,10 @@ impl DriveFile {
             modified_time: String::new(),
             version: None,
             trashed: false,
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
@@ -363,6 +434,10 @@ impl DriveFile {
             modified_time: String::new(),
             version: None,
             trashed: false,
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
@@ -390,6 +465,10 @@ impl DriveFile {
             modified_time: String::new(),
             version: None,
             trashed: false,
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
             drive_id: None,
             shortcut_details: Some(ShortcutDetails {
                 target_id: target_id.into(),
@@ -420,6 +499,36 @@ impl DriveFile {
     /// Builder helper to set parents.
     pub fn with_parent(mut self, parent_id: impl Into<String>) -> Self {
         self.parents = vec![parent_id.into()];
+        self
+    }
+
+    /// Builder helper to set multiple parent folder IDs.
+    pub fn with_parents(mut self, parents: Vec<String>) -> Self {
+        self.parents = parents;
+        self
+    }
+
+    /// Builder helper to set `starred` flag.
+    pub fn with_starred(mut self, starred: bool) -> Self {
+        self.starred = starred;
+        self
+    }
+
+    /// Builder helper to set `sharedWithMe` flag.
+    pub fn with_shared_with_me(mut self, shared_with_me: bool) -> Self {
+        self.shared_with_me = shared_with_me;
+        self
+    }
+
+    /// Builder helper to set `owners` email list.
+    pub fn with_owners(mut self, owners: Vec<String>) -> Self {
+        self.owners = owners;
+        self
+    }
+
+    /// Builder helper to set locally indexed `fullText` content snippet.
+    pub fn with_full_text(mut self, full_text: impl Into<String>) -> Self {
+        self.full_text = Some(full_text.into());
         self
     }
 
@@ -558,6 +667,10 @@ impl From<&DriveItem> for DriveFile {
             modified_time: String::new(),
             version: None,
             trashed: item.trashed,
+            starred: false,
+            shared_with_me: false,
+            owners: Vec::new(),
+            full_text: None,
             drive_id: None,
             shortcut_details: None,
             capabilities: None,
@@ -1056,4 +1169,185 @@ pub fn diff_properties(
         }
     }
     patch
+}
+
+/// Google Drive API v3 Permission grantee type (`/drive/v3/files/{fileId}/permissions`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionType {
+    User,
+    Group,
+    Domain,
+    Anyone,
+}
+
+impl PermissionType {
+    /// Canonical Drive API v3 string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Group => "group",
+            Self::Domain => "domain",
+            Self::Anyone => "anyone",
+        }
+    }
+
+    /// Parses a Drive v3 permission type string case-insensitively.
+    pub fn parse_str(raw: &str) -> Result<Self, GDriveError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(Self::User),
+            "group" => Ok(Self::Group),
+            "domain" => Ok(Self::Domain),
+            "anyone" => Ok(Self::Anyone),
+            other => Err(GDriveError::InvalidPermission(format!(
+                "unsupported permission type {other:?} (expected user, group, domain, or anyone)"
+            ))),
+        }
+    }
+}
+
+/// Google Drive API v3 Permission role (`/drive/v3/files/{fileId}/permissions`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionRole {
+    Reader,
+    Commenter,
+    Writer,
+    FileOrganizer,
+    Organizer,
+    Owner,
+}
+
+impl PermissionRole {
+    /// Canonical Drive API v3 string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::Commenter => "commenter",
+            Self::Writer => "writer",
+            Self::FileOrganizer => "fileOrganizer",
+            Self::Organizer => "organizer",
+            Self::Owner => "owner",
+        }
+    }
+
+    /// Parses a Drive v3 permission role string (camelCase or kebab-case).
+    pub fn parse_str(raw: &str) -> Result<Self, GDriveError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reader" => Ok(Self::Reader),
+            "commenter" => Ok(Self::Commenter),
+            "writer" => Ok(Self::Writer),
+            "fileorganizer" | "file-organizer" | "file_organizer" => Ok(Self::FileOrganizer),
+            "organizer" => Ok(Self::Organizer),
+            "owner" => Ok(Self::Owner),
+            other => Err(GDriveError::InvalidPermission(format!(
+                "unsupported permission role {other:?} (expected reader, commenter, writer, fileOrganizer, organizer, or owner)"
+            ))),
+        }
+    }
+}
+
+/// Google Drive API v3 `Permission` resource returned by `permissions.list` / `permissions.create`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DrivePermission {
+    pub id: String,
+    #[serde(rename = "type", alias = "permission_type")]
+    pub permission_type: PermissionType,
+    pub role: PermissionRole,
+    #[serde(
+        rename = "emailAddress",
+        alias = "email_address",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub email_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(
+        rename = "displayName",
+        alias = "display_name",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+    #[serde(
+        rename = "allowFileDiscovery",
+        alias = "allow_file_discovery",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_file_discovery: Option<bool>,
+}
+
+/// Request payload for `POST /drive/v3/files/{fileId}/permissions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionGrantRequest {
+    #[serde(rename = "type", alias = "permission_type")]
+    pub permission_type: PermissionType,
+    pub role: PermissionRole,
+    #[serde(
+        rename = "emailAddress",
+        alias = "email_address",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub email_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(
+        rename = "allowFileDiscovery",
+        alias = "allow_file_discovery",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_file_discovery: Option<bool>,
+}
+
+impl PermissionGrantRequest {
+    /// Validates Drive API v3 permission invariants prior to sending over HTTP.
+    pub fn validate(&self) -> Result<(), GDriveError> {
+        match self.permission_type {
+            PermissionType::User | PermissionType::Group => {
+                let email = self
+                    .email_address
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if email.is_empty() || !email.contains('@') {
+                    return Err(GDriveError::InvalidPermission(format!(
+                        "permission type {:?} requires a valid emailAddress",
+                        self.permission_type.as_str()
+                    )));
+                }
+            }
+            PermissionType::Domain => {
+                let dom = self.domain.as_deref().map(str::trim).unwrap_or_default();
+                if dom.is_empty() || !dom.contains('.') {
+                    return Err(GDriveError::InvalidPermission(
+                        "permission type \"domain\" requires a valid domain (e.g. example.com)"
+                            .to_string(),
+                    ));
+                }
+                if self.role == PermissionRole::Owner {
+                    return Err(GDriveError::InvalidPermission(
+                        "cannot grant owner role to a domain".to_string(),
+                    ));
+                }
+            }
+            PermissionType::Anyone => {
+                if matches!(
+                    self.role,
+                    PermissionRole::Owner
+                        | PermissionRole::Organizer
+                        | PermissionRole::FileOrganizer
+                ) {
+                    return Err(GDriveError::InvalidPermission(format!(
+                        "cannot grant {:?} role to \"anyone\"",
+                        self.role.as_str()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }

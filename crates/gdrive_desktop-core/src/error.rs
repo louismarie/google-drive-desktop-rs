@@ -95,6 +95,24 @@ pub enum GDriveError {
     #[error("item not found: {0}")]
     NotFound(String),
 
+    #[error("invalid Drive v3 query expression: {0}")]
+    InvalidQuery(String),
+
+    #[error("invalid Drive v3 permission request: {0}")]
+    InvalidPermission(String),
+
+    #[error(
+        "mass-delete safety circuit breaker tripped: {total_deletes}/{baseline_active} ({delete_percent_x100} bps) exceeds --max-delete-percent {max_delete_percent}% (pass --allow-mass-delete to confirm)"
+    )]
+    MassDeleteCircuitBreaker {
+        max_delete_percent: u8,
+        baseline_active: usize,
+        trash_local_count: usize,
+        trash_remote_count: usize,
+        total_deletes: usize,
+        delete_percent_x100: u64,
+    },
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 

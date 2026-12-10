@@ -701,6 +701,80 @@ impl CasStore {
         Ok(verified)
     }
 
+    /// Scans all physical CAS blobs on disk for bit-rot, truncation, or missing objects.
+    ///
+    /// Returns `(blobs_scanned, corrupt_object_ids, affected_clean_file_ids)`.
+    /// When `repair == true`, removes corrupt physical blobs from disk and dehydrates clean
+    /// bindings referencing them to `CloudStub` while strictly protecting dirty staged files.
+    pub fn scrub_blobs(
+        &mut self,
+        repair: bool,
+    ) -> Result<(usize, Vec<String>, Vec<String>), GDriveError> {
+        let mut scanned = 0usize;
+        let mut corrupt_ids: BTreeSet<String> = BTreeSet::new();
+
+        for (obj_id, meta) in &self.blobs {
+            scanned += 1;
+            let path = self.blob_path(&meta.key);
+            if !path.exists() {
+                corrupt_ids.insert(obj_id.clone());
+                continue;
+            }
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let actual = CasKey::from_bytes(&bytes);
+                    if (bytes.len() as u64) != meta.size
+                        || actual.md5_hex != meta.key.md5_hex
+                        || actual.sha256_hex != meta.key.sha256_hex
+                    {
+                        corrupt_ids.insert(obj_id.clone());
+                    }
+                }
+                Err(_) => {
+                    corrupt_ids.insert(obj_id.clone());
+                }
+            }
+        }
+
+        let mut affected_clean_file_ids: BTreeSet<String> = BTreeSet::new();
+        for (fid, binding) in &mut self.bindings {
+            let Some(ref key) = binding.key else {
+                continue;
+            };
+            if corrupt_ids.contains(&key.object_id()) {
+                let is_dirty = binding.locally_dirty || self.dirty_staging.contains_key(fid);
+                if !is_dirty {
+                    affected_clean_file_ids.insert(fid.clone());
+                    if repair {
+                        binding.key = None;
+                        if binding.residency == FileResidency::Cached {
+                            binding.residency = FileResidency::CloudStub;
+                        }
+                    }
+                }
+            }
+        }
+
+        if repair && !corrupt_ids.is_empty() {
+            for obj_id in &corrupt_ids {
+                if let Some(meta) = self.blobs.remove(obj_id) {
+                    let path = self.blob_path(&meta.key);
+                    if path.exists() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            self.recompute_ref_counts();
+            self.save_index()?;
+        }
+
+        Ok((
+            scanned,
+            corrupt_ids.into_iter().collect(),
+            affected_clean_file_ids.into_iter().collect(),
+        ))
+    }
+
     /// Returns aggregate deduplication and residency statistics.
     pub fn stats(&self) -> CasStats {
         let physical_bytes = self.physical_bytes();
